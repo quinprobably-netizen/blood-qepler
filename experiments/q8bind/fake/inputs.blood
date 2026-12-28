@@ -1,0 +1,122 @@
+namespace q8fake
+
+// Inputs and digests from experiments/q8/independent/challenge.py and manifest.json. The digests of the inputs show
+// that this is the same data. Nothing here was worked out with q8 or q8bind.
+
+/// Panel k, vector i, lane c of the 2048 × 13 × 2048 input.
+priv fn two(k: u64, i: u64, c: u64) -> f32 {
+    let at = 4 * i + c
+    if c == 3 { return if k == 0 { (i + 1).to_f32() } else { (i % 15 + 1).to_f32() / 32.0 } }
+    if i % 8 == 0 {
+        if c == 0 { return -0.0 }
+        return if k == 1 { 1.0 } else if c == 1 { 16777216.0 } else { 16777218.0 }
+    }
+    if i % 8 == 1 && c == 0 { return if k == 0 { -16777218.0 } else { -1.0 } }
+    if k == 0 {
+        ((at * 5 + 1) % 251).to_f32() / 8.0 - 15.625 + (at + 1).to_f32() / 64.0
+    } else {
+        ((at * 13 + 7) % 257).to_f32() / 16.0 - 8.0 + 0.03125
+    }
+}
+
+/// The same for 260 × 13 × 8192.
+priv fn eight(k: u64, i: u64, c: u64) -> f32 {
+    let b: f32 = 16777216.0
+    let at = 4 * i + c
+    let key = (i + 1).to_f32() * 4.0 + (c + 1).to_f32() * 0.125
+    let row: [f32; 8] = match i % 16 {
+        0 => [b, 1.0, -b, 1.0, 0.0, 0.0, 0.0, key],
+        1 => [b, 1.0, -b, -1.0, 0.0, 0.0, 0.0, key],
+        2 => [1.0, b, -b, 0.0, 0.0, 0.0, 0.0, key],
+        3 => [b, 1.0, 1.0, -b, 0.0, 0.0, 0.0, key],
+        4 => [0.0, b, 1.0, 1.0, -b, 0.0, 0.0, key],
+        5 => [0.0, 0.0, b, 1.0, 1.0, -b, 0.0, key],
+        6 => [0.0, 0.0, 0.0, b, 1.0, 1.0, -b, key],
+        7 => if c < 3 { [0.0, 0.0, 0.0, 0.0, b, 1.0, 1.0, -b] } else { [key, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.125] },
+        8 => if c < 3 { [0.0, 0.0, 0.0, 0.0, b, 1.0, -b, -1.0] } else { [key, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25] },
+        9 => if c < 3 { [0.0, 0.0, 0.0, 0.0, 0.0, b, 1.0, -b] } else { [key, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.375] },
+        10 => match c {
+            0 => [-0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0],
+            1 => [-0.0, 0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0],
+            2 => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.0],
+            _ => [key, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5],
+        },
+        11 => match c {
+            0 => [16777216.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            1 => [16777218.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            2 => [-16777218.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            _ => [key, 0.0625, 0.0625, 0.125, 0.125, 0.0625, 0.0625, 0.125],
+        },
+        _ => {
+            if c == 3 { return if k == i % 8 { key } else { 0.03125 } }
+            let extra: f32 = if k == (i + c) % 8 { key } else { 0.03125 }
+            return ((at * 7 + k * 29 + 1) % 251).to_f32() / 16.0 - 7.8125 + extra
+        }
+    }
+    row[k]
+}
+
+/// Every panel of the complete reduction, one after the other.
+pub fn whole(count: u32) -> Vec<u8> {
+    let fours: u64 = if count == 2 { 6656 } else { 845 }
+    let all = std.bytes.Bytes.with_capacity(count.to_u64() * 16 * fours)
+    for k in 0..count.to_u64() {
+        for i in 0..fours {
+            for c in 0u64..4 { all.push_u32_le((if count == 2 { two(k, i, c) } else { eight(k, i, c) }).to_bits()) }
+        }
+    }
+    std.bytes.Bytes.into_vec(move all)
+}
+
+/// One way to run a reduction on both dies, with the digests of die 0's and die 1's rows, their results, and the
+/// joined result.
+pub struct Known {
+    pub count: u32
+    pub first: u32
+    pub second: u32
+    pub blocks: [u32; 2]
+    pub rows: [str; 2]
+    pub results: [str; 2]
+}
+
+pub fn known() -> Vec<Known> {
+    [
+        Known {
+            count: 2, first: 3328, second: 3328, blocks: [13, 13]
+            rows: ["9d0d54792c12fc61e1cc15b307f0119c0441c2c73b86acf218aa42f883be5057", "7a97a19e14582c61b94c1539d85db364a7890485f5c9fc0c67254d8cf0d65147"]
+            results: ["c32e1b4d06cac9acc29a9e15936a499454c74d3772c76844e1d17cc46b1cf675", "2f4e2e0219255d9a73655e4462190c74b26d0ee2fc33e17ee71b5094377c241e"]
+        },
+        Known {
+            count: 2, first: 3405, second: 3251, blocks: [14, 13]
+            rows: ["8c10b53805f98ed004bfbc5305b92a4444c4b7dbc3f52457c7a8a6f5e88a10fc", "5ae4650c47bb308b32dd594d2cd265fe113618a5542284a9713979aa3c4d616b"]
+            results: ["a230229d8f05c982ace77a5df726dff844293cfa5641f3b4c1c5671be4bf020f", "7ade2e6aeb5757b41ea8966cec86e62476695bf9183120f401243db110e49338"]
+        },
+        Known {
+            count: 8, first: 512, second: 333, blocks: [2, 2]
+            rows: ["f9c7aa088bbf61e6aca756d8623844a46958f3cba8dcbd8380b2b87e170019dc", "99b1e46efcbabdf560c82c384ab33a2207598b67d1102be27fa6c23f265873e0"]
+            results: ["96535e3259a742ff22d8e947a5a4de7aa624c2c69eebeb0538b4b47ba9a2a383", "4e68eb605682456b21174ab07c561895fb25508cb9531108708061b0bcfbb825"]
+        },
+        Known {
+            count: 8, first: 423, second: 422, blocks: [2, 2]
+            rows: ["8cccafa8a33f92858f57d7c790f50a0f62378e50e161fd582cf701027b9d0550", "5f75a7b315dd43081a7ab65aba322cfdd14315c9234ae4e550e697ea332d413f"]
+            results: ["c2b6e00827ba4c4a3461d7143f40fbecf2cec2fd79905ec02d5c916e01153ed6", "82a3f60f6a7fc79b9274c4abeaa89e16b4db2197a97af3fd7aa7d7d8a25610d4"]
+        },
+    ]
+}
+
+/// Input and result of the complete reduction.
+pub fn whole_digests(count: u32) -> (str, str) {
+    if count == 2 {
+        ("45db5d3d001808594b99a515ef27be35acd019c05c69e56a279c73fa0e97ddbb", "8660e5be8adeab907e99c57b16a1278204b21fa612fecf2395746ced844a61d4")
+    } else {
+        ("ab77190052e8dd39feed8cb1a9338a64ec17416ddddd25dcaa2e75d07ff78513", "839287252929ad09c5e6b9a09f5015df9517a81e9f754f57e7c56ee373eb36eb")
+    }
+}
+
+pub fn hex(data: [u8]) -> str {
+    let text = std.bytes.Bytes.new()
+    for b in std.crypto.sha256(data) {
+        for digit in [b >> 4, b & 15] { text.push_byte(if digit < 10 { '0' + digit } else { 'a' + digit - 10 }) }
+    }
+    text.to_str() ?? ""
+}

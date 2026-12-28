@@ -1,0 +1,125 @@
+/// The lines between the parent and its processes. Each is one JSON object with one of these shapes. Bytes are
+/// lowercase hex, FP32 values are little-endian. An unknown or missing key is an error.
+///
+///   parent -> worker   PREPARE, then GO or ABORT
+///   worker -> parent   READY, then DONE. Or TROUBLE at once and FAULT after cleaning up
+///
+/// `run` is new for every request, and every line repeats it. Handles and device addresses never leave a worker.
+/// Every time is CLOCK_BOOTTIME in nanoseconds, which counts while the machine sleeps and is the same for all.
+namespace wire
+
+/// One die's lanes, `from..from + lanes` of `total`.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct Half {
+    pub die: u64
+    pub entry: str
+    pub total: u64
+    pub from: u64
+    pub lanes: u64
+    /// The bits of the FP32 scale.
+    pub scale: u64
+    pub q: str
+    pub x: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Prepare {
+    pub kind: str
+    pub run: str
+    /// The one deadline of the request. From then on no kernel starts.
+    pub until: u64
+    /// What the output holds before the launch. In a right result no byte is the same, and none is the opposite.
+    pub blank: str
+    pub half: Half
+}
+
+/// GO or ABORT.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Order {
+    pub kind: str
+    pub run: str
+    pub die: u64
+}
+
+/// Everything is staged, and all of it has been read back and compared. No kernel has started.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Ready {
+    pub kind: str
+    pub run: str
+    pub die: u64
+    /// `domain:bus:device` as the driver gave it.
+    pub pci: str
+    /// SHA-256 of `q`, `x` and `blank` as they were read back from the die.
+    pub digest: str
+    /// Bytes read back, guards included.
+    pub checked: u64
+    /// Always true. The worker is built for the fake library.
+    pub simulated: bool
+    pub at: u64
+}
+
+/// The first thing that went wrong, said before any cleanup.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Trouble {
+    pub kind: str
+    pub run: str
+    pub die: u64
+    pub step: str
+    pub cause: str
+    pub at: u64
+}
+
+/// What cleaning up came to. With `quarantined`, something may still be held.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Fault {
+    pub kind: str
+    pub run: str
+    pub die: u64
+    pub cleanup: Vec<str>
+    pub quarantined: bool
+    pub at: u64
+}
+
+/// The half's whole result. Everything on the die has been given back by now.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Done {
+    pub kind: str
+    pub run: str
+    pub die: u64
+    pub from: u64
+    pub lanes: u64
+    pub out: str
+    pub at: u64
+}
+
+/// Longer than any line here can be for 2048 lanes.
+priv const MAX_LINE: u64 = 1 << 16
+
+/// The next line of stdin without its end, or nothing if there is none, or none that is text. `inbox` keeps what
+/// was read beyond it.
+pub fn next_line(mut inbox: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        let end = inbox.view_of().find_byte(0, inbox.len(), '\n')
+        if end > MAX_LINE { return .None }
+        if end < inbox.len() {
+            let line = (try inbox.to_str_range(0, end)).ok()
+            inbox.consume(end + 1)
+            return line
+        }
+        let got = std.sys.Stdio.read_in(mut inbox) catch { std.sys.IoError { .. } => return .None }
+        if got == 0 { return .None }
+    }
+}
+
+/// Writes one line at once. False if nobody can read it.
+pub fn say(line: str) -> bool needs { std.sys.Stdio } {
+    let whole = "$line\n"
+    (try std.sys.Stdio.write_out(whole)).is_ok()
+}

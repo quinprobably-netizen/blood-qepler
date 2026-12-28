@@ -1,0 +1,22 @@
+namespace dispatch
+
+// Not a test of anything. It writes what `describe` says about every block of 1 to 1,024 threads with 4 to 255
+// registers, for a comparison elsewhere. No other limit is near, so only the register rule can say no.
+test "verdict rows" {
+    let l = Launch {
+        program: 0x80, code: 192, grid: [1, 1, 1], block: [1, 1, 1], registers: 4, shared: 0, local: 0, barriers: 0
+        banks: [Bank { slot: 0, at: 0x1234567800, bytes: 512 }]
+    }
+    let b = std.bytes.Bytes.with_capacity(4 << 20)
+    for threads in 1u64..=1024 {
+        for registers in 4u64..=255 {
+            l.block[0] = threads
+            l.registers = registers
+            b.push_u64(threads)
+            b.push_byte('\t')
+            b.push_u64(registers)
+            b.push_str(if (try describe(l)).is_ok() { "\t1\n" } else { "\t0\n" })
+        }
+    }
+    provide { std.sys.Host } { std.sys.Fs.write("verdicts.tsv", b.into_vec())? }
+}

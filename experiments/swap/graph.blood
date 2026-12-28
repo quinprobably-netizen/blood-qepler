@@ -1,0 +1,273 @@
+namespace swap
+
+/// The only words of constant bank 0 these kernels read: the stack top, and two 8-byte pointers.
+const STACK_TOP: u64 = 0x44
+const INPUT: u64 = 0x140
+const OUTPUT: u64 = 0x148
+
+priv fn lower(p: Program) -> Vec<Inst> fails { Unsupported } {
+    if p.mask < 32 || p.mask > 63 { fail Unsupported {} }
+    [
+        Inst { op: .MovConst, d: .Reg(1), b: .Const(STACK_TOP) },
+        Inst { op: .ReadLane, d: .Reg(5) },
+        Inst { op: .MovImm, d: .Reg(11), b: .Imm(4) }, // element size
+        Inst { op: .ReadBlock, d: .Reg(0) },
+        Inst { op: .XorImm, d: .Reg(4), a: .Reg(5), b: .Imm(p.mask & 32) },
+        Inst { op: .MulAddImm, d: .Reg(0), a: .Reg(0), b: .Imm(LANES), c: .Reg(5) },
+        Inst { op: .ScaleAddLow, d: .Reg(2), a: .Reg(0), b: .Const(INPUT) },
+        Inst { op: .MulAddHigh, d: .Reg(3), a: .Reg(0), b: .Const(INPUT + 4), c: .Reg(11) },
+        Inst { op: .LoadGlobal, d: .Reg(2), a: .Reg(2) },
+        Inst { op: .ShiftImm, d: .Reg(9), a: .Reg(5), b: .Imm(2) },
+        Inst { op: .ShiftImm, d: .Reg(6), a: .Reg(4), b: .Imm(2) },
+        Inst { op: .ScaleAddLow, d: .Reg(4), a: .Reg(0), b: .Const(OUTPUT) },
+        Inst { op: .MulAddHigh, d: .Reg(5), a: .Reg(0), b: .Const(OUTPUT + 4), c: .Reg(11) },
+        Inst { op: .StoreShared, d: .Reg(2), a: .Reg(9) },
+        Inst { op: .Barrier },
+        Inst { op: .LoadShared, d: .Reg(6), a: .Reg(6) },
+        Inst { op: .ShuffleXor, d: .Reg(7), a: .Reg(6), b: .Imm(p.mask & 31) },
+        Inst { op: .StoreGlobal, d: .Reg(7), a: .Reg(4) },
+        Inst { op: .Exit },
+    ]
+}
+
+/// What a register holds at one point of a straight-line graph.
+@derive(Copy, Eq)
+priv enum Holds {
+    Nothing
+    /// A 32-bit number that depends on memory, the block or the stack.
+    Word
+    /// A number worked out for every lane, listed under the instruction that wrote it.
+    Known(u64)
+    /// Halves of a 64-bit address, with the instruction that started their carry chain.
+    Low(u64)
+    High(u64)
+}
+
+/// The carry left by the low half of an address, made by instruction `from`.
+@derive(Copy)
+priv struct Carry { from: u64, slot: u64, index: u64 }
+
+@derive(Copy, Eq)
+priv enum Phase { Empty, Written, Synced }
+
+/// What the container needs to know about a checked graph. Offsets count bytes of code.
+@derive(Copy)
+priv struct Facts { registers: u64, barriers: u64, exit: u64, block_read: Option<u64>, shuffle: Option<u64> }
+
+/// Code offset of instruction `i`. Every group of seven follows one control word.
+priv fn offset(i: u64) -> u64 { 8 * (i + i / 7 + 1) }
+
+priv fn reg(o: Operand) -> u64 fails { Unsupported } {
+    match o { .Reg(n) if n < 255 => n, _ => fail Unsupported {} }
+}
+
+priv fn number(o: Operand) -> u64 fails { Unsupported } {
+    match o { .Imm(v) => v, .Const(v) => v, _ => fail Unsupported {} }
+}
+
+/// A data register in every lane, or an empty list if it holds a `Word`. Address halves are not data.
+priv fn data(regs: [Holds], known: Vec<Vec<u64>>, o: Operand) -> Vec<u64> fails { Unsupported } {
+    match regs[reg(o)?] { .Word => [], .Known(i) => known[i].clone(), _ => fail Unsupported {} }
+}
+
+/// A register pair whose halves came from one carry chain, on this argument. The form checks that it is even.
+priv fn check_address(g: [Inst], regs: [Holds], o: Operand, argument: u64) fails { Unsupported } {
+    let n = reg(o)?
+    let .Low(from) = regs[n] else { fail Unsupported {} }
+    if regs[n + 1] != Holds.High(from) || g[from].b != Operand.Const(argument) { fail Unsupported {} }
+}
+
+/// The shared cell of every lane. Each address must be known, on a word and inside the allocation.
+priv fn cells(at: Vec<u64>, shared: u64) -> Vec<u64> fails { Unsupported } {
+    if at.is_empty() { fail Unsupported {} }
+    for x in at { if x % 4 != 0 || x + 4 > shared { fail Unsupported {} } }
+    [x / 4 for x in at]
+}
+
+/// Follow registers, carry, shared cells and the barrier through one block of `lanes` × 1 × 1 threads. Shared
+/// addresses are worked out lane by lane. No cell is stored twice, and every cell that is loaded was stored
+/// before the barrier. It does not show that the result is right or that the timing is safe, and it holds for no
+/// other number of lanes.
+priv fn check_flow(g: [Inst], lanes: u64, shared: u64) -> Facts fails { Unsupported } {
+    if g.len() == 0 || g[g.len() - 1].op != .Exit { fail Unsupported {} }
+    if lanes == 0 || lanes > 1024 || (lanes & (lanes - 1)) != 0 || shared > MAX_SHARED { fail Unsupported {} }
+    let regs: Vec<Holds> = [Holds.Nothing for _ in 0..256]
+    let known: Vec<Vec<u64>> = []
+    let carry: Option<Carry> = .None
+    let phase: Phase = .Empty
+    let stored: Vec<bool> = [false for _ in 0..shared / 4]
+    let result = false
+    let f = Facts { registers: 0, barriers: 0, exit: 0, block_read: .None, shuffle: .None }
+    for i in 0..g.len() {
+        let x = g[i]
+        let _ = pack(x)?
+        let each: Vec<u64> = [] // the result in every lane, if it is known
+        let out: Holds = match x.op {
+            .MovConst => {
+                if number(x.b)? != STACK_TOP { fail Unsupported {} }
+                .Word
+            },
+            .MovImm => {
+                each = Vec.filled(lanes, number(x.b)?)
+                .Word
+            },
+            .ReadLane => {
+                each = [lane for lane in 0..lanes]
+                .Word
+            },
+            .ReadBlock => {
+                if f.block_read is .Some(_) { fail Unsupported {} }
+                f.block_read = .Some(offset(i))
+                .Word
+            },
+            .XorImm => {
+                let mask = number(x.b)?
+                each = [v ^ mask for v in data(regs, known, x.a)?]
+                .Word
+            },
+            .ShiftImm => {
+                let by = number(x.b)?
+                each = [(v << by) & 0xffffffff for v in data(regs, known, x.a)?]
+                .Word
+            },
+            .MulAddImm => {
+                let a = data(regs, known, x.a)?
+                let c = data(regs, known, x.c)?
+                let by = number(x.b)?
+                if a.len() == c.len() { each = [(a[j] * by + c[j]) & 0xffffffff for j in 0..a.len()] }
+                .Word
+            },
+            .ScaleAddLow => {
+                let _ = data(regs, known, x.a)?
+                let slot = number(x.b)?
+                if slot != INPUT && slot != OUTPUT { fail Unsupported {} }
+                carry = .Some(Carry { from: i, slot, index: reg(x.a)? })
+                .Low(i)
+            },
+            .MulAddHigh => {
+                let .Some(low) = carry else { fail Unsupported {} }
+                let stride = data(regs, known, x.c)?
+                if stride != Vec.filled(lanes, 4u64) || reg(x.a)? != low.index || number(x.b)? != low.slot + 4 {
+                    fail Unsupported {}
+                }
+                carry = .None
+                .High(low.from)
+            },
+            .LoadGlobal => {
+                check_address(g, regs, x.a, INPUT)?
+                .Word
+            },
+            .StoreGlobal => {
+                check_address(g, regs, x.a, OUTPUT)?
+                let _ = data(regs, known, x.d)?
+                result = true
+                .Nothing
+            },
+            .StoreShared => {
+                let _ = data(regs, known, x.d)?
+                if phase == .Synced { fail Unsupported {} }
+                // Two stores to a cell leave whichever came last.
+                for at in cells(data(regs, known, x.a)?, shared)? {
+                    if stored[at] { fail Unsupported {} }
+                    stored[at] = true
+                }
+                phase = .Written
+                .Nothing
+            },
+            .Barrier => {
+                if phase != .Written { fail Unsupported {} }
+                phase = .Synced
+                f.barriers += 1
+                .Nothing
+            },
+            .LoadShared => {
+                if phase != .Synced { fail Unsupported {} }
+                // A cell that no lane stored holds what an earlier block left there.
+                for at in cells(data(regs, known, x.a)?, shared)? { if !stored[at] { fail Unsupported {} } }
+                .Word
+            },
+            .ShuffleXor => {
+                let a = data(regs, known, x.a)?
+                // In a partial warp the partner may not exist.
+                if f.shuffle is .Some(_) || lanes < 32 { fail Unsupported {} }
+                f.shuffle = .Some(offset(i))
+                let mask = number(x.b)?
+                each = [a[j ^ mask] for j in 0..a.len()]
+                .Word
+            },
+            .Exit => {
+                if i + 1 != g.len() || phase == .Written || !result { fail Unsupported {} }
+                f.exit = offset(i)
+                .Nothing
+            },
+        }
+        if out != .Nothing {
+            let d = reg(x.d)?
+            // Any new value in the index register breaks a pending carry chain, the low half's own too.
+            if carry is .Some(low) && low.index == d { carry = .None }
+            regs[d] = if each.is_empty() { out } else { .Known(i) }
+            f.registers = std.num.max(f.registers, d + 1)
+        }
+        known.push(move each)
+    }
+    f
+}
+
+priv struct Issued { x: Inst, issue: u64 }
+
+/// The one graph whose issue bytes were observed. The delays are only known to be long enough for
+/// these dependencies. Kept apart from `lower`, so an edit there cannot reuse them unnoticed.
+const ISSUED: [Issued; 19] = [
+    Issued { x: Inst { op: .MovConst, d: .Reg(1), b: .Const(0x44) }, issue: 0x30 },
+    Issued { x: Inst { op: .ReadLane, d: .Reg(5) }, issue: 0x04 },
+    Issued { x: Inst { op: .MovImm, d: .Reg(11), b: .Imm(4) }, issue: 0x28 },
+    Issued { x: Inst { op: .ReadBlock, d: .Reg(0) }, issue: 0x04 },
+    Issued { x: Inst { op: .XorImm, d: .Reg(4), a: .Reg(5), b: .Imm(32) }, issue: 0x28 },
+    Issued { x: Inst { op: .MulAddImm, d: .Reg(0), a: .Reg(0), b: .Imm(64), c: .Reg(5) }, issue: 0x28 },
+    Issued { x: Inst { op: .ScaleAddLow, d: .Reg(2), a: .Reg(0), b: .Const(0x140) }, issue: 0x2c },
+    Issued { x: Inst { op: .MulAddHigh, d: .Reg(3), a: .Reg(0), b: .Const(0x144), c: .Reg(11) }, issue: 0x28 },
+    Issued { x: Inst { op: .LoadGlobal, d: .Reg(2), a: .Reg(2) }, issue: 0x04 },
+    Issued { x: Inst { op: .ShiftImm, d: .Reg(9), a: .Reg(5), b: .Imm(2) }, issue: 0x23 },
+    Issued { x: Inst { op: .ShiftImm, d: .Reg(6), a: .Reg(4), b: .Imm(2) }, issue: 0x23 },
+    Issued { x: Inst { op: .ScaleAddLow, d: .Reg(4), a: .Reg(0), b: .Const(0x148) }, issue: 0x2c },
+    Issued { x: Inst { op: .MulAddHigh, d: .Reg(5), a: .Reg(0), b: .Const(0x14c), c: .Reg(11) }, issue: 0x3f },
+    Issued { x: Inst { op: .StoreShared, d: .Reg(2), a: .Reg(9) }, issue: 0x2e },
+    Issued { x: Inst { op: .Barrier }, issue: 0x2e },
+    Issued { x: Inst { op: .LoadShared, d: .Reg(6), a: .Reg(6) }, issue: 0x37 },
+    Issued { x: Inst { op: .ShuffleXor, d: .Reg(7), a: .Reg(6), b: .Imm(0) }, issue: 0x37 },
+    Issued { x: Inst { op: .StoreGlobal, d: .Reg(7), a: .Reg(4) }, issue: 0x04 },
+    Issued { x: Inst { op: .Exit }, issue: 0x2f },
+]
+
+/// The issue byte of every instruction, or refuse a graph that differs from the observed one.
+priv fn schedule(g: [Inst]) -> Vec<u64> fails { Unsupported } {
+    if g.len() != 19 { fail Unsupported {} }
+    let out: Vec<u64> = []
+    for i in 0..19 {
+        let want = ISSUED[i].x
+        // ptxas tried every partner of the shuffle and changed no issue byte.
+        if want.op == .ShuffleXor && g[i].b is .Imm(v) && v < 32 { want.b = g[i].b }
+        if g[i] != want { fail Unsupported {} }
+        out.push(ISSUED[i].issue)
+    }
+    out
+}
+
+/// Encode a scheduled graph in groups of one control word and seven instructions.
+priv fn assemble(g: [Inst]) -> std.bytes.Bytes fails { Unsupported } {
+    let issue = schedule(g)?
+    let words = [pack(x)? for x in g]
+    words.push(BRANCH_TO_SELF)
+    while words.len() % 7 != 0 { words.push(NOP) }
+    let code = std.bytes.Bytes.new()
+    for i in 0..words.len() {
+        if i % 7 == 0 {
+            let control: u64 = 0x0800000000000000
+            for j in 0..7 { if i + j < issue.len() { control |= issue[i + j] << (2 + 8 * j) } }
+            code.push_u64_le(control)
+        }
+        code.push_u64_le(words[i])
+    }
+    // Code comes in whole 64-byte groups, and seven words plus a control word fill one.
+    code
+}

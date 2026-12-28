@@ -1,0 +1,251 @@
+namespace swap
+
+/// The code of swap.cubin, control words included.
+const SWAP_CODE: [u64; 24] = [
+    0x08b0a0a010a010c0, 0x64c03c00089c0006, 0x86400000109c0016, 0x74000000021fc02e,
+    0x86400000129c0002, 0x22000000101c1410, 0xa1081400201c0001, 0x60c40800281c000a,
+    0x08b8fcb08c8c10a0, 0x93182c00289c000e, 0xc4800000001c0808, 0xc2400000011c1425,
+    0xc2400000011c1019, 0x60c40800291c0012, 0x93182c00299c0016, 0x7ae00000001c240a,
+    0x080000bc10dcdcb8, 0x8540dc00001c0002, 0x7a600000001c181a, 0x78b803e7809c181e,
+    0xe4800000001c101c, 0x18000000001c003c, 0x12007ffffc1c003c, 0x85800000001c3c02,
+]
+
+priv fn section_of(words: [u64]) -> std.bytes.Bytes {
+    let code = std.bytes.Bytes.new()
+    for w in words { code.push_u64_le(w) }
+    code
+}
+
+/// The same code with the word at one offset replaced.
+priv fn code_with(at: u64, w: u64) -> std.bytes.Bytes {
+    let words: Vec<u64> = [if i == at / 8 { w } else { SWAP_CODE[i] } for i in 0..24]
+    section_of(words.view_of())
+}
+
+priv fn swap_layout() -> Layout {
+    Layout {
+        entry: "kernel",
+        registers: 12,
+        params: [Param { bytes: 8, pointer: true }, Param { bytes: 8, pointer: true }],
+        shared: .Some(Shared { symbol: "$$__tile__20", bytes: 256 }),
+        barriers: 1,
+        code: section_of(SWAP_CODE),
+        exit: 0xa8,
+        block_read: .Some(0x20),
+        shuffle: .Some(0x98),
+    }
+}
+
+priv fn layout_refused(l: Layout) -> bool {
+    let _ = container(l) catch { Unsupported { .. } => return true }
+    false
+}
+
+test "swap container refuses unseen layouts" {
+    assert !layout_refused(swap_layout())
+    assert layout_refused(Layout { entry: "", ..swap_layout() })
+    assert layout_refused(Layout { entry: "_param", ..swap_layout() })
+    assert layout_refused(Layout { registers: 0, ..swap_layout() })
+    assert layout_refused(Layout { registers: 64, ..swap_layout() })
+    assert layout_refused(Layout { registers: 268, ..swap_layout() })
+    assert layout_refused(Layout { barriers: 0, ..swap_layout() })
+    assert layout_refused(Layout { barriers: 2, ..swap_layout() })
+    assert layout_refused(Layout { shared: .None, ..swap_layout() })
+    assert layout_refused(Layout { shared: .None, barriers: 0, ..swap_layout() })
+    for bytes in [0u64, 4, 124, 254, 4100, 0x100000100] {
+        assert layout_refused(Layout { shared: .Some(Shared { symbol: "$$__tile__20", bytes }), ..swap_layout() })
+    }
+    // Offsets inside the code, on an instruction and never on a control word.
+    for at in [0u64, 0x40, 0x80, 0xa4, 0xc0, 0xc8, 0x1000000a8] {
+        assert layout_refused(Layout { exit: at, ..swap_layout() })
+        assert layout_refused(Layout { block_read: .Some(at), ..swap_layout() })
+        assert layout_refused(Layout { shuffle: .Some(at), ..swap_layout() })
+    }
+    assert layout_refused(Layout { code: std.bytes.Bytes.new(), ..swap_layout() })
+    let short = swap_layout()
+    short.code.push_u64_le(0x0800000000000000) // a control word with no group
+    assert layout_refused(short)
+    // A size that is not four or eight, a pointer of four, a block that ends on four, no arguments.
+    assert layout_refused(Layout { params: [Param { bytes: 16, pointer: false }], ..swap_layout() })
+    assert layout_refused(Layout { params: [Param { bytes: 0, pointer: false }], ..swap_layout() })
+    assert layout_refused(Layout { params: [Param { bytes: 4, pointer: true }, Param { bytes: 4, pointer: false }], ..swap_layout() })
+    assert layout_refused(Layout { params: [Param { bytes: 8, pointer: true }, Param { bytes: 4, pointer: false }], ..swap_layout() })
+    assert layout_refused(Layout { params: [], ..swap_layout() })
+}
+
+test "swap container refuses a second use of a name" {
+    // ptxas writes `$` and two underscores first, so its symbol never equals another string in the file.
+    let longest = "$$__${letters(63)}__530"
+    for symbol in ["$$__tile__20", "$$__buffer_two__20", "$$__A9__3", "$$__t__7__20", "$$___t__20", "$$__a___20", "$$__9__1", longest] {
+        assert !layout_refused(Layout { shared: .Some(Shared { symbol: symbol.clone(), bytes: 256 }), ..swap_layout() })
+    }
+    for symbol in ["", "_param", "kernel", ".text.kernel", ".strtab", "tile", "$$_tile", "$$__", "$$__tile", "$$__tile__", "$$__tile_20", "$$__tile20", "$$__20", "$$____20",
+        "$$__tile__0", "$$__tile__020", "$$__tile__1000", "$$kernel$$tile", "$$__t$$x__20", "$$__${letters(64)}__20", "__tile__20", "20", "a\0b", "$$__a\0b__20", "$$__.text.kernel__20", "$$__a b__20", "$$__é__20"] {
+        assert layout_refused(Layout { shared: .Some(Shared { symbol: symbol.clone(), bytes: 256 }), ..swap_layout() })
+    }
+}
+
+test "swap container refuses offsets the code contradicts" {
+    // One offset for all three, and reads or shuffles after the exit.
+    assert layout_refused(Layout { block_read: .Some(0xa8), shuffle: .Some(0xa8), ..swap_layout() })
+    assert layout_refused(Layout { exit: 0x08, block_read: .Some(0xb8), shuffle: .Some(0xb0), ..swap_layout() })
+    // Every other instruction, exchanged offsets, and offsets left out.
+    for i in 1..24 {
+        if i % 8 == 0 { continue }
+        assert layout_refused(Layout { exit: 8 * i, ..swap_layout() }) == (i != 0xa8 / 8)
+        assert layout_refused(Layout { block_read: .Some(8 * i), ..swap_layout() }) == (i != 0x20 / 8)
+        assert layout_refused(Layout { shuffle: .Some(8 * i), ..swap_layout() }) == (i != 0x98 / 8)
+    }
+    assert layout_refused(Layout { block_read: .Some(0x98), shuffle: .Some(0x20), ..swap_layout() })
+    assert layout_refused(Layout { block_read: .None, ..swap_layout() })
+    assert layout_refused(Layout { shuffle: .None, ..swap_layout() })
+    // A second block index or shuffle, for which no record has been seen. The first one is marked.
+    assert layout_refused(Layout { code: code_with(0x28, SWAP_CODE[4]), ..swap_layout() })
+    assert layout_refused(Layout { code: code_with(0xa0, SWAP_CODE[19]), ..swap_layout() })
+    assert layout_refused(Layout { code: code_with(0x28, SWAP_CODE[4]), block_read: .Some(0x28), ..swap_layout() })
+    assert layout_refused(Layout { code: code_with(0xa0, SWAP_CODE[19]), shuffle: .Some(0xa0), ..swap_layout() })
+}
+
+test "swap container needs an exit" {
+    // One group of moves, then the usual tail, with the exit claimed on the control word between them.
+    let words: Vec<u64> = [if i % 8 == 0 { SWAP_CODE[0] } else { SWAP_CODE[1] } for i in 0..16]
+    let plain = Layout { shared: .None, barriers: 0, block_read: .None, shuffle: .None, code: section_of(words.view_of()), exit: 0x80, ..swap_layout() }
+    assert layout_refused(plain) // past the end of the code
+    words[9] = SWAP_CODE[22]
+    for i in 10..16 { words[i] = SWAP_CODE[23] }
+    assert layout_refused(Layout { code: section_of(words.view_of()), exit: 0x40, ..plain.clone() })
+    words[8] = 0x08000000000000bc
+    words[9] = SWAP_CODE[21]
+    words[10] = SWAP_CODE[22]
+    assert !layout_refused(Layout { code: section_of(words.view_of()), exit: 0x48, ..plain.clone() })
+}
+
+/// `n` moves and an exit, ended the way ptxas ends every kernel, whatever slot the exit falls in.
+priv fn ended_after(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..n + 1 {
+        if i % 7 == 0 {
+            let control: u64 = 0x0800000000000000
+            for j in 0..7 { if i + j <= n { control |= 0x20 << (2 + 8 * j) } }
+            out.push(control)
+        }
+        out.push(if i == n { SWAP_CODE[21] } else { SWAP_CODE[1] })
+    }
+    out.push(BRANCH_TO_SELF)
+    while out.len() % 8 != 0 { out.push(NOP) }
+    out
+}
+
+priv fn moves(words: Vec<u64>, exit: u64) -> Layout {
+    Layout { registers: 2, shared: .None, barriers: 0, block_read: .None, shuffle: .None, code: section_of(words.view_of()), exit, ..swap_layout() }
+}
+
+test "swap container knows every ending" {
+    for n in 0..21 {
+        let words = ended_after(n)
+        let exit = offset(n)
+        assert !layout_refused(moves(words, exit))
+        // The seventh slot. Its branch stands where a control word would be.
+        assert (words.len() == (n / 7 + 1) * 8) == (n % 7 != 6)
+        assert words[exit / 8 + 1] == BRANCH_TO_SELF
+        // One word less, one group less, and one group of no-ops more, with and without a control word.
+        assert layout_refused(moves(words.slice(0, words.len() - 1), exit))
+        assert layout_refused(moves(words.slice(0, words.len() - 8), exit))
+        for first in [NOP, 0x0800000000000000] {
+            let more = words.clone()
+            more.push(first)
+            for _ in 0..7 { more.push(NOP) }
+            assert layout_refused(moves(more, exit))
+        }
+        // Each word behind the exit, exchanged for something else.
+        for i in exit / 8 + 1..words.len() {
+            for w in [0u64, 0x0800000000000000, SWAP_CODE[1], SWAP_CODE[21], if i == exit / 8 + 1 { NOP } else { BRANCH_TO_SELF }] {
+                let other = words.clone()
+                other[i] = w
+                assert layout_refused(moves(other, exit))
+            }
+            // An issue byte for a word that never issues.
+            if i % 8 != 0 && i / 8 == exit / 64 {
+                let issued = words.clone()
+                issued[i / 8 * 8] |= 0x20 << (8 * (i % 8) - 6)
+                assert layout_refused(moves(issued, exit))
+            }
+        }
+    }
+    // The ending the review asked for, with a control word before the branch. No ptxas file has it.
+    let late = ended_after(6).slice(0, 8)
+    late.push(0x0800000000000000)
+    late.push(BRANCH_TO_SELF)
+    while late.len() < 16 { late.push(NOP) }
+    assert layout_refused(moves(late, 0x38))
+    for exit in [std.u64.MAX, std.u64.MAX - 7, 0x3c, 0x39] { assert layout_refused(moves(ended_after(6), exit)) }
+}
+
+test "swap container knows the constants" {
+    let scalar = Param { bytes: 4, pointer: false }
+    let pointer = Param { bytes: 8, pointer: true }
+    // Arguments at 0, 8 and 16. The word at 4 is padding.
+    let l = Layout { params: [scalar, pointer, pointer], ..moves(ended_after(1), 0x10) }
+    for slot in 0..0x2000 {
+        let offset = 4 * slot
+        let words = ended_after(1)
+        words[1] = pack(Inst { op: .MovConst, d: .Reg(1), b: .Const(offset) })?
+        let known = offset == 0x44 || offset == 0x140 || (offset >= 0x148 && offset < 0x158)
+        if known || offset < 0x200 || offset % 0x100 == 0 || offset == 0x7ffc {
+            assert layout_refused(Layout { code: section_of(words.view_of()), ..l.clone() }) != known
+        }
+    }
+}
+
+test "swap container refuses unknown code" {
+    let zeros: Vec<u64> = [0 for _ in 0..24]
+    assert layout_refused(Layout { code: section_of(zeros.view_of()), registers: 1, ..swap_layout() })
+    // No instruction of either kernel looks like these: one flipped fixed bit, RZ, an odd address pair,
+    // a pair that would end in RZ.
+    for (at, w) in [(0x08u64, SWAP_CODE[1] ^ (1 << 63)), (0x28, SWAP_CODE[5] | 0xff << 2), (0x50, 0xc4800000001c0c08), (0x50, 0xc4800000001ff808)] {
+        assert layout_refused(Layout { code: code_with(at, w), registers: 63, ..swap_layout() })
+    }
+    // A control word without its marker, or without an issue byte for one live instruction.
+    assert layout_refused(Layout { code: code_with(0x40, SWAP_CODE[8] ^ (1 << 59)), ..swap_layout() })
+    for j in 0..5 { assert layout_refused(Layout { code: code_with(0x80, SWAP_CODE[16] & ~(0xff << (2 + 8 * j))), ..swap_layout() }) }
+    // After the exit come the branch to itself and padding, nothing else.
+    assert layout_refused(Layout { code: code_with(0xb0, SWAP_CODE[23]), ..swap_layout() })
+    assert layout_refused(Layout { code: code_with(0xb8, SWAP_CODE[22]), ..swap_layout() })
+    assert layout_refused(Layout { code: code_with(0xa0, SWAP_CODE[21]), ..swap_layout() })
+}
+
+test "swap container refuses resources the code exceeds" {
+    // R11 is the highest register, and it only appears as an operand of instructions that read it here.
+    assert layout_refused(Layout { registers: 11, ..swap_layout() })
+    assert layout_refused(Layout { registers: 1, ..swap_layout() })
+    assert !layout_refused(Layout { registers: 13, ..swap_layout() })
+    let wide = Layout { code: code_with(0x50, 0xc4800000001c3008), ..swap_layout() } // LD.E R2, [R12]
+    assert layout_refused(Layout { registers: 13, ..wide.clone() })
+    assert !layout_refused(Layout { registers: 14, ..wide.clone() })
+    // Shared memory and a barrier in the code, none declared, and the other way round.
+    assert layout_refused(Layout { shared: .None, barriers: 0, code: code_with(0x88, SWAP_CODE[1]), ..swap_layout() })
+    assert layout_refused(Layout { code: code_with(0x88, SWAP_CODE[1]), ..swap_layout() })
+    // Shared memory without a barrier, and a barrier without shared memory, have not been seen from ptxas.
+    let calm = code_with(0x88, SWAP_CODE[1])
+    assert layout_refused(Layout { barriers: 0, code: calm.clone(), ..swap_layout() })
+    let words: Vec<u64> = [if i == 0x78 / 8 || i == 0x90 / 8 { SWAP_CODE[1] } else { SWAP_CODE[i] } for i in 0..24]
+    assert layout_refused(Layout { shared: .None, code: section_of(words.view_of()), ..swap_layout() })
+}
+
+test "swap argument offsets" {
+    let scalar = Param { bytes: 4, pointer: false }
+    let pointer = Param { bytes: 8, pointer: true }
+    let mixed: Vec<u64> = [0, 8, 16, 24, 32]
+    let two: Vec<u64> = [0, 8, 16]
+    let packed: Vec<u64> = [0, 4, 8, 16]
+    assert param_offsets([pointer, scalar, pointer, pointer])? == mixed
+    assert param_offsets([pointer, pointer])? == two
+    assert param_offsets([scalar, scalar, pointer])? == packed
+    // CUDA's limit, an end off eight bytes, and sizes nobody compared.
+    assert param_offsets(Vec.filled(512, pointer))?.len() == 513
+    let refused: Vec<Vec<Param>> = [
+        [], Vec.filled(513, pointer), [pointer, scalar], [Param { bytes: 4, pointer: true }, Param { bytes: 4, pointer: true }], [Param { bytes: 2, pointer: false }, pointer]
+        [Param { bytes: 16, pointer: false }],
+    ]
+    for params in refused { assert (try param_offsets(params)).is_err() }
+}

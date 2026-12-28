@@ -1,0 +1,71 @@
+namespace globals
+
+/// out[j] = words[j] with j = i & (n - 1), for every thread i. Here i is tid.x and n the number of words. The reference
+/// masks the index before both accesses, so nothing after out[n - 1] is written however many threads run.
+/// The words live in a global array, so its address is only known once the image is loaded.
+pub struct Program {
+    pub symbol: str
+    /// The array's own symbol. It has to differ from the entry.
+    pub array: str
+    /// 1, 2, 4, 8, 16, 32, 64, 128 or 256 words.
+    pub words: Vec<u32>
+}
+
+/// Why nothing was emitted.
+@derive(Copy, Eq)
+pub enum Reason {
+    /// Not an identifier of the checked family, or one name for both symbols.
+    Name
+    /// The number of words is not a power of two from 1 to 256.
+    Length
+    /// A word on the command line that is not a plain decimal 32-bit number.
+    Word
+    /// A relocation of a type other than the two halves of an address.
+    Kind
+    /// A relocation against anything but the array the image defines.
+    Symbol
+    /// A relocation that points before or past the array.
+    AddendOutside
+    /// A relocation inside the array but not at its start. ptxas never wrote one, so its encoding is unknown.
+    AddendUnproven
+    /// A relocation of something that is not the immediate of a MOV32I.
+    Place
+    /// A relocation of a MOV32I that already carries a constant.
+    Occupied
+    /// Two relocations of one instruction.
+    Shared
+    /// Not exactly one low and one high half.
+    Unpaired
+    /// An operand that does not fit its instruction. `lower` never makes one.
+    Encoding
+}
+
+/// The request is outside the checked family. Nothing was emitted.
+@derive(Copy, Eq)
+pub struct Refused { pub reason: Reason }
+
+/// Longest name compared with ptxas.
+const MAX_NAME: u64 = 1024
+
+/// A letter, or `_` or `$` and at least one more character, then letters, digits, `_` and `$`. PTX also allows names
+/// that start with `%`. They are refused, because its registers use them. WARP_SZ is a constant of PTX.
+priv fn is_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > MAX_NAME || s == "WARP_SZ" { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let mark = c == '_' || c == '$'
+        let digit = c >= '0' && c <= '9'
+        if !letter && !(mark && s.len() > 1) && !(digit && i > 0) { return false }
+    }
+    true
+}
+
+/// Write one complete cubin, or fail before producing any bytes.
+pub fn compile(p: Program) -> std.bytes.Bytes fails { Refused } {
+    if !is_name(p.symbol) || !is_name(p.array) || p.symbol == p.array { fail Refused { reason: .Name } }
+    let n = p.words.len()
+    if n == 0 || n > 256 || n & (n - 1) != 0 { fail Refused { reason: .Length } }
+    let array = Array { name: p.array.clone(), words: p.words.clone() }
+    container(p.symbol, array, assemble(lower(n), p.array)?)?
+}

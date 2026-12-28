@@ -1,0 +1,163 @@
+namespace submission
+
+// The host, some memory and the simulated card, wired together. Only this file knows both sides.
+
+@derive(Eq, Hash)
+pub struct Rehearsal {
+    pub host: Host
+    pub memory: Memory
+    pub engines: Vec<Engine>
+    pub card: Card
+    pub known: Vec<Known>
+}
+
+pub fn Rehearsal.new(card: Card) -> Rehearsal {
+    Rehearsal { host: Host.new(), memory: Memory.new(), engines: [], card, known: kernels() }
+}
+
+pub fn Rehearsal.attach(mut r: Rehearsal, die: u64, context: u64) -> Owner fails { Denied } {
+    let owner = r.host.attach(die, context)?
+    r.engines.push(Engine.new(owner))
+    owner
+}
+
+/// Holds, backs and maps the memory of one submission.
+pub fn Rehearsal.admit(mut r: Rehearsal, owner: Owner, wanted: Request) -> Ticket fails { Denied } {
+    let t = r.host.admit(owner, wanted)?
+    for (role, b) in wanted.blocks.all() {
+        r.memory.back(b)
+        r.memory.map(owner, b, role.card_writes())
+    }
+    t
+}
+
+/// The CPU writes the first `count` of the planned blocks, or all of them if there are fewer. Once they are armed, nobody writes them any more.
+pub fn Rehearsal.fill(mut r: Rehearsal, t: Ticket, count: u64) fails { Denied } {
+    let phase = r.host.phase(t)?
+    if !(phase is .Filling) { fail .TooEarly(phase) }
+    let p = r.host.plan_of(t)?
+    for i in 0..std.num.min(count, p.writes.len()) { r.memory.write(p.blocks.of(p.writes[i].role).backing, 0, p.writes[i].bytes.view_of()) }
+}
+
+/// Reads all of them back.
+pub fn Rehearsal.arm(mut r: Rehearsal, t: Ticket) fails { Denied } {
+    echo_all(mut r.host, r.memory, t)?
+}
+
+priv fn echo_all(mut h: Host, m: Memory, t: Ticket) fails { Denied } {
+    h.arm(t, { b => Echo { source: b.source(t.owner), bytes: m.read(b, b.bytes) } })?
+}
+
+pub fn Rehearsal.ring(mut r: Rehearsal, t: Ticket) fails { Denied } {
+    let bell = r.host.launch(t)?
+    r.deliver(bell)
+    r.host.rang(t, .Accepted)?
+}
+
+pub fn Rehearsal.deliver(mut r: Rehearsal, bell: Doorbell) { for e in mut r.engines { if e.owner == bell.owner { e.ring(bell) } } }
+
+pub fn Rehearsal.seen(r: Rehearsal, t: Ticket) -> Seen fails { Denied } {
+    let fence = r.host.plan_of(t)?.blocks.fence
+    Seen { source: fence.source(t.owner), word: std.bytes.load_u32_le(r.memory.read(fence, 4), 0) }
+}
+
+pub fn Rehearsal.poll(mut r: Rehearsal, t: Ticket) -> bool fails { Denied } {
+    let s = r.seen(t)?
+    r.host.poll(t, s)?
+}
+
+pub fn Rehearsal.publish(mut r: Rehearsal, t: Ticket) -> Output fails { Denied } {
+    let faulted = false
+    // A front end that stopped behind our fence is no good sign either.
+    for e in r.engines { if e.owner == t.owner { faulted = e.fault.is_some() || e.front is .Hung(_) } }
+    read_out(mut r.host, r.memory, t, if faulted { .Faulted } else { .Clean })?
+}
+
+priv fn read_out(mut h: Host, m: Memory, t: Ticket, health: Health) -> Output fails { Denied } {
+    h.publish(t, { b => Reading { source: b.source(t.owner), bytes: m.read(b, b.bytes), health } })?
+}
+
+pub fn Rehearsal.release(mut r: Rehearsal, t: Ticket) fails { Denied } {
+    let blocks = r.host.plan_of(t)?.blocks.clone()
+    r.host.release(t)?
+    for (_, b) in blocks.all() { r.memory.unmap(t.owner, b) }
+}
+
+/// Lets every engine do all it can. The order does not matter here, `interleavings` tries them all.
+pub fn Rehearsal.settle(mut r: Rehearsal) {
+    for e in mut r.engines {
+        while e.advance(mut r.memory, r.card, r.known) || e.compute(r.memory, r.card) || e.settle(mut r.memory) {}
+    }
+}
+
+const NAMES: [str; 4] = ["dequant", "offset", "unsigned_weight", "unsigned_offset"]
+
+/// The code of our own four kernels, straight from the emitter in sm37/.
+pub fn kernels() -> Vec<Known> {
+    let found: Vec<Known> = []
+    for i in 0u64..4 {
+        let signed = i < 2
+        let add = i % 2 == 1
+        let image = try { sm37.compile(sm37.Program {
+            symbol: NAMES[i].clone(), input: if signed { .Signed } else { .Unsigned }, steps: [.ScaleF32, if add { .AddF32 } else { .MulF32 }]
+        })? } catch { sm37.Unsupported { .. } => {
+            assert false
+            std.bytes.Bytes.new()
+        } }
+        found.push(Known { code: code_of(image.view_of()), signed, add })
+    }
+    found
+}
+
+/// The one executable section of a cubin.
+priv fn code_of(file: [u8]) -> Vec<u8> {
+    let table = std.bytes.load_u64_le(file, 40)
+    let code: Vec<u8> = []
+    for i in 0..std.bytes.load_u16_le(file, 60).to_u64() {
+        let s = table + 64 * i
+        if std.bytes.load_u64_le(file, s + 8) & 4 == 0 { continue }
+        assert code.len() == 0
+        let from = std.bytes.load_u64_le(file, s + 24)
+        code = file[from..from + std.bytes.load_u64_le(file, s + 32)].to_vec()
+    }
+    assert code.len() == 192
+    code
+}
+
+/// The launch that dispatch/ serializes under this name, at its addresses, with the blocks it lacks.
+/// Every address is made up. `q` runs through all byte values, `x` through small numbers of both signs.
+pub fn fixture(kernel: str, lanes: u64) -> Option<Request> {
+    let place: u64 = 4
+    for i in 0..4 { if NAMES[i] == kernel { place = i } }
+    if place == 4 || lanes == 0 || lanes > 1024 { return .None }
+    let code: Vec<u8> = [0 for _ in 0..0x1000]
+    let known = kernels()
+    for i in 0..4 { for j in 0..192 { code[0x80 + 0x100 * i + j] = known[i].code[j] } }
+    let words: u64 = 102
+    .Some(Request {
+        lanes, scale: 0.5, entry: 0x80 + 0x100 * place, code, units: 13
+        q: [(7 * i + 3).to_u8() for i in 0..lanes], x: [(i % 17).to_f32() * 0.25 - 2.0 for i in 0..lanes]
+        blocks: Blocks {
+            code: Block { at: 0x1240000000, bytes: 0x1000, backing: 1, place: .System }
+            bank: Block { at: 0x3456789a00, bytes: 512, backing: 2, place: .System }
+            descriptor: Block { at: 0x56789abc00, bytes: 256, backing: 3, place: .System }
+            q: Block { at: 0x7800000101, bytes: lanes, backing: 4, place: .System }
+            x: Block { at: 0x9a00001004, bytes: 4 * lanes, backing: 5, place: .System }
+            out: Block { at: 0xbcfffffe00, bytes: 4 * lanes, backing: 6, place: .System }
+            stack: Block { at: 0xde00020000, bytes: 13 * 0x20000, backing: 7, place: .Video }
+            commands: Block { at: 0xe100000000, bytes: 4 * words, backing: 8, place: .System }
+            fence: Block { at: 0xe200000040, bytes: 16, backing: 9, place: .System }
+        }
+    })
+}
+
+/// What the CPU gets for the same launch. Independent of the card's bookkeeping, not of its arithmetic.
+pub fn expected(kernel: str, r: Request) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..r.lanes {
+        let byte = if kernel.starts_with("unsigned") { r.q[i].to_f32() } else { r.q[i].to_i8().to_f32() }
+        let v = byte * r.scale
+        out.push_u32_le((if kernel.ends_with("offset") { v + r.x[i] } else { v * r.x[i] }).to_bits())
+    }
+    out.into_vec()
+}

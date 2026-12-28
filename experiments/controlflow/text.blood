@@ -1,0 +1,158 @@
+namespace flow
+
+// Instructions in the notation of NVIDIA's disassembler, both ways.
+
+pub fn hex(x: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    let started = false
+    for i in 0..16 {
+        let n = (x >> (60 - 4 * i)) & 15
+        if n != 0 || i == 15 { started = true }
+        if started { out.push(digits[n..n + 1]) }
+    }
+    "0x$out"
+}
+
+priv fn reg(r: u64) -> str { if r == ZERO_REG { "RZ" } else { "R$r" } }
+
+priv fn flag_text(f: Flag) -> str { "${if f.not { "!" } else { "" }}${if f.index == TRUE_FLAG { "PT" } else { "P${f.index}" }}" }
+
+/// A literal of 32 bits. Additions and the short signed literals show the sign.
+priv fn literal(x: u64, signed: bool) -> str { if signed && x >> 31 == 1 { "-${hex(0x100000000 - x)}" } else { hex(x) } }
+
+priv fn part_text(op: Op, p: Part, a: Arg) -> str {
+    match (p, a) {
+        (.WriteCarry, .Reg(r)) => "${reg(r)}.CC",
+        (_, .Reg(r)) => reg(r),
+        (_, .At { reg: r, plus }) => if plus == 0 { "[${reg(r)}]" } else { "[${reg(r)}+${hex(plus)}]" },
+        // As the listing prints it, before the loader has been there.
+        (_, .Half { .. }) => "0x0",
+        (_, .Bank { bank, offset }) => "c[${hex(bank)}][${hex(offset)}]",
+        (.Special, .Imm(x)) => special_name(x),
+        (_, .Imm(x)) => literal(x, p is .Signed(_) || op == .AddImm || op == .AddImmCarry),
+        (_, .Flag(f)) => flag_text(f),
+        (_, .To(x)) => hex(x),
+    }
+}
+
+/// One line of text. A branch shows the byte address it holds.
+pub fn render(i: Inst) -> str {
+    let f = form(i.op)
+    let shown: Vec<str> = []
+    let next: u64 = 0
+    for p in f.parts {
+        match p {
+            .Always => shown.push("PT"),
+            .Shown(x) => shown.push(hex(x)),
+            _ => {
+                shown.push(part_text(i.op, p, i.args[next]))
+                next += 1
+            }
+        }
+    }
+    let guard = if i.when == ALWAYS { "" } else { "@${flag_text(i.when)} " }
+    if shown.is_empty() { "$guard${f.name}" } else { "$guard${f.name} ${std.text.join(shown, ", ")}" }
+}
+
+priv fn read_hex(s: str) -> Option<u64> {
+    let digits = "0123456789abcdef"
+    if !s.starts_with("0x") || s.len() < 3 || s.len() > 18 { return .None }
+    let out: u64 = 0
+    for i in 2..s.len() {
+        let at = digits.find(s[i..i + 1]) catch { NotFound => return .None }
+        out = (out << 4) | at
+    }
+    .Some(out)
+}
+
+priv fn read_number(s: str) -> Option<u64> {
+    if s.starts_with("-") {
+        let x = read_hex(s[1..s.len()].clone())?
+        return if x == 0 || x > 0x80000000 { .None } else { .Some(0x100000000 - x) }
+    }
+    read_hex(s)
+}
+
+priv fn read_reg(s: str) -> Option<u64> {
+    if s == "RZ" { return .Some(ZERO_REG) }
+    if !s.starts_with("R") { return .None }
+    let n = std.num.parse_u64(s[1..s.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n < ZERO_REG && "R$n" == s { .Some(n) } else { .None }
+}
+
+priv fn read_flag(s: str) -> Option<Flag> {
+    let not = s.starts_with("!")
+    let name = if not { s[1..s.len()] } else { s[0..s.len()] }
+    if name == "PT" { return .Some(Flag { index: TRUE_FLAG, not }) }
+    if name.len() != 2 || !name.starts_with("P") { return .None }
+    let n = std.num.parse_u64(name[1..2]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n < TRUE_FLAG { .Some(Flag { index: n, not }) } else { .None }
+}
+
+/// c[0x0][0x140]
+priv fn read_bank(s: str) -> Option<Arg> {
+    if !s.starts_with("c[") || !s.ends_with("]") { return .None }
+    let middle = s.find("][") catch { NotFound => return .None }
+    .Some(.Bank { bank: read_hex(s[2..middle].clone())?, offset: read_hex(s[middle + 2..s.len() - 1].clone())? })
+}
+
+/// [R2] or [R2+0x100]
+priv fn read_place(s: str) -> Option<Arg> {
+    if !s.starts_with("[") || !s.ends_with("]") { return .None }
+    let inside = s[1..s.len() - 1].clone()
+    let plus = inside.find("+") catch { NotFound => return .Some(.At { reg: read_reg(inside)?, plus: 0 }) }
+    .Some(.At { reg: read_reg(inside[0..plus].clone())?, plus: read_hex(inside[plus + 1..inside.len()].clone())? })
+}
+
+priv fn read_part(p: Part, s: str) -> Option<Arg> {
+    match p {
+        .Write(_) | .Data(_) | .Read(_) => .Some(.Reg(read_reg(s)?)),
+        .WriteCarry => if s.ends_with(".CC") { .Some(.Reg(read_reg(s[0..s.len() - 3].clone())?)) } else { .None },
+        .Wide(_) | .Near(_) | .Pair => read_place(s),
+        .Bank { .. } => read_bank(s),
+        .Literal { .. } | .Signed(_) => .Some(.Imm(read_number(s)?)),
+        .Special => {
+            for x in 0..64 { if special_name(x) != "" && special_name(x) == s { return .Some(.Imm(x)) } }
+            .None
+        }
+        .WriteFlag | .ReadFlag(_) | .Truth(_) => .Some(.Flag(read_flag(s)?)),
+        .Target => .Some(.To(read_hex(s)?)),
+        .Always | .Shown(_) => .None,
+    }
+}
+
+/// Read the operands of one form, or None if they do not fit it.
+priv fn read_operands(f: Form, words: Vec<str>) -> Option<Vec<Arg>> {
+    if words.len() != f.parts.len() { return .None }
+    let args: Vec<Arg> = []
+    for k in 0..words.len() {
+        match f.parts[k] {
+            .Always => if words[k] != "PT" { return .None },
+            .Shown(x) => if words[k] != hex(x) { return .None },
+            p => args.push(read_part(p, words[k])?),
+        }
+    }
+    .Some(args)
+}
+
+/// The instruction a line of text stands for. Its operands have the right kind. Whether it has an
+/// encoding is for `encode` to say. A branch target must be a byte address here.
+pub fn parse(rows: Vec<Row>, line: str) -> Option<Inst> {
+    let rest = line.trim()
+    let when = ALWAYS
+    if rest.starts_with("@") {
+        let gap = rest.find(" ") catch { NotFound => return .None }
+        when = read_flag(rest[1..gap].clone())?
+        rest = rest[gap + 1..rest.len()].trim()
+    }
+    let gap = rest.find(" ") catch { NotFound => rest.len() }
+    let name = rest[0..gap].clone()
+    let words: Vec<str> = []
+    if gap < rest.len() { for w in rest[gap + 1..rest.len()].clone().split(",") { words.push(w.trim()) } }
+    for r in rows {
+        if r.form.name != name { continue }
+        if read_operands(r.form, words) is .Some(args) { return .Some(Inst { op: r.op, when, args }) }
+    }
+    .None
+}

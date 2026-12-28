@@ -1,0 +1,78 @@
+namespace swapbind
+
+// Whether what a driver says about a die, a function or an address can be true. The launch contract asks another
+// question: whether the kernel fits. An answer that is merely too small is refused, and the driver stays trusted.
+// One that cannot be right is a contradiction, and nothing else that this driver says counts for much.
+
+// The limits of compute capability 3.7, from the general specifications in NVIDIA's CUDA C++ Programming Guide. A die may
+// claim less. No upper limit is needed for the grid, whose first dimension goes up to the largest i32. The most registers of a block,
+// `BLOCK_REGISTERS`, and what a block occupies, `occupied_registers`, are those of experiments/dispatch. steps.sh takes
+// their lines from there into occupancy.blood, so there is no second formula here.
+priv const WARP: i32 = 32
+priv const MOST_THREADS: i32 = 1024 // of a block, and also of its first dimension
+priv const MOST_SHARED: i32 = 49152 // bytes of a block
+priv const MOST_THREAD_REGISTERS: i32 = 255
+
+/// What the kernel's code names, R0 to R11, and what its image asks for.
+priv const KERNEL_REGISTERS: i32 = 12
+/// The threads of the blocks that we launch.
+priv const KERNEL_THREADS: i32 = 64
+
+/// Two buffers, and a die of a K80 has 12 GB. A driver has less to give, and says so itself.
+priv const LARGEST_BUFFER: u64 = 6 << 30
+
+/// cuda.h promises memory "suitably aligned for any kind of variable". The widest in vector_types.h want 16 bytes.
+priv const ALIGNMENT: u64 = 16
+
+/// What the driver says about a die.
+@derive(Copy)
+priv struct Die {
+    /// The driver's number for it, not the ordinal.
+    number: i32
+    device: swap_launch.Device
+    registers: i32
+}
+
+/// The contract's session for a die that can run this many blocks of the kernel. The 1 stands for a context, so that a die
+/// that cannot run it never gets a real one.
+priv fn admit_die(d: Die, blocks: u64) -> swap_launch.Session fails { Trouble } {
+    let v = d.device
+    // The limits below are those of one compute capability. Another die is a wrong die, and no lie.
+    if v.major == 3 && v.minor == 7 {
+        if v.warp != WARP { fail contradiction(.Qualify, "warps of ${v.warp} lanes on compute capability 3.7") }
+        for (what, claimed, most) in [
+            ("threads per block", v.threads_per_block, MOST_THREADS), ("lanes along x", v.block_x, MOST_THREADS)
+            ("shared bytes per block", v.shared_per_block, MOST_SHARED), ("registers per block", d.registers, BLOCK_REGISTERS.to_i32())
+        ] {
+            if claimed > most { fail contradiction(.Qualify, "$claimed $what, more than the $most of compute capability 3.7") }
+        }
+        if v.block_x > v.threads_per_block {
+            fail contradiction(.Qualify, "${v.block_x} lanes along x in blocks of at most ${v.threads_per_block} threads")
+        }
+    }
+    let session = swap_launch.Session.open(v, 1) catch { swap_launch.InvalidLaunch { why } => fail refused(.Qualify, why) }
+    if d.registers < demand(KERNEL_THREADS, KERNEL_REGISTERS) { fail refused(.Qualify, "not enough registers for a block") }
+    if blocks > v.grid_x.to_u64() { fail refused(.Qualify, "too many blocks for this device") }
+    session
+}
+
+/// Whether the answers about the function fit the image that was loaded and the die it is on. The contract compares the
+/// code version and the shared memory in `Session.load`.
+priv fn check_function(d: Die, threads: i32, registers: i32) fails { Trouble } {
+    if threads > d.device.threads_per_block {
+        fail contradiction(.Describe, "$threads threads per block, more than the ${d.device.threads_per_block} of the device")
+    }
+    if registers < KERNEL_REGISTERS || registers > MOST_THREAD_REGISTERS {
+        fail contradiction(.Describe, "$registers registers for code that uses $KERNEL_REGISTERS")
+    }
+    // The blocks that we launch, and the largest that the driver promises for this function.
+    for lanes in [KERNEL_THREADS, threads] {
+        let wanted = demand(lanes, registers)
+        if wanted > d.registers {
+            fail contradiction(.Describe, "$lanes threads with $registers registers occupy $wanted, more than the ${d.registers} of a block")
+        }
+    }
+}
+
+/// `check_function` and `admit_die` bound both numbers first, by 1,024 and 255.
+priv fn demand(threads: i32, registers: i32) -> i32 { occupied_registers(threads.to_u64(), registers.to_u64()).to_i32() }

@@ -1,0 +1,62 @@
+namespace dual
+
+/// The request as the parent has it.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Request {
+    entry: str
+    scale: u64
+    q: str
+    x: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Joint {
+    run: str
+    plan: Vec<wire.Half>
+    done: Vec<wire.Done>
+}
+
+@derive(std.Json)
+priv struct Joined { out: str }
+
+/// `plan split` turns a request on stdin into two lines, `plan join` two results into one. Links no driver.
+/// Exit status 0, or 2 without output.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        let inbox = std.bytes.Bytes.new()
+        let .Some(line) = wire.next_line(mut inbox) else { return 2 }
+        let answer = try {
+            match args[0] {
+                "split" => split_line(line)?
+                "join" => join_line(line)?
+                _ => fail Unfit { why: "expected split or join" }
+            }
+        } catch {
+            Unfit { why } => {
+                std.sys.Stdio.eprintln(why)
+                return 2
+            }
+            std.json.Bad { .. } | std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("malformed request")
+                return 2
+            }
+        }
+        if wire.say(answer) { 0 } else { 1 }
+    }
+}
+
+priv fn split_line(line: str) -> str fails { Unfit, std.json.Bad, std.Malformed } {
+    let r = std.json.decode<Request>(line)?
+    if r.scale > std.u32.MAX { fail Unfit { why: "scale is not FP32" } }
+    let two = halves(r.entry, std.enc.hex_decode_vec(r.q)?, std.f32.from_bits(r.scale.to_u32()), std.enc.hex_decode_vec(r.x)?)?
+    "${std.json.encode(two[0])}\n${std.json.encode(two[1])}"
+}
+
+priv fn join_line(line: str) -> str fails { Unfit, std.json.Bad } {
+    let j = std.json.decode<Joint>(line)?
+    std.json.encode(Joined { out: std.enc.hex_str(join(j.run, j.plan, j.done)?) })
+}

@@ -1,0 +1,247 @@
+namespace gpuc
+
+/// R0 up to `registers` - 1 exist, and never more than R254. Reserved ones are only for values
+/// pinned to them.
+pub struct Limits { pub registers: u64, pub reserved: Vec<u64> }
+
+/// Values that get registers together, and when the first of them is written.
+priv struct Unit { values: Vec<u64>, from: u64 }
+
+priv struct Search {
+    all: Vec<Range>
+    regs: Vec<u64>
+    /// The values given to each register so far.
+    held: Vec<Vec<u64>>
+    reserved: Vec<u64>
+    /// Registers in the largest group any value here belongs to, and at least two.
+    block: u64
+    steps: u64
+    /// States from which the rest did not fit.
+    dead: Set<Vec<u64>>
+}
+
+const UNPLACED: u64 = 0xffff
+
+/// One register per value, CARRY or PRED for the flags. Tries the lowest register first and backs up
+/// when stuck, so NoCapacity means every choice was ruled out. SearchLimit means it was not.
+pub fn allocate(code: Code, limits: Limits, steps: u64) -> Vec<u64> fails { Refused } {
+    let live = most_live(code)?
+    let registers = std.num.min(limits.registers, ZERO_REG)
+    let none = Refused { why: .NoCapacity { registers, live } }
+    if live > registers { fail none }
+    let s = Search {
+        all: ranges(code)?,
+        regs: Vec.filled(code.classes.len(), UNPLACED),
+        held: [[] for _ in 0..registers],
+        reserved: limits.reserved.clone(),
+        block: if code.fours.is_empty() { 2 } else { 4 },
+        steps,
+        dead: Set.new(),
+    }
+    let groups = code.groups()
+    // One value of a group fixes the others. Settling pins here keeps a contradiction from turning
+    // into a long search.
+    for (v, r) in code.pins {
+        let g = group_of(groups, v)
+        let at = g.find_index({ x => x == v }) ?? 0
+        if r < at || (r - at) % g.len() != 0 { fail Refused { why: .PairBroken { low: g[0], high: g[g.len() - 1] } } }
+        hold(mut s, v, r, true, live)?
+        for i in 0..g.len() {
+            // The others may have the same right to a reserved register from pins of their own.
+            if i != at { hold(mut s, g[i], r - at + i, code.pins.contains((g[i], r - at + i)), live)? }
+        }
+    }
+    // In the order the values are written. A group takes its place when its first value is written.
+    let units: Vec<Unit> = []
+    let seen = Vec.filled(code.classes.len(), false)
+    for i in code.insts {
+        for v in i.effects().writes {
+            if code.classes[v] != .Word {
+                s.regs[v] = flag_of(code.classes[v])
+                continue
+            }
+            if seen[v] || s.regs[v] != UNPLACED { continue }
+            let values = group_of(groups, v)
+            for x in values { seen[x] = true }
+            units.push(Unit { values, from: s.all[v].from })
+        }
+    }
+    if !place_units(mut s, units, 0)? { fail none }
+    check_allocation(code, s.regs, limits)?
+    s.regs
+}
+
+/// The group a value belongs to, or the value alone.
+priv fn group_of(groups: Vec<Vec<u64>>, v: u64) -> Vec<u64> {
+    for g in groups { if g.contains(v) { return g.clone() } }
+    [v]
+}
+
+/// Fix one value before the search starts.
+priv fn hold(mut s: Search, v: u64, r: u64, by_pin: bool, live: u64) fails { Refused } {
+    if r >= s.held.len() { fail Refused { why: .NoCapacity { registers: s.held.len(), live } } }
+    if s.regs[v] == r { return }
+    if s.regs[v] != UNPLACED { fail Refused { why: .PinIgnored { value: v, reg: r } } }
+    if !by_pin && s.reserved.contains(r) { fail Refused { why: .Reserved { value: v, reg: r } } }
+    for other in s.held[r] { if s.all[v].overlaps(s.all[other]) { fail Refused { why: .Overlap { a: other, b: v, reg: r } } } }
+    s.regs[v] = r
+    s.held[r].push(v)
+}
+
+/// Free for all of the value's life.
+priv fn is_free(s: Search, v: u64, r: u64) -> bool {
+    if r >= s.held.len() || s.reserved.contains(r) { return false }
+    for other in s.held[r] { if s.all[v].overlaps(s.all[other]) { return false } }
+    true
+}
+
+/// Everything about the registers that can still matter once a value starting at `now` is next.
+/// Values come in the order they are written, so a register's past is only the end of its last
+/// value. A block is as many registers as the largest group takes. Blocks without a reserved
+/// register are sorted, because they are interchangeable. None if the state does not fit the
+/// packing of 30 bits a register.
+priv fn state_key(s: Search, at: u64, now: u64) -> Option<Vec<u64>> {
+    let cells: Vec<u64> = []
+    for r in 0..s.held.len() {
+        let busy: u64 = 0
+        let later: Option<Range> = .None
+        for v in s.held[r] {
+            let x = s.all[v]
+            if x.to < now { continue }
+            if x.to >= 1023 { return .None }
+            if x.from <= now { busy = std.num.max(busy, x.to + 1) }
+            else {
+                if later.is_some() { return .None }
+                later = .Some(x)
+            }
+        }
+        cells.push(if later is .Some(x) { (busy << 20) | ((x.from + 1) << 10) | (x.to + 1) } else { busy << 20 })
+    }
+    let key: Vec<u64> = [at]
+    let alike: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    while start < cells.len() {
+        let end = start + s.block
+        if end > cells.len() || s.reserved.find_index({ r => start <= r && r < end }) is .Some(_) {
+            for r in start..std.num.min(end, cells.len()) { key.push(cells[r]) }
+        } else {
+            let first = (cells[start] << 30) | cells[start + 1]
+            let second = if s.block == 4 { (cells[start + 2] << 30) | cells[start + 3] } else { 0 }
+            let i: u64 = 0
+            while i < alike.len() && (alike[i].0 < first || (alike[i].0 == first && alike[i].1 < second)) { i += 1 }
+            alike.insert(i, (first, second)) catch { NotFound { .. } => return .None }
+        }
+        start = end
+    }
+    for (first, second) in alike {
+        key.push(first)
+        if s.block == 4 { key.push(second) }
+    }
+    .Some(key)
+}
+
+priv fn place_units(mut s: Search, units: Vec<Unit>, at: u64) -> bool fails { Refused } {
+    if at == units.len() { return true }
+    let size = units[at].values.len()
+    let key = state_key(s, at, units[at].from)
+    if key is .Some(k) && s.dead.contains(k) { return false }
+    for r in 0..s.held.len() {
+        if r % size != 0 { continue }
+        if s.steps == 0 { fail Refused { why: .SearchLimit } }
+        s.steps -= 1
+        let i: u64 = 0
+        while i < size && is_free(s, units[at].values[i], r + i) { i += 1 }
+        if i < size { continue }
+        for i in 0..size {
+            s.regs[units[at].values[i]] = r + i
+            s.held[r + i].push(units[at].values[i])
+        }
+        if place_units(mut s, units, at + 1)? { return true }
+        for i in 0..size { s.held[r + i].truncate(s.held[r + i].len() - 1) }
+    }
+    if key is .Some(k) { let _ = s.dead.insert(k.clone()) }
+    false
+}
+
+/// The smallest register count that works. Every smaller count was ruled out.
+pub fn fewest(code: Code, reserved: Vec<u64>, steps: u64) -> u64 fails { Refused } {
+    let live = most_live(code)?
+    for n in live..=ZERO_REG {
+        let ok = try {
+            let _ = allocate(code, Limits { registers: n, reserved: reserved.clone() }, steps)?
+            true
+        } catch { Refused { why: .NoCapacity { .. } } => false, Refused { why } => fail Refused { why } }
+        if ok { return n }
+    }
+    fail Refused { why: .NoCapacity { registers: ZERO_REG, live } }
+}
+
+/// Bounds, reserved registers, pins and groups. Lifetimes are the caller's job.
+priv fn check_constraints(code: Code, regs: Vec<u64>, limits: Limits) fails { Refused } {
+    if regs.len() != code.classes.len() { fail Refused { why: .WrongSize } }
+    for v in 0..regs.len() {
+        let r = regs[v]
+        if code.classes[v] != .Word {
+            if r != flag_of(code.classes[v]) { fail Refused { why: .OutOfRange { value: v, reg: r } } }
+            continue
+        }
+        if r >= limits.registers || r >= ZERO_REG { fail Refused { why: .OutOfRange { value: v, reg: r } } }
+        if limits.reserved.contains(r) && !code.pins.contains((v, r)) { fail Refused { why: .Reserved { value: v, reg: r } } }
+    }
+    for (v, r) in code.pins { if regs[v] != r { fail Refused { why: .PinIgnored { value: v, reg: r } } } }
+    for g in code.groups() {
+        for i in 0..g.len() {
+            if regs[g[0]] % g.len() != 0 || regs[g[i]] != regs[g[0]] + i { fail Refused { why: .PairBroken { low: g[0], high: g[g.len() - 1] } } }
+        }
+    }
+}
+
+/// Accept an assignment only if no two live ranges share a register.
+pub fn check_allocation(code: Code, regs: Vec<u64>, limits: Limits) fails { Refused } {
+    let all = ranges(code)?
+    check_constraints(code, regs, limits)?
+    for a in 0..regs.len() {
+        for b in a + 1..regs.len() {
+            if code.classes[a] == .Word && code.classes[b] == .Word && regs[a] == regs[b] && all[a].overlaps(all[b]) {
+                fail Refused { why: .Overlap { a, b, reg: regs[a] } }
+            }
+        }
+    }
+}
+
+/// The same question without live ranges. Walk the code and remember which value each register
+/// holds. Every read must find its own value.
+pub fn replay_allocation(code: Code, regs: Vec<u64>, limits: Limits) fails { Refused } {
+    check_code(code)?
+    check_constraints(code, regs, limits)?
+    let holds: Vec<Option<u64>> = Vec.filled(PRED + 1, .None)
+    for i in code.insts {
+        let e = i.effects()
+        for v in e.reads { expect_value(holds, regs[v], v)? }
+        for v in e.writes { holds[regs[v]] = .Some(v) }
+    }
+    for v in code.live_out { expect_value(holds, regs[v], v)? }
+}
+
+priv fn expect_value(holds: Vec<Option<u64>>, reg: u64, v: u64) fails { Refused } {
+    if holds[reg] == .Some(v) { return }
+    fail Refused { why: .Overlap { a: v, b: holds[reg] ?? v, reg } }
+}
+
+/// Put the registers into the instructions. Whether they are good ones is for `check_allocation`.
+pub fn place(code: Code, regs: Vec<u64>) -> Vec<Slot> fails { Refused } {
+    check_code(code)?
+    if regs.len() != code.classes.len() { fail Refused { why: .WrongSize } }
+    [Slot { op: i.op, d: field(i.d, regs), a: field(i.a, regs), b: field(i.b, regs), c: field(i.c, regs) } for i in code.insts]
+}
+
+priv fn field(a: Arg, regs: Vec<u64>) -> Field {
+    match a {
+        .Absent => .Absent,
+        .Val(v) => .Reg(regs[v]),
+        .Pair(v, _) | .Four(v) => .Reg(regs[v]),
+        .Zero => .Reg(ZERO_REG),
+        .Bank(offset) => .Bank(offset),
+        .Imm(x) => .Imm(x),
+    }
+}

@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>blood-qepler — FrankenLABS</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{--bg:#0e0e10;--srf:#18181b;--tx:#d4d4d8;--mut:#9a9aa0;--acc:#e05545;--str:#52525b;--mono:ui-monospace,"Cascadia Mono",Consolas,monospace}
+html{scroll-behavior:smooth}
+body{background:var(--bg);color:var(--tx);font:1rem/1.65 var(--mono);padding:2.5rem 1.25rem 0}
+main{max-width:44rem;margin:0 auto;padding-bottom:3rem}
+h1{font-size:1.35rem;font-weight:700;letter-spacing:-.02em;margin-bottom:.25rem}
+h2{font-size:1.1rem;font-weight:700;margin:2.5rem 0 .75rem;color:var(--acc)}
+h3{font-size:.95rem;font-weight:700;margin:1.5rem 0 .5rem}
+p,li{margin-bottom:.6rem}
+a{color:var(--acc);text-decoration:underline;text-underline-offset:2px}
+a:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+code{background:var(--srf);padding:.1em .35em;font-size:.9em}
+ul{padding-left:1.25rem}
+.tag{color:var(--mut);font-size:.85rem;margin-bottom:1.5rem}
+.warn{background:var(--srf);border-left:3px solid var(--acc);padding:.75rem 1rem;margin:1.25rem 0;font-size:.9rem}
+.die-wrap{margin:1.5rem 0 2rem}
+.die-wrap svg{width:100%;height:auto;display:block}
+.die-wrap svg .region{transition:opacity .3s}
+.die-wrap svg .region.dim{opacity:.3}
+.die-note{font-size:.8rem;color:var(--mut);margin-top:.35rem}
+.bars{margin:1rem 0}
+.bar-row{display:grid;grid-template-columns:1fr 1fr 3.5rem;gap:.5rem;align-items:center;margin-bottom:.6rem;font-size:.85rem}
+.bar-track{background:var(--srf);height:1.5rem;position:relative;overflow:hidden}
+.bar-fill{height:100%;position:absolute;top:0;left:0}
+.bar-fill.ours{background:var(--acc)}
+.bar-fill.nv{background:var(--str)}
+.bar-label{color:var(--mut)}
+.bar-pct{color:var(--tx);font-weight:700;text-align:right}
+footer{max-width:44rem;margin:0 auto;padding:2rem 0 3rem;border-top:1px solid var(--srf);font-size:.85rem;color:var(--mut)}
+
+@media(max-width:480px){
+.bar-row{grid-template-columns:1fr 3rem;gap:.4rem}
+.bar-track{grid-column:1/-1;height:1.25rem}
+.bar-label{grid-column:1/-1}
+.bar-pct{grid-column:2;grid-row:1}
+}
+@media(prefers-reduced-motion:reduce){
+*,*::before,*::after{transition:none!important;animation:none!important}
+html{scroll-behavior:auto}
+}
+.xlate{position:relative;display:grid;grid-template-columns:1fr 1fr;gap:0 2.5rem;margin:1.25rem 0}
+.xlate-col{display:flex;flex-direction:column;gap:.5rem}
+.xlate-row{display:flex;flex-direction:column;gap:.15rem;padding:.3rem .4rem;background:var(--srf);border-radius:2px;min-height:2.4rem;justify-content:center}
+.xlate-num{font-size:.7rem;color:var(--mut)}
+.xlate-row code{background:none;padding:0;font-size:.8rem;color:var(--tx);word-break:break-all}
+.xlate-hex{font-size:.7rem;color:var(--mut);letter-spacing:.05em}
+.xlate-lines{position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;overflow:visible}
+.xlate-lines path{stroke:var(--acc);stroke-width:1.2;fill:none;opacity:.7}
+.table-caption{font-size:.85rem;color:var(--mut);margin-bottom:1rem}
+@media(max-width:600px){
+.xlate{grid-template-columns:1fr;gap:1rem}
+.xlate-lines{display:none}
+.xlate-src{order:1}
+.xlate-dst{order:2}
+.xlate-from{font-size:.7rem;color:var(--acc);margin-bottom:.1rem}
+}
+@media(min-width:601px){
+.xlate-from{display:none}
+}
+</style>
+</head>
+<body>
+
+
+
+<main>
+
+<header>
+<h1>blood-qepler</h1>
+<p class="tag">By FrankenLABS · MIT license</p>
+</header>
+
+<section id="intro">
+<p>A compiler, a launcher and a test bench for the Tesla K80, written in the programming language Blood. It writes finished machine code for the card without NVIDIA's compilers, <code>nvcc</code> and <code>ptxas</code>.</p>
+
+<p class="table-caption">A real kernel that ran on a K80 on 25 December 2026. Every byte of the finished file equals what NVIDIA's own assembler makes. The table shows only the instructions that do the work; the rest of the kernel computes addresses.</p>
+
+<div class="xlate" id="xlate">
+<div class="xlate-col xlate-src">
+<div class="xlate-row" data-i="0"><span class="xlate-num">0</span><code>.LaneX</code></div>
+<div class="xlate-row" data-i="1"><span class="xlate-num">1</span><code>.Load { buffer: 0, index: 0 }</code></div>
+<div class="xlate-row" data-i="2"><span class="xlate-num">2</span><code>.ToF32(1)</code></div>
+<div class="xlate-row" data-i="3"><span class="xlate-num">3</span><code>.Scalar(1)</code></div>
+<div class="xlate-row" data-i="4"><span class="xlate-num">4</span><code>.Mul(2, 3)</code></div>
+<div class="xlate-row" data-i="5"><span class="xlate-num">5</span><code>.Load { buffer: 2, index: 0 }</code></div>
+<div class="xlate-row" data-i="6"><span class="xlate-num">6</span><code>.Mul(4, 5)</code></div>
+<div class="xlate-row" data-i="7"><span class="xlate-num">7</span><code>.Store { buffer: 3, index: 0, value: 6 }</code></div>
+</div>
+<svg class="xlate-lines" id="xlate-lines" aria-hidden="true" focusable="false"></svg>
+<div class="xlate-col xlate-dst">
+<div class="xlate-row" data-i="0"><span class="xlate-from">from 0</span><code>S2R R7, SR_TID.X</code><span class="xlate-hex">86400000109c001e</span></div>
+<div class="xlate-row" data-i="1"><span class="xlate-from">from 1</span><code>LD.E.S8 R2, [R2]</code><span class="xlate-hex">c1800000001c0808</span></div>
+<div class="xlate-row" data-i="2"><span class="xlate-from">from 5</span><code>LD.E R4, [R4]</code><span class="xlate-hex">c4800000001c1010</span></div>
+<div class="xlate-row" data-i="3"><span class="xlate-from">from 2</span><code>I2F.F32.S16 R0, R2</code><span class="xlate-hex">e5c00000011c9802</span></div>
+<div class="xlate-row" data-i="4"><span class="xlate-from">from 3, 4</span><code>FMUL R0, R0, c[0x0][0x148]</code><span class="xlate-hex">63400000291c0002</span></div>
+<div class="xlate-row" data-i="5"><span class="xlate-from">from 6</span><code>FMUL R0, R0, R4</code><span class="xlate-hex">e3400000021c0002</span></div>
+<div class="xlate-row" data-i="6"><span class="xlate-from">from 7</span><code>ST.E [R6], R0</code><span class="xlate-hex">e4800000001c1800</span></div>
+<div class="xlate-row" data-i="7"><code>EXIT</code><span class="xlate-hex">18000000001c003c</span></div>
+</div>
+</div>
+<div class="die-wrap">
+<svg viewBox="0 0 400 240" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Schematic of the Tesla K80 board: two GK210 chips side by side, each with 13 SMX blocks, 1.5 MB L2 cache, six memory controllers and 12 GB memory. A PCIe switch sits between them and the slot.">
+<rect x="2" y="2" width="396" height="236" rx="3" stroke="#52525b" stroke-width="1"/>
+<g class="region" data-r="intro">
+<rect x="16" y="16" width="168" height="152" rx="2" stroke="#52525b" stroke-width="1"/>
+<text x="100" y="36" fill="#d4d4d8" font-size="9" text-anchor="middle" font-family="monospace" font-weight="bold">GK210 — Chip A</text>
+<g stroke="#52525b" stroke-width=".6">
+<rect x="26" y="48" width="28" height="20" rx="1"/><rect x="60" y="48" width="28" height="20" rx="1"/><rect x="94" y="48" width="28" height="20" rx="1"/><rect x="128" y="48" width="28" height="20" rx="1"/>
+<rect x="26" y="74" width="28" height="20" rx="1"/><rect x="60" y="74" width="28" height="20" rx="1"/><rect x="94" y="74" width="28" height="20" rx="1"/><rect x="128" y="74" width="28" height="20" rx="1"/>
+<rect x="26" y="100" width="28" height="20" rx="1"/><rect x="60" y="100" width="28" height="20" rx="1"/><rect x="94" y="100" width="28" height="20" rx="1"/><rect x="128" y="100" width="28" height="20" rx="1"/>
+<rect x="156" y="48" width="18" height="20" rx="1"/>
+</g>
+<text x="100" y="132" fill="#9a9aa0" font-size="7" text-anchor="middle" font-family="monospace">13 SMX (of 15)</text>
+<rect x="26" y="140" width="148" height="14" rx="1" stroke="#52525b" stroke-width=".6"/>
+<text x="100" y="150" fill="#9a9aa0" font-size="6" text-anchor="middle" font-family="monospace">L2 cache 1.5 MB</text>
+</g>
+<g class="region" data-r="intro">
+<rect x="216" y="16" width="168" height="152" rx="2" stroke="#52525b" stroke-width="1"/>
+<text x="300" y="36" fill="#d4d4d8" font-size="9" text-anchor="middle" font-family="monospace" font-weight="bold">GK210 — Chip B</text>
+<g stroke="#52525b" stroke-width=".6">
+<rect x="226" y="48" width="28" height="20" rx="1"/><rect x="260" y="48" width="28" height="20" rx="1"/><rect x="294" y="48" width="28" height="20" rx="1"/><rect x="328" y="48" width="28" height="20" rx="1"/>
+<rect x="226" y="74" width="28" height="20" rx="1"/><rect x="260" y="74" width="28" height="20" rx="1"/><rect x="294" y="74" width="28" height="20" rx="1"/><rect x="328" y="74" width="28" height="20" rx="1"/>
+<rect x="226" y="100" width="28" height="20" rx="1"/><rect x="260" y="100" width="28" height="20" rx="1"/><rect x="294" y="100" width="28" height="20" rx="1"/><rect x="328" y="100" width="28" height="20" rx="1"/>
+<rect x="356" y="48" width="18" height="20" rx="1"/>
+</g>
+<text x="300" y="132" fill="#9a9aa0" font-size="7" text-anchor="middle" font-family="monospace">13 SMX (of 15)</text>
+<rect x="226" y="140" width="148" height="14" rx="1" stroke="#52525b" stroke-width=".6"/>
+<text x="300" y="150" fill="#9a9aa0" font-size="6" text-anchor="middle" font-family="monospace">L2 cache 1.5 MB</text>
+</g>
+<rect x="188" y="88" width="24" height="44" rx="2" stroke="#52525b" stroke-width="1"/>
+<text x="200" y="107" fill="#9a9aa0" font-size="5.5" text-anchor="middle" font-family="monospace">PCIe</text>
+<text x="200" y="115" fill="#9a9aa0" font-size="5.5" text-anchor="middle" font-family="monospace">switch</text>
+<line x1="184" y1="100" x2="188" y2="100" stroke="#52525b" stroke-width=".8"/>
+<line x1="212" y1="100" x2="216" y2="100" stroke="#52525b" stroke-width=".8"/>
+<rect x="170" y="190" width="60" height="14" rx="2" stroke="#52525b" stroke-width="1"/>
+<text x="200" y="200" fill="#9a9aa0" font-size="6" text-anchor="middle" font-family="monospace">PCIe slot</text>
+<line x1="200" y1="190" x2="200" y2="132" stroke="#52525b" stroke-width=".8"/>
+<line x1="200" y1="132" x2="188" y2="132" stroke="#52525b" stroke-width=".8"/>
+<line x1="212" y1="132" x2="200" y2="132" stroke="#52525b" stroke-width=".8"/>
+<text x="200" y="220" fill="#9a9aa0" font-size="6" text-anchor="middle" font-family="monospace">Schematic — not to scale</text>
+<text x="100" y="232" fill="#9a9aa0" font-size="6" text-anchor="middle" font-family="monospace">6 mem ctrl · 12 GB</text>
+<text x="300" y="232" fill="#9a9aa0" font-size="6" text-anchor="middle" font-family="monospace">6 mem ctrl · 12 GB</text>
+</svg>
+</div>
+</section>
+
+<section id="why">
+<h2>Why</h2>
+<p>NVIDIA no longer supports the card. CUDA 11 is the last toolkit that compiles for it and 470 the last driver. The cards are cheap, have 24 GB of memory on two chips and can still run language models at home.</p>
+<p>Each GK210 chip on the board has 13 working SMX compute blocks (the design has 15, two are switched off), 1.5 MB of L2 cache, six memory controllers and 12 GB of its own memory. A PCIe switch sits between the two chips and the slot; the chips are not joined directly.</p>
+</section>
+
+<section id="what">
+<h2>What it does</h2>
+<p>blood-qepler does the work of <code>nvcc</code> and <code>ptxas</code> for a few kernels. You write a kernel in Blood, the compiler turns it into instructions for the K80's SMX cores, the launcher loads it, and the test bench runs it and checks the answer. Today the compiler finishes only 14 instruction sequences it already knows and drafts anything else. The separate scheduler, loop compiler and image writer are outside this release. NVIDIA's driver and its library are still needed. On our K80 a separate program loaded and ran the kernels; the launcher in this release is built for a stand-in for NVIDIA's library. A lock keeps it there; it stops accidents, not somebody who means to.</p>
+<p>The main tools were tested with mistakes planted on purpose, to see if the tests notice them. Reviewers who hadn't built a part checked it, and several versions were thrown away.</p>
+</section>
+
+<section id="results">
+<h2>Results</h2>
+<p>On 25 December 2026, six of its kernels ran on a real K80, on one of its two chips. The next day a few small measuring kernels ran there too; they aren't part of this release. The records of those runs aren't published.</p>
+<p>Our two sum kernels gave the right answer every time: <strong>642,536 different sums</strong> in the timed run.</p>
+
+<h3>Speed against an earlier CUDA version of the sum</h3>
+<p>Same card, 562 MHz. The CUDA version is our earlier one of the same sum, built with NVIDIA's <code>ptxas</code>. Each bar shows how much less time a version takes. A red bar means blood-qepler is faster; a grey bar means the CUDA version is faster. The number beside each bar is the percentage of time saved.</p>
+
+<div class="bars">
+<div class="bar-row">
+<span class="bar-label">Wide shape (qepler faster)</span>
+<div class="bar-track"><div class="bar-fill ours" style="width:8.6%"></div></div>
+<span class="bar-pct">8.6%</span>
+</div>
+<div class="bar-row">
+<span class="bar-label">Long single sums (best)</span>
+<div class="bar-track"><div class="bar-fill ours" style="width:17.1%"></div></div>
+<span class="bar-pct">17.1%</span>
+</div>
+<div class="bar-row">
+<span class="bar-label">Long single sums (worst)</span>
+<div class="bar-track"><div class="bar-fill ours" style="width:6.9%"></div></div>
+<span class="bar-pct">6.9%</span>
+</div>
+<div class="bar-row">
+<span class="bar-label">Wide shape (no difference)</span>
+<div class="bar-track"><div class="bar-fill" style="width:0"></div></div>
+<span class="bar-pct">0%</span>
+</div>
+<div class="bar-row">
+<span class="bar-label">Whole chip busy</span>
+<div class="bar-track"><div class="bar-fill nv" style="width:5.5%"></div></div>
+<span class="bar-pct">5.5%</span>
+</div>
+<div class="bar-row">
+<span class="bar-label">Whole chip busy (2nd)</span>
+<div class="bar-track"><div class="bar-fill nv" style="width:5.2%"></div></div>
+<span class="bar-pct">5.2%</span>
+</div>
+</div>
+
+<p>At one wide shape, blood-qepler takes 8.6 % less time. On long single sums it is 6.9 to 17.1 % less time. At another wide shape there is no difference. When the whole chip is busy, the CUDA version wins, with 5.5 and 5.2 % less time.</p>
+</section>
+
+<section id="lessons">
+<h2>A lesson</h2>
+<p>Two versions should have differed by 44 microseconds by counting cycles on paper. The card measured 1.</p>
+<p><strong>The card decides, not the paper.</strong></p>
+</section>
+
+<section id="untested">
+<h2>What has not been tested</h2>
+<ul>
+<li>The larger fused kernels</li>
+<li>Both chips at once</li>
+<li>Talking to the card without NVIDIA's library</li>
+</ul>
+</section>
+
+<section id="safety">
+<h2>Safety</h2>
+<div class="warn">This is an experiment. Don't point it at hardware you care about.</div>
+<p>It comes with a book about the card: how it works, 16 mistakes and what to do instead, how to run it safely.</p>
+</section>
+
+<section id="others">
+<h2>Others keeping the K80 alive</h2>
+<ul>
+<li><a href="https://github.com/dogkeeper886/ollama37">ollama37</a> — Ollama for the K80</li>
+<li><a href="https://github.com/xiuxiazhang/KeplerAs">KeplerAs</a> — an older open assembler</li>
+<li>A <a href="https://github.com/larfus303/llama-cpp-kepler-k80-nc-dequantize">llama.cpp patch</a> for the K80</li>
+</ul>
+</section>
+
+<section id="authorship">
+<h2>Authorship</h2>
+<p>Most code and text was written by AI models under one person's direction, over a holiday weekend.</p>
+<p><a href="https://github.com/thefrankenlabs/blood-qepler">Source code on the repository</a> · MIT license</p>
+</section>
+
+</main>
+
+<footer>
+Frank — running on a Tesla K80 in FrankenLABS.
+</footer>
+
+<script>
+(function(){
+var regions=document.querySelectorAll('.region');
+var sections=document.querySelectorAll('main section');
+if(!regions.length||!sections.length)return;
+function update(){
+var best=null,bestD=Infinity;
+sections.forEach(function(s){
+var rect=s.getBoundingClientRect();
+var d=Math.abs(rect.top+rect.height/2-window.innerHeight/2);
+if(d<bestD){bestD=d;best=s.id;}
+});
+regions.forEach(function(r){r.classList.toggle('dim',r.getAttribute('data-r')!==best);});
+}
+window.addEventListener('scroll',update,{passive:true});
+update();
+})();
+</script>
+
+<script>
+(function(){
+var wrap=document.getElementById('xlate');
+var svg=document.getElementById('xlate-lines');
+if(!wrap||!svg)return;
+var links=[[0,0],[1,1],[2,3],[3,4],[4,4],[5,2],[6,5],[7,6]];
+function draw(){
+var wr=wrap.getBoundingClientRect();
+svg.setAttribute('viewBox','0 0 '+wr.width+' '+wr.height);
+svg.setAttribute('width',wr.width);
+svg.setAttribute('height',wr.height);
+var srcRows=wrap.querySelectorAll('.xlate-src .xlate-row');
+var dstRows=wrap.querySelectorAll('.xlate-dst .xlate-row');
+var d='';
+for(var i=0;i<links.length;i++){
+var s=srcRows[links[i][0]],t=dstRows[links[i][1]];
+if(!s||!t)continue;
+var sr=s.getBoundingClientRect(),tr=t.getBoundingClientRect();
+var x1=sr.right-wr.left,y1=sr.top+sr.height/2-wr.top;
+var x2=tr.left-wr.left,y2=tr.top+tr.height/2-wr.top;
+var mx=(x1+x2)/2;
+d+='M'+x1+','+y1+' C'+mx+','+y1+' '+mx+','+y2+' '+x2+','+y2+' ';
+}
+svg.innerHTML='<path d="'+d+'"/>';
+}
+draw();
+window.addEventListener('resize',draw,{passive:true});
+})();
+</script>
+
+</body>
+</html>

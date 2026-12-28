@@ -1,0 +1,159 @@
+namespace flow
+
+test "every sampled program gets proven code" (seed: u64) {
+    let blocks: u64 = 0
+    let full: u64 = 0
+    for k in 0..12 {
+        let t = sample(1000 * seed + k, 1 + k % 5)
+        check_typed(t)?
+        let d = emit(t) catch { Refused { why } => {
+            // Seven predicates are all there are.
+            assert why == .NoCapacity
+            full += 1
+            continue
+        } }
+        blocks += d.program.blocks.len()
+        assert d.proven.blocks <= d.program.blocks.len() && place(d.program)?.len() >= d.proven.instructions
+        // Nothing of this has ever been seen on a card.
+        let _ = decode(table(), place(d.program)?[0].word)?
+    }
+    assert blocks > 30 && full <= 3
+}
+
+/// A loop that hands its values over in other places each turn, and leaves with a flag.
+priv fn juggling() -> Typed {
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let body = t.block("loop", [.Word, .Word, .Word, .Long, .Long, .Flag])
+    let end = t.block("end", [.Word, .Flag])
+    let y = t.step(start, .LongSetting(0x148))
+    let z = t.step(start, .LongSetting(0x140))
+    let a = t.step(start, .Setting(0x150))
+    let b = t.step(start, .Setting(0x154))
+    let zero = t.step(start, .Number(0))
+    let odd = t.step(start, .Known(false))
+    t.finish(start, .Go(.Next { block: body, args: [a, b, zero, y, z, odd] }))
+    let one = t.step(body, .Number(1))
+    let next = t.step(body, .Add(t.param(body, 2), one))
+    let on = test_with(mut t, body, .Lt, false, next, 5)
+    let other_flag = t.step(body, .Not(t.param(body, 5)))
+    // First and second change places, and so do the two addresses.
+    let crossed: Vec<u64> = [t.param(body, 1), t.param(body, 0), next, t.param(body, 4), t.param(body, 3), other_flag]
+    t.finish(body, .Branch { on, yes: .Next { block: body, args: crossed }, no: .Next { block: end, args: [t.param(body, 0), other_flag] } })
+    let out = t.step(end, .Pick { on: t.param(end, 1), a: t.param(end, 0), b })
+    let _ = t.step(end, .Store { at: t.param(body, 3), values: [out] })
+    t
+}
+
+test "values that change places keep their worth" {
+    let t = juggling()
+    let d = emit(t)?
+    // Two words and two addresses of two words change places, each over a third register.
+    let moves: u64 = 0
+    for b in d.program.blocks { for i in b.insts { if i.op == .MovReg { moves += 1 } } }
+    assert moves >= 6
+    // In the fifth turn a is first and y is the address again, and the flag has turned five times.
+    let w = World { bank: Map.new(), global: Map.new(), shared: [], stores: Map.new() }
+    for (at, x) in [(0x140u64, 0x100u64), (0x144, 0), (0x148, 0x200), (0x14c, 0), (0x150, 11), (0x154, 22)] { w.bank.insert(at, x) }
+    run(t, Launch { blocks: 1, lanes: 32 }, mut w, 50)?
+    assert w.stores.keys_view().len() == 1 && w.stores.get_cloned(0x200) == .Some(11)
+}
+
+test "the program of our own comes out as expected" {
+    for (t, conditional) in [(short_sum(), 4u64)] {
+        let d = emit(t)?
+        let count: u64 = 0
+        for b in 0..d.program.blocks.len() { if kind(last_of(d.program.blocks[b]).op) == .Leave && last_of(d.program.blocks[b]).when != ALWAYS { count += 1 } }
+        assert count == conditional
+        // The same text gives the same words.
+        let rows = table()
+        for x in place(d.program)? { assert encode_at(parse(rows, render(x.inst)) ?? { assert false; continue }, x.at) == .Some(x.word) }
+        assert emit(t)?.program == d.program
+    }
+}
+
+test "code that is changed after it was written is not proven any more" {
+    let t = short_sum()
+    let d = emit(t)?
+    let tried: u64 = 0
+    for b in 0..d.program.blocks.len() { for k in 0..d.program.blocks[b].insts.len() {
+        // Without one instruction, and with a guard that never lets it run.
+        let without = d.program.clone()
+        let rest: Vec<Inst> = []
+        for j in 0..without.blocks[b].insts.len() { if j != k { rest.push(without.blocks[b].insts[j].clone()) } }
+        without.blocks[b].insts = rest
+        assert (try prove(without, t, d.places)).is_err()
+        let never = d.program.clone()
+        never.blocks[b].insts[k] = Inst { op: never.blocks[b].insts[k].op, when: Flag { index: TRUE_FLAG, not: true }, args: never.blocks[b].insts[k].args.clone() }
+        assert (try prove(never, t, d.places)).is_err()
+        tried += 2
+    } }
+    assert tried > 100
+}
+
+test "what has no encoding or no room is refused" {
+    // Two words from anywhere cannot be multiplied, and a factor has to fit.
+    for act in [Act.Product(1, 1), .Scaled { of: 1, factor: 0x80000, plus: 1 }, .Insert { from: 1, at: 16, size: 4, over: 1 }] {
+        let t = Typed.new()
+        let start = t.block("start", [])
+        let y = t.step(start, .LongSetting(0x148))
+        let lane = t.step(start, .LaneX)
+        assert lane == 1
+        let x = t.step(start, act)
+        let _ = t.step(start, .Store { at: y, values: [x] })
+        assert (try emit(t)).is_err()
+    }
+    // Eight flags at once.
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let y = t.step(start, .LongSetting(0x148))
+    let lane = t.step(start, .LaneX)
+    let flags: Vec<u64> = [test_with(mut t, start, .Eq, false, lane, k + 1) for k in 0..8]
+    let sum = lane
+    for f in flags { sum = t.step(start, .Pick { on: f, a: sum, b: lane }) }
+    let _ = t.step(start, .Store { at: y, values: [sum] })
+    assert (try emit(t)).is_err()
+    // A part of a program has no code of its own.
+    let part = short_sum()
+    part.finish(part.regions.len() - 1, .Outside)
+    assert (try emit(part)) is .Err(Refused { why }) && why is .NoEnd(_)
+}
+
+/// Lane l stores to its place in shared memory and loads that of the next lane, once per turn, with a
+/// barrier before each store that `when` picks and one after it.
+priv fn passing_on(rel: Relation) -> Typed {
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let turn = t.block("turn", [.Word, .Word])
+    let end = t.block("end", [.Word])
+    let lane = t.step(start, .LaneX)
+    let zero = t.step(start, .Number(0))
+    let mine = t.step(start, .Scaled { of: lane, factor: 4, plus: zero })
+    t.finish(start, .Go(.Next { block: turn, args: [zero, lane] }))
+    let later = test_with(mut t, turn, rel, false, t.param(turn, 0), 0)
+    let _ = t.step(turn, .Barrier { when: .Some(later) })
+    let _ = t.step(turn, .SharedStore { at: mine, plus: 0, values: [t.param(turn, 1)] })
+    let _ = t.step(turn, .Barrier { when: .None })
+    let got = t.step(turn, .SharedLoad { at: mine, plus: 4, words: 1, as: .Word })
+    let (next, on) = count_on(mut t, turn, t.param(turn, 0), 3)
+    t.finish(turn, .Branch { on, yes: .Next { block: turn, args: [next, got] }, no: .Next { block: end, args: [got] } })
+    let y = t.step(end, .LongSetting(0x148))
+    let _ = t.step(end, .Store { at: y, values: [t.param(end, 0)] })
+    t
+}
+
+test "a barrier with a condition is written, proven and never confused with another" {
+    let d = emit(passing_on(.Ne))?
+    let barriers: Vec<Flag> = []
+    for b in d.program.blocks { for i in b.insts { if i.op == .Barrier { barriers.push(i.when) } } }
+    assert barriers.len() == 2 && barriers[0] != ALWAYS && barriers[1] == ALWAYS && d.proven.effects == 4
+    // The same code is not right for the opposite condition, nor for none.
+    assert (try prove(d.program, passing_on(.Eq), d.places)) is .Err(Refused { why }) && why == .OtherEffect { block: 1, step: 0 }
+    // Not all lanes agree.
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let lane = t.step(start, .LaneX)
+    let some = test_with(mut t, start, .Lt, false, lane, 16)
+    let _ = t.step(start, .Barrier { when: .Some(some) })
+    assert (try emit(t)) is .Err(Refused { why }) && why is .Apart(_)
+}

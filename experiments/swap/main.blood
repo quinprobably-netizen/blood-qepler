@@ -1,0 +1,27 @@
+namespace swap
+
+// Emit one image to stdout. No files, driver calls or device discovery.
+//   emit swap                  the reference, mask 33
+//   emit NAME exchange MASK    any other member of the family, MASK 32 to 63
+// Exit status 0 on success, 1 if stdout fails, 2 with no output for any other request.
+pub fn main() -> u8 {
+    provide { std.sys.Host } { emit(std.os.args().view_of()) }
+}
+
+priv fn request(args: [str]) -> Program fails { Unsupported } {
+    if args.len() == 1 && args[0] == "swap" { return Program { symbol: "swap", mask: 33 } }
+    if args.len() != 3 || args[1] != "exchange" { fail Unsupported {} }
+    let mask = std.num.parse_u64(args[2]) catch {
+        std.Malformed { .. } => fail Unsupported {},
+        std.Overflow { .. } => fail Unsupported {},
+    }
+    // One spelling per number.
+    if "$mask" != args[2] { fail Unsupported {} }
+    Program { symbol: args[0].clone(), mask }
+}
+
+priv fn emit(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let bytes = try { compile(request(args)?)? } catch { Unsupported { .. } => return 2 }
+    std.sys.Stdio.write_out(bytes.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}

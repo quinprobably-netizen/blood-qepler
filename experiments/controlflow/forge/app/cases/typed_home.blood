@@ -1,0 +1,12 @@
+namespace app
+
+// refused: sealed_field_write: home
+/// `check_typed` looks at this anyway.
+test "another package moves a value to another block" {
+    let t = flow.Typed.new()
+    let start = t.block("start", [])
+    let y = t.step(start, .LongSetting(0x148))
+    let _ = t.step(start, .Store { at: y, values: [t.step(start, .Setting(0x150))] })
+    t.home = [] // here
+    flow.check_typed(t)?
+}

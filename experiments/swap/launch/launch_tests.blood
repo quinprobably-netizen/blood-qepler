@@ -1,0 +1,50 @@
+namespace swap_launch
+
+priv fn two_blocks() -> Launch {
+    Launch {
+        block: [64, 1, 1],
+        grid: [2, 1, 1],
+        input: Span { base: 0x1000, bytes: 512 },
+        output: Span { base: 0x2000, bytes: 512 },
+    }
+}
+
+/// Why a launch is refused, or nothing.
+priv fn why(l: Launch) -> str {
+    check_launch(l) catch { InvalidLaunch { why } => return why }
+    ""
+}
+
+test "swap launch contract" {
+    assert why(two_blocks()) == ""
+    for lanes in [0u64, 1, 32, 63, 65, 128, 1024, 0x100000040] {
+        assert why(Launch { block: [lanes, 1, 1], ..two_blocks() }) == "expected 64 lanes"
+    }
+    assert why(Launch { block: [64, 2, 1], ..two_blocks() }) == "expected 64 lanes"
+    assert why(Launch { block: [64, 1, 0], ..two_blocks() }) == "expected 64 lanes"
+    assert why(Launch { block: [32, 2, 1], ..two_blocks() }) == "expected 64 lanes"
+    for blocks in [0u64, 0x2000001, std.u64.MAX] { assert why(Launch { grid: [blocks, 1, 1], ..two_blocks() }) == "invalid block count" }
+    assert why(Launch { grid: [2, 2, 1], ..two_blocks() }) == "invalid block count"
+    assert why(Launch { grid: [2, 1, 2], ..two_blocks() }) == "invalid block count"
+    assert why(Launch { grid: [3, 1, 1], ..two_blocks() }) == "invalid extent"
+    let whole = Launch {
+        block: [64, 1, 1],
+        grid: [0x2000000, 1, 1],
+        input: Span { base: 0x100000000, bytes: 0x200000000 },
+        output: Span { base: 0x300000000, bytes: 0x200000000 },
+    }
+    assert why(whole) == ""
+    for base in [0u64, 0x4002, 0x4001] {
+        assert why(Launch { input: Span { base, bytes: 512 }, ..two_blocks() }) == "invalid address"
+        assert why(Launch { output: Span { base, bytes: 512 }, ..two_blocks() }) == "invalid address"
+    }
+    for s in [Span { base: 0x4000, bytes: 511 }, Span { base: 0xfffffffffffffffc, bytes: 512 }] {
+        assert why(Launch { input: s, ..two_blocks() }) == "invalid extent"
+        assert why(Launch { output: s, ..two_blocks() }) == "invalid extent"
+    }
+    // Touching is fine. Sharing one element, or the whole buffer, is not.
+    for base in [0x1e00u64, 0x2200] { assert why(Launch { input: Span { base, bytes: 512 }, ..two_blocks() }) == "" }
+    for base in [0x1e04u64, 0x21fc, 0x2000] {
+        assert why(Launch { input: Span { base, bytes: 512 }, ..two_blocks() }) == "expected separate buffers"
+    }
+}

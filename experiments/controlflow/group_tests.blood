@@ -1,0 +1,266 @@
+namespace flow
+
+// Several typed blocks in one machine block, the forms that an image needs, and lanes that meet again.
+
+/// Lane 0 shares a word, all wait, the first half of the warp loads it and stores what it picked there,
+/// and all wait again.
+priv fn guarded() -> Typed {
+    let t = Typed.new()
+    let head = t.block("head", [])
+    let share = t.block("share", [])
+    let meet = t.block("meet", [.Word])
+    let store = t.block("store", [])
+    let done = t.block("done", [])
+    let lane = t.step(head, .LaneX)
+    let y = t.step(head, .LongSetting(0x148))
+    let x = t.step(head, .Setting(0x150))
+    let zero = t.step(head, .Number(0))
+    let others = test_with(mut t, head, .Ne, false, lane, 0)
+    t.finish(head, .Branch { on: others, yes: .Next { block: meet, args: [x] }, no: .Next { block: share, args: [] } })
+    let _ = t.step(share, .SharedStore { at: zero, plus: 0, values: [x] })
+    t.finish(share, .Go(.Next { block: meet, args: [zero] }))
+    let _ = t.step(meet, .Barrier { when: .None })
+    let half = test_with(mut t, meet, .Lt, false, lane, 16)
+    let at = word_at(mut t, meet, y, lane)
+    t.finish(meet, .Branch { on: half, yes: .Next { block: store, args: [] }, no: .Next { block: done, args: [] } })
+    let got = t.step(store, .SharedLoad { at: zero, plus: 0, words: 1, as: .Word })
+    let sum = t.step(store, .Add(got, t.param(meet, 0)))
+    let _ = t.step(store, .Store { at, values: [sum] })
+    t.finish(store, .Go(.Next { block: done, args: [] }))
+    let _ = t.step(done, .Barrier { when: .None })
+    t
+}
+
+const SETUP: str = "S2R R0, SR_TID.X; MOV R6, c[0x0][0x148]; MOV R7, c[0x0][0x14c]; MOV R1, c[0x0][0x150]; ISETP.NE.U32.AND P1, PT, R0, RZ, PT; ISETP.LT.U32.AND P0, PT, R0, 0x10, PT; IMAD.U32.U32 R2.CC, R0, 0x4, R6; IMAD.U32.U32.HI.X R3, R0, 0x4, R7; MOV R4, R1; @!P1 MOV R4, RZ"
+const EFFECTS: str = "@!P1 STS [RZ], R1; BAR.SYNC 0x0; @P0 LDS R5, [RZ]; @P0 IADD R5, R5, R4; @P0 ST.E [R2], R5; BAR.SYNC 0x0; EXIT"
+
+priv fn all_in_one(n: u64) -> Vec<Place> { [Place { at: .Some(0), homes: [] } for _ in 0..n] }
+
+priv fn why_not(m: Program, t: Typed, places: Vec<Place>) -> Option<Why> {
+    let _ = prove(m, t, places) catch { Refused { why } => return .Some(why) }
+    .None
+}
+
+priv fn why_effects(effects: str) -> Option<Why> fails { Refused } { why_not(read_code(["$SETUP; $effects"])?, guarded(), all_in_one(5)) }
+
+test "one machine block with guards does the typed blocks that a branch goes around" {
+    assert why_effects(EFFECTS)? == .None
+    let done = prove(read_code(["$SETUP; $EFFECTS"])?, guarded(), all_in_one(5))?
+    assert done.blocks == 1 && done.instructions == 17 && done.effects == 4 && done.loads == 1
+}
+
+test "a guard that differs from the way to the typed block is refused" {
+    assert why_effects(EFFECTS)? == .None
+    // For all lanes, for the others, for the other condition, and not at all.
+    assert why_effects(EFFECTS.replace("@!P1 STS", "STS"))? == .Some(.OtherEffect { block: 0, step: 0 })
+    assert why_effects(EFFECTS.replace("@!P1 STS", "@P1 STS"))? == .Some(.OtherEffect { block: 0, step: 0 })
+    assert why_effects(EFFECTS.replace("@!P1 STS", "@P0 STS"))? == .Some(.OtherEffect { block: 0, step: 0 })
+    assert why_effects(EFFECTS.replace("@!P1 STS [RZ], R1; ", ""))? == .Some(.OtherEffect { block: 0, step: 0 })
+    assert why_effects(EFFECTS.replace("@P0 ST.E [R2], R5; ", ""))? == .Some(.OtherEffect { block: 0, step: 2 })
+    // The barrier comes first, or is missing, so the load may see something else.
+    assert why_effects(EFFECTS.replace("@!P1 STS [RZ], R1; BAR.SYNC 0x0", "BAR.SYNC 0x0; @!P1 STS [RZ], R1"))? == .Some(.OtherEffect { block: 0, step: 0 })
+    assert why_effects(EFFECTS.replace("R1; BAR.SYNC 0x0", "R1"))? == .Some(.OtherEffect { block: 0, step: 1 })
+    // A load for lanes that load nothing.
+    assert why_effects(EFFECTS.replace("@P0 LDS", "LDS"))? is .Some(.OtherLoad { .. })
+}
+
+test "typed blocks of one machine block have to branch around each other" {
+    let m = read_code(["$SETUP; $EFFECTS"])?
+    // A barrier or a shuffle that only some lanes get to.
+    let t = guarded()
+    let _ = t.step(3, .Barrier { when: .None })
+    assert why_not(m, t, all_in_one(5)) == .Some(.OtherShape(3))
+    // The part that is gone around goes somewhere else, or somebody else comes in.
+    let t = guarded()
+    t.finish(3, .Go(.Stop))
+    assert why_not(m, t, all_in_one(5)) == .Some(.OtherShape(3))
+    let round = read_code(["$SETUP; ${EFFECTS.replace("EXIT", "BRA 0x0")}"])?
+    for (back, end) in [(4u64, Option<Why>.Some(.OtherShape(4))), (1, .Some(.OtherShape(1)))] {
+        let t = guarded()
+        t.finish(4, .Go(.Next { block: back, args: [] }))
+        assert why_not(round, t, all_in_one(5)) == end
+    }
+    // Homes belong to the first block only.
+    let places = all_in_one(5)
+    places[2].homes = [.Reg(4)]
+    assert why_not(m, guarded(), places) == .Some(.OtherShape(0))
+}
+
+test "what two ways hand over is picked by the condition" {
+    let t = Typed.new()
+    let head = t.block("head", [])
+    let part = t.block("part", [])
+    let meet = t.block("meet", [.Word, .Long])
+    let y = t.step(head, .LongSetting(0x148))
+    let a = t.step(head, .Setting(0x150))
+    let b = t.step(head, .Setting(0x154))
+    let on = test_with(mut t, head, .Eq, false, t.step(head, .LaneX), 0)
+    t.finish(head, .Branch { on, yes: .Next { block: part, args: [] }, no: .Next { block: meet, args: [b, y] } })
+    t.finish(part, .Go(.Next { block: meet, args: [a, y] }))
+    let _ = t.step(meet, .Store { at: t.param(meet, 1), values: [t.param(meet, 0)] })
+    let code = "S2R R0, SR_TID.X; MOV R2, c[0x0][0x148]; MOV R3, c[0x0][0x14c]; MOV R4, c[0x0][0x154]; ISETP.EQ.U32.AND P0, PT, R0, RZ, PT; @P0 MOV R4, c[0x0][0x150]; ST.E [R2], R4; EXIT"
+    assert why_not(read_code([code.clone()])?, t, all_in_one(3)) == .None
+    assert why_not(read_code([code.replace("@P0 MOV", "@!P0 MOV")])?, t, all_in_one(3)) == .Some(.OtherEffect { block: 0, step: 0 })
+    // Two addresses are not picked.
+    let other_y = t.step(head, .LongSetting(0x140))
+    t.finish(part, .Go(.Next { block: meet, args: [a, other_y] }))
+    assert why_not(read_code([code.clone()])?, t, all_in_one(3)) == .Some(.OtherShape(1))
+}
+
+/// Takes a byte of its own data, and words that need each of the forms that only images show.
+priv fn with_data() -> Typed {
+    let t = Typed.new()
+    t.data.push(Data { name: "table", bytes: [1, 255, 3, 4] })
+    let b = t.block("all", [])
+    let lane = t.step(b, .LaneX)
+    let zero = t.step(b, .Number(0))
+    let n = t.step(b, .Setting(0x150))
+    let y = t.step(b, .LongSetting(0x148))
+    let byte = t.step(b, .LoadByte { at: move_far(mut t, b, t.step(b, .AddressOf(0)), t.step(b, .Field { of: lane, at: 0, size: 2 }), 1) })
+    let used = t.step(b, .Test { rel: .Lt, signed: false, a: lane, b: n })
+    let slot = t.step(b, .Pick { on: used, a: lane, b: zero })
+    let upper = t.step(b, .Field { of: n, at: 16, size: 16 })
+    let twice = t.step(b, .Scaled { of: lane, factor: 2, plus: zero })
+    let quarter = t.step(b, .Field { of: n, at: 2, size: 30 })
+    let _ = t.step(b, .Store { at: word_at(mut t, b, y, lane), values: [byte] })
+    for x in [slot, upper, twice, t.step(b, .Add(quarter, lane))] { let _ = t.step(b, .Store { at: y, values: [x] }) }
+    t
+}
+
+const FORMS: str = "S2R R0, SR_TID.X; MOV R1, c[0x0][0x150]; MOV R2, c[0x0][0x148]; MOV R3, c[0x0][0x14c]; LOP32I.AND R4, R0, 0x3; MOV32I R5, 0x0; IADD R4.CC, R4, R5; MOV32I R5, 0x0; IADD.X R5, RZ, R5; LDG.E.S8.P R9, [R4]; TEXDEPBAR 0x0; ISET.LT.U32.AND R10, R0, R1, PT; LOP.AND R10, R0, R10; PRMT R11, RZ, 0x76, R1; SHF.L R12, RZ, 0x1, R0; IMAD.U32.U32.HI R13, R1, c[0x2][0x0], R0; IMAD.U32.U32 R6.CC, R0, 0x4, R2; IMAD.U32.U32.HI.X R7, R0, 0x4, R3; ST.E [R6], R9; ST.E [R2], R10; ST.E [R2], R11; ST.E [R2], R12; ST.E [R2], R13; EXIT"
+
+priv fn with_image(text: str, constant_of: u64, high_first: bool) -> Program fails { Refused } {
+    let m = read_code([text.clone()])?
+    m.constants = [constant_of]
+    m.data = with_data().data.clone()
+    m.blocks[0].insts[5].args[1] = .Half { data: 0, high: high_first }
+    m.blocks[0].insts[7].args[1] = .Half { data: 0, high: !high_first }
+    m
+}
+
+test "each form with a table or data has one meaning" {
+    let t = with_data()
+    let whole_block = all_in_one(1)
+    let quarter: u64 = 1 << 30
+    assert why_not(with_image(FORMS, quarter, false)?, t, whole_block) == .None
+    let done = prove(with_image(FORMS, quarter, false)?, t, whole_block)?
+    assert done.instructions == 24 && done.effects == 5 && done.loads == 1
+    let steps: Vec<(str, str, u64)> = [
+        ("LT.U32.AND R10, R0, R1", "LT.U32.AND R10, R1, R0", 1), ("LOP.AND R10, R0, R10", "LOP.AND R10, R1, R10", 1), ("0x76, R1", "0x65, R1", 2), ("0x76, R1", "0x54, R1", 2),
+        ("RZ, 0x1, R0", "RZ, 0x2, R0", 3), ("RZ, 0x1, R0", "R1, 0x1, R0", 3), ("c[0x2][0x0]", "c[0x2][0x4]", 4), ("c[0x2][0x0]", "c[0x0][0x140]", 4),
+    ]
+    for (from, to, step) in steps {
+        assert FORMS.contains(from)
+        assert why_not(with_image(FORMS.replace(from, to), quarter, false)?, t, whole_block) == .Some(.OtherEffect { block: 0, step })
+    }
+    for x in [0u64, 1, 1 << 29, 1 << 31, (1 << 30) + 1] { assert why_not(with_image(FORMS, x, false)?, t, whole_block) == .Some(.OtherEffect { block: 0, step: 4 }) }
+    // Only bank 2 has the constants of the image.
+    let m = with_image(FORMS.replace("c[0x2][0x0]", "c[0x0][0x140]"), quarter, false)?
+    m.constants = Vec.filled(0x60, quarter)
+    assert why_not(m, t, whole_block) == .Some(.OtherEffect { block: 0, step: 4 })
+    // Halves the wrong way round, no known image, and other bytes.
+    assert why_not(with_image(FORMS, quarter, true)?, t, whole_block) is .Some(.OtherLoad { .. })
+    assert why_not(read_code([FORMS])?, t, whole_block) == .Some(.OtherData(0))
+    let m = with_image(FORMS, quarter, false)?
+    m.data[0].bytes[1] = 254
+    assert why_not(m, t, whole_block) == .Some(.OtherData(0))
+}
+
+test "lanes that part at a branch are together again where the ways meet" {
+    // Every lane adds up what the lanes above it have, after only some went another way, one of them twice.
+    let t = Typed.new()
+    let head = t.block("head", [])
+    let some = t.block("some", [])
+    let few = t.block("few", [])
+    let inner = t.block("inner", [.Float])
+    let meet = t.block("meet", [.Float])
+    let lane = t.step(head, .LaneX)
+    let x = t.step(head, .Fp { f: .FromS32, of: [lane] })
+    let on = test_with(mut t, head, .Lt, false, lane, 16)
+    t.finish(head, .Branch { on, yes: .Next { block: some, args: [] }, no: .Next { block: meet, args: [x] } })
+    let on = test_with(mut t, some, .Lt, false, lane, 2)
+    t.finish(some, .Branch { on, yes: .Next { block: few, args: [] }, no: .Next { block: inner, args: [x] } })
+    let one = t.step(few, .FloatBits(0x3f800000))
+    t.finish(few, .Go(.Next { block: inner, args: [t.step(few, .Fp { f: .Add, of: [x, one] })] }))
+    t.finish(inner, .Go(.Next { block: meet, args: [t.param(inner, 0)] }))
+    assert meeting(t) == [.Some(meet), .Some(inner), .Some(inner), .Some(meet), .None]
+    let next = t.step(meet, .Above { of: t.param(meet, 0), by: 1 })
+    let _ = t.step(meet, .Barrier { when: .None })
+    let y = t.step(meet, .LongSetting(0x148))
+    let _ = t.step(meet, .Store { at: word_at(mut t, meet, y, lane), values: [next] })
+    let w = empty_world(0)
+    put_long(mut w, 0x148, Y_AT)
+    assert (try run(t, Launch { blocks: 1, lanes: 32 }, mut w, 50)).err() == .None
+    assert w.stores.len() == 32
+    for l in 0..32 {
+        let from = if l == 31 { 31u64 } else { l + 1 }
+        let want = if from < 2 { from + 1 } else { from }
+        assert w.stores.get_cloned(Y_AT + 4 * l) == .Some(bits_from(want.to_f32()))
+    }
+    // If some lanes end on the way, they never meet.
+    t.finish(some, .Branch { on, yes: .Stop, no: .Next { block: inner, args: [x] } })
+    assert meeting(t)[head] == .None
+    let w = empty_world(0)
+    put_long(mut w, 0x148, Y_AT)
+    assert (try run(t, Launch { blocks: 1, lanes: 32 }, mut w, 50)).err() == .Some(.Undefined)
+}
+
+// Images
+
+priv fn put_at(mut b: Vec<u8>, at: u64, x: u64, size: u64) { for k in 0..size { b[at + k] = ((x >> (8 * k)) & 255).to_u8() } }
+
+/// A small image of our own: names, one symbol for the data, two links, the constant, the code and the data.
+priv fn small_image(code: Vec<u64>) -> Vec<u8> {
+    let names = ["", ".names", ".symbols", ".rel.text.k", ".nv.constant2.k", ".text.k", ".nv.global.init", "table"]
+    let b: Vec<u8> = Vec.filled(0x800 + 8 * code.len(), 0)
+    for (at, x, size) in [(0u64, 0x01_02_46_4c_45_7fu64, 6u64), (18, 190, 2), (40, 0x100, 8), (48, 37, 4), (58, 64, 2), (60, 7, 2), (62, 1, 2)] { put_at(mut b, at, x, size) }
+    let name_offsets: Vec<u64> = []
+    let next: u64 = 0
+    for n in names {
+        name_offsets.push(next)
+        for c in std.bytes.of_str(n) {
+            b[0x400 + next] = c
+            next += 1
+        }
+        next += 1
+    }
+    // kind, place, size, link
+    let rows: Vec<(u64, u64, u64, u64)> = [(0, 0, 0, 0), (3, 0x400, 0x100, 0), (2, 0x500, 48, 1), (9, 0x580, 32, 2), (1, 0x5c0, 4, 0), (1, 0x800, 8 * code.len(), 0), (1, 0x5d0, 4, 0)]
+    for k in 0..rows.len() {
+        let (what, at, size, link) = rows[k]
+        for (field_at, x, n) in [(0u64, name_offsets[k], 4u64), (4, what, 4), (24, at, 8), (32, size, 8), (40, link, 4)] { put_at(mut b, 0x100 + 64 * k + field_at, x, n) }
+    }
+    for (at, x, n) in [(0x518u64, name_offsets[7], 4u64), (0x518 + 6, 6, 2), (0x518 + 16, 4, 8)] { put_at(mut b, at, x, n) }
+    // The sixth and the eighth instruction, low half first.
+    for (at, x, n) in [(0x580u64, address_of(5), 8u64), (0x588, 13, 4), (0x58c, 1, 4), (0x590, address_of(7), 8), (0x598, 14, 4), (0x59c, 1, 4)] { put_at(mut b, at, x, n) }
+    put_at(mut b, 0x5c0, 1 << 30, 4)
+    put_at(mut b, 0x5d0, 0x0403ff01, 4)
+    for k in 0..code.len() { put_at(mut b, 0x800 + 8 * k, code[k], 8) }
+    b
+}
+
+test "an image gives its code, constants, data and addresses, or is refused" {
+    let code = section(read_code([FORMS])?, [2 << 58 for _ in 0..4])?
+    let good = small_image(code)
+    let all = read_image(good)?
+    assert all.len() == 1 && all[0].name == "k" && all[0].words == code
+    let m = all[0].read(table())?.program
+    assert m == with_image(FORMS, 1 << 30, false)? && prove(m, with_data(), all_in_one(1))?.instructions == 24
+    // Another machine, another card, no code, another kind of link or symbol, a symbol elsewhere, a name or
+    // a section past the end, and a link to an instruction that holds no address.
+    let bad: Vec<(u64, u64, u64)> = [(18, 62, 2), (48, 30, 1), (60, 1, 2), (0x588, 12, 4), (0x58c, 2, 4), (0x518 + 6, 5, 2), (0x518 + 16, 5, 8), (0x100 + 64, 0xffffffff, 4), (0x100 + 64 * 5 + 32, 1 << 40, 8), (0x100 + 64 * 5 + 32, 12, 8)]
+    for (at, x, size) in bad {
+        let b = good.clone()
+        put_at(mut b, at, x, size)
+        assert (try read_image(b)) is .Err(Refused { why }) && why is .Image(_)
+    }
+    assert (try read_image([])).is_err() && (try read_image(good[0..0x700])).is_err()
+    // The loader would write over a number that means something.
+    let other_code = section(read_code([FORMS.replace("MOV32I R5, 0x0", "MOV32I R5, 0x10")])?, [2 << 58 for _ in 0..4])?
+    assert (try read_image(small_image(other_code))?[0].read(table())) is .Err(Refused { why }) && why == .Image(address_of(5))
+    for (at, x) in [(0x580u64, address_of(6)), (0x580, 0), (0x580, address_of(5) + 1)] {
+        let b = good.clone()
+        put_at(mut b, at, x, 8)
+        assert (try read_image(b)?[0].read(table())) is .Err(Refused { why }) && why == .Image(x)
+    }
+}

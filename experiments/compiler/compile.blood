@@ -1,0 +1,81 @@
+namespace gpuc
+
+/// A finished code section and what its container has to declare about it.
+pub struct Built {
+    /// Control words, instructions and padding, in order.
+    pub section: Vec<u64>
+    pub slots: Vec<Slot>
+    /// Registers still needed after each instruction.
+    pub live: Vec<u64>
+    /// One more than the highest register.
+    pub registers: u64
+    /// The most lanes per block. The shared indexes were checked for this many.
+    pub lanes: u64
+    /// The fewest. The swap and the panel sums need exactly `lanes`, since the listing has their number
+    /// in it.
+    pub least_lanes: u64
+    pub shared_bytes: u64
+    /// Size of the argument area at c[0][0x140].
+    pub argument_bytes: u64
+    /// Byte offset of EXIT in the section, the last of `exits`.
+    pub exit_at: u64
+    /// Byte offsets of every instruction that ends a lane.
+    pub exits: Vec<u64>
+    /// Byte offsets of the instructions that read the block's number.
+    pub block_reads: Vec<u64>
+    /// The launch that `check_launch` has seen. None if nobody asked, and then nothing here says how
+    /// many blocks the code is good for or how long its buffers have to be.
+    pub launch: Option<Launch>
+}
+
+/// Lower a kernel, find an observed sequence for the same launch that is a legal order and
+/// register assignment of exactly that code, check it, and seal it with the control words seen
+/// with it.
+pub fn compile(k: Kernel) -> Built fails { Refused } {
+    let code = lower(k)?
+    for o in observed() {
+        if !same_launch(o, k) { continue }
+        let seen = [decode(w)? for w in o.words]
+        let p = try { recognise(code, seen)? } catch { Refused { .. } => continue }
+        let slots = place(p.code, p.regs)?
+        let registers: u64 = 0
+        for r in p.regs { if r < CARRY { registers = std.num.max(registers, r + 1) } }
+        let last = slots.len() - 1
+        return Built {
+            section: seal(slots)?,
+            exits: offsets(slots, [.ExitIf, .Exit]),
+            block_reads: offsets(slots, [.BlockX]),
+            launch: .None,
+            slots,
+            live: live_after(p.code)?,
+            registers,
+            lanes: k.lanes,
+            least_lanes: o.least_lanes,
+            shared_bytes: 4 * k.shared_words,
+            argument_bytes: argument_bytes(k.params),
+            exit_at: code_offset(last),
+        }
+    }
+    fail Refused { why: .TimingUnproven }
+}
+
+/// Where instruction `i` starts in the section. A control word leads every group of seven. An offset past
+/// 64 bits becomes the largest number, which is no multiple of eight and past the end of every section.
+pub fn code_offset(i: u64) -> u64 {
+    let words = i.checked_add(i / 7 + 1) ?? std.u64.MAX
+    words.checked_mul(8) ?? std.u64.MAX
+}
+
+/// Where the instructions of these forms start.
+priv fn offsets(slots: Vec<Slot>, ops: Vec<Op>) -> Vec<u64> { [code_offset(i) for i in 0..slots.len() if ops.contains(slots[i].op)] }
+
+/// Our own order and registers for a kernel. It passes every static check and has no control
+/// words, so it can be read and measured but not run.
+pub fn draft(k: Kernel, registers: u64) -> Vec<Slot> fails { Refused } {
+    let code = lower(k)?
+    let regs = allocate(code, Limits { registers, reserved: [1] }, SEARCH_STEPS)?
+    replay_allocation(code, regs, Limits { registers, reserved: [1] })?
+    place(code, regs)?
+}
+
+const SEARCH_STEPS: u64 = 1000000

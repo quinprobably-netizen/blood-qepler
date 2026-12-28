@@ -1,0 +1,5 @@
+067978f8c29dd9eaa12d8c3f258b657e4f5c789a8a61c4fefa126430b8be0edd  drivers/gpu/drm/nouveau/nvc0_fence.c
+54d24607e3e64e5a9308a0b3deaf52071c77e1449f3abb090732f6543bbccc7c  drivers/gpu/drm/nouveau/include/nvif/push.h
+45e760a06b5835f7ca9621096c2c82b345d7d583cf7879ba123963c2f6ad4710  drivers/gpu/drm/nouveau/include/nvif/push906f.h
+0c2187b2824a1fb0d259cc04b9c1458160ec5ef390bc67f4afe9e54f815f4ca4  drivers/gpu/drm/nouveau/include/nvhw/drf.h
+1175fcb508625f593c939d68f7fefa12bec22c7b285cfd836ee23c1e4c6cb220  drivers/gpu/drm/nouveau/include/nvhw/class/cl906f.h

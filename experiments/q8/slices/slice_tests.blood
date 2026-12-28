@@ -1,0 +1,174 @@
+namespace q8
+
+// Written before the code they test. Expected numbers are spelled out, not taken from the functions under test.
+
+/// (panels, first vector, vectors, blocks, vectors in the last block, bytes from panel to panel)
+priv fn known() -> Vec<(u32, u32, u32, u32, u32, u32)> {
+    [
+        (2, 0, 3328, 13, 256, 53248), (2, 3328, 3328, 13, 256, 53248),
+        (2, 0, 3405, 14, 77, 54480), (2, 3405, 3251, 13, 179, 52016),
+        (8, 0, 512, 2, 256, 8192), (8, 512, 333, 2, 77, 5328),
+        (8, 0, 423, 2, 167, 6768), (8, 423, 422, 2, 166, 6752),
+    ]
+}
+
+priv fn refused(s: Slice) -> bool {
+    let _ = slice_image(s) catch { Unsupported { .. } => return true }
+    false
+}
+
+priv fn cut_refused(count: u32, first: u32) -> bool {
+    let _ = cut(count, first) catch { Unsupported { .. } => return true }
+    false
+}
+
+test "slice cuts" {
+    for (count, first, second) in [(2u32, 3328u32, 3328u32), (2, 3405, 3251), (8, 512, 333), (8, 423, 422)] {
+        let halves = cut(count, first)?
+        assert halves[0] == Slice { count, from: 0, fours: first }
+        assert halves[1] == Slice { count, from: first, fours: second }
+    }
+    // The halves in the other order, no cut at all, one vector off, and the other panel count.
+    for (count, first) in [
+        (2u32, 3251u32), (8, 333), (8, 422), (2, 0), (8, 0), (2, 6656), (8, 845), (2, 3327), (2, 3329), (8, 511), (8, 513),
+        (8, 424), (2, 512), (8, 3328), (0, 512), (4, 512), (8, 256), (8, 0xffffffff),
+    ] {
+        assert cut_refused(count, first)
+    }
+}
+
+test "slice geometry" {
+    for (count, from, fours, grid, last, step) in known() {
+        let s = slice_shape(Slice { count, from, fours })?
+        assert s.count == count && s.fours == fours
+        assert blocks(s) == grid && tail(s) == last && stride(s) == step
+    }
+}
+
+test "slice images" {
+    for (count, from, fours, _, _, _) in known() {
+        let s = Slice { count, from, fours }
+        assert slice_symbol(s)? == "q8_slice${count}_${fours}"
+        assert slice_image(s)?.len() == if count == 2 { 2216 } else { 2536 }
+    }
+    // A whole reduction is a slice too, and keeps its own image.
+    assert slice_image(Slice { count: 2, from: 0, fours: 6656 })?.view_of() == panels_image(2)?.view_of()
+    assert slice_image(Slice { count: 8, from: 0, fours: 845 })?.view_of() == panels_image(8)?.view_of()
+    for (count, from, fours) in [
+        (8u32, 0u32, 333u32), (8, 333, 512), (8, 512, 512), (8, 512, 334), (8, 511, 333), (8, 423, 333), (8, 512, 422), (8, 0, 0),
+        (8, 845, 0), (8, 0, 844), (8, 1, 845), (8, 0, 256), (2, 0, 3251), (2, 3405, 3405), (2, 3328, 3251), (2, 0, 512),
+        (8, 0, 3328), (2, 0, 845), (8, 0, 6656), (0, 0, 512), (4, 0, 512), (1, 0, 512), (8, 0xffffffff, 512), (8, 512, 0xffffffff),
+    ] {
+        assert refused(Slice { count, from, fours })
+    }
+}
+
+priv fn slice_emitted(g: [Inst], s: Slice) -> bool {
+    let _ = slice_assemble(g, s) catch { Unsupported { .. } => return false }
+    true
+}
+
+priv fn without(g: [Inst], skip: (Op, Op)) -> Vec<Inst> {
+    let out: Vec<Inst> = []
+    for i in g { if i.op != skip.0 && i.op != skip.1 { out.push(i) } }
+    out
+}
+
+test "slice proof bounds every image" {
+    for (count, from, fours, _, _, _) in known() {
+        let at = Slice { count, from, fours }
+        let s = slice_shape(at)?
+        let g = lower(s)?
+        assert proved(g.view_of(), s) && slice_emitted(g.view_of(), at)
+        assert g[4].op == .PastEnd && g[4].b == .Imm(fours) && g[5].op == .ExitPast
+        // Also where the last block is full, and an exact launch would not notice.
+        assert !proved(without(g.view_of(), (.PastEnd, .ExitPast)).view_of(), s)
+        assert !proved(without(g.view_of(), (.ExitPast, .ExitPast)).view_of(), s)
+        let whole: u32 = if count == 2 { 6656 } else { 845 }
+        for wrong in [fours - 1, fours + 1, whole, 0] {
+            let other = g.clone()
+            other[4] = Inst { b: .Imm(wrong), ..g[4] }
+            assert !proved(other.view_of(), s) && !slice_emitted(other.view_of(), at)
+        }
+        // Panel 1 where it lies in the whole buffer, and one vector off.
+        for i in 0..g.len() {
+            if g[i].op != .Load4 || g[i].b == .Imm(0) { continue }
+            for wrong in [16 * whole, 16 * fours - 16, 16 * fours + 16] {
+                let other = g.clone()
+                other[i] = Inst { b: .Imm(wrong), ..g[i] }
+                assert !proved(other.view_of(), s) && !slice_emitted(other.view_of(), at)
+            }
+        }
+    }
+}
+
+test "slice proof without a bound needs full blocks" {
+    let open = Shape { count: 8, fours: 845, guarded: false }
+    assert !proved(lower(open)?.view_of(), open)
+    let full = Shape { count: 8, fours: 768, guarded: false }
+    assert proved(lower(full)?.view_of(), full)
+    let bounded = Shape { count: 8, fours: 768, guarded: true }
+    assert proved(lower(bounded)?.view_of(), bounded) && !proved(lower(full)?.view_of(), bounded) && !proved(lower(bounded)?.view_of(), full)
+}
+
+test "slice proof keeps the stack pointer" {
+    for (count, from, fours, _, _, _) in known() {
+        let s = slice_shape(Slice { count, from, fours })?
+        let all = lower(s)?
+        let rest: Vec<Inst> = []
+        for i in 1..all.len() { rest.push(all[i]) }
+        assert all[0].op == .LoadStack && rest[4].op == .ExitPast
+        assert proved(inserted(rest.view_of(), 4, all[0]).view_of(), s)
+        assert !proved(inserted(rest.view_of(), 5, all[0]).view_of(), s)
+    }
+}
+
+test "slice code belongs to one slice" {
+    for (count, from, fours, _, _, _) in known() {
+        let at = Slice { count, from, fours }
+        let g = lower(slice_shape(at)?)?
+        for (c, f, n, _, _, _) in known() {
+            let other = Slice { count: c, from: f, fours: n }
+            let same = c == count && n == fours
+            assert slice_emitted(g.view_of(), other) == same && proved(g.view_of(), slice_shape(other)?) == same
+        }
+        for n in [2u32, 8] { assert !emitted(g.view_of(), shape(n)?) && !proved(g.view_of(), shape(n)?) }
+        // No other order of the same instructions was seen with these control words.
+        for i in 0..g.len() - 1 {
+            let other = g.clone()
+            other[i] = g[i + 1]
+            other[i + 1] = g[i]
+            assert !slice_emitted(other.view_of(), at)
+        }
+    }
+}
+
+/// One operand at a time in the 19 instructions of a two-panel slice. The proof alone has to refuse every change.
+priv fn change_slice(from: u64, to: u64) -> u64 fails { Unsupported } {
+    let others: Vec<Operand> = [
+        .Absent, .Reg(255), .Reg(256), .Const(0x44), .Const(0x140), .Const(0x144), .Const(0x148), .Const(0x14c), .Imm(0),
+        .Imm(16), .Imm(255), .Imm(256), .Imm(3404), .Imm(3405), .Imm(3406), .Imm(6656), .Imm(54464), .Imm(54480), .Imm(106496),
+    ]
+    for n in 0u32..18 { others.push(.Reg(n)) }
+    let s = slice_shape(Slice { count: 2, from: 0, fours: 3405 })?
+    let g = lower(s)?
+    assert g.len() == 19
+    let tried: u64 = 0
+    for i in from..to {
+        let was = g[i]
+        for field in 0..4 {
+            for o in others {
+                if operand(was, field) == o { continue }
+                g[i] = with_operand(was, field, o)
+                assert !proved(g.view_of(), s)
+                tried += 1
+            }
+        }
+        g[i] = was
+    }
+    tried
+}
+
+// 4 fields × 37 values, less the one already there.
+test "slice operands, setup" { assert change_slice(0, 10)? == 1440 }
+test "slice operands, sums" { assert change_slice(10, 19)? == 1296 }

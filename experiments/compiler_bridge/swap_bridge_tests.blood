@@ -1,0 +1,134 @@
+namespace swap
+
+// Hand placed code from gpuc to the encoder, the flow check and the container in
+// experiments/swap. Nothing there changes.
+
+priv fn op_from(op: gpuc.Op) -> Option<Op> {
+    .Some(match op {
+        .StackTop => .MovConst,
+        .LaneX => .ReadLane,
+        .BlockX => .ReadBlock,
+        .MovImm => .MovImm,
+        .ScaleAddLow => .ScaleAddLow,
+        .MulHighS32 => .MulAddHigh,
+        .MulAddImm => .MulAddImm,
+        .XorImm => .XorImm,
+        .ShlImm => .ShiftImm,
+        .Load32 => .LoadGlobal,
+        .Store32 => .StoreGlobal,
+        .SharedLoad32 => .LoadShared,
+        .SharedStore32 => .StoreShared,
+        .Barrier => .Barrier,
+        .ShuffleXor1 => .ShuffleXor,
+        .Exit => .Exit,
+        _ => return .None,
+    })
+}
+
+priv fn operand_from(f: gpuc.Field) -> Operand {
+    match f {
+        .Absent => .Absent,
+        .Reg(r) => .Reg(r),
+        .Bank(offset) => .Const(offset),
+        .Imm(x) => .Imm(x),
+    }
+}
+
+/// Their shuffle spells out the partner mask, which is part of the form in gpuc.
+priv fn inst_from(x: gpuc.Slot) -> Option<Inst> {
+    let b: Operand = if x.op == .ShuffleXor1 { .Imm(1) } else { operand_from(x.b) }
+    .Some(Inst { op: op_from(x.op)?, d: operand_from(x.d), a: operand_from(x.a), b, c: operand_from(x.c) })
+}
+
+priv fn graph_from(slots: Vec<gpuc.Slot>) -> Vec<Inst> {
+    let g: Vec<Inst> = []
+    for x in slots { if inst_from(x) is .Some(i) { g.push(i) } }
+    g
+}
+
+priv fn place_of(slots: Vec<gpuc.Slot>, op: gpuc.Op) -> Option<u64> {
+    let i = slots.find_index({ x => x.op == op })?
+    .Some(gpuc.code_offset(i))
+}
+
+test "bridge swap cubin" {
+    let built = gpuc.compile(gpuc.swap())?
+    let p = Program { symbol: "swap", mask: 33 }
+    let g = graph_from(built.slots)
+    assert g == lower(p)?
+    let code = std.bytes.Bytes.new()
+    for w in built.section { code.push_u64_le(w) }
+    assert code.view_of() == assemble(g.view_of())?.view_of()
+    // A container filled only from what our compiler reports.
+    let image = container(Layout {
+        entry: "swap",
+        registers: built.registers,
+        params: [Param { bytes: 8, pointer: true }, Param { bytes: 8, pointer: true }],
+        shared: .Some(Shared { symbol: "$$__tile__20", bytes: built.shared_bytes }),
+        barriers: 1,
+        code,
+        exit: built.exit_at,
+        block_read: place_of(built.slots, .BlockX),
+        shuffle: place_of(built.slots, .ShuffleXor1),
+    })?
+    // NVIDIA's swap.cubin.
+    assert std.enc.hex_32(std.crypto.sha256(image.view_of())) == "ce33dbc5b8fb3e6afccfcc9379b1c2bf40d5b600817350b7db8d8b9d88542226"
+}
+
+test "bridge swap drafts" {
+    // Their flow check was written separately. It follows address pairs, the carry chain, shared
+    // bounds and the barrier, and it accepts our own order and registers. Their schedule does not.
+    for n in 6..13 {
+        let g = graph_from(gpuc.draft(gpuc.swap(), n)?)
+        assert g.len() == 19
+        assert check_flow(g.view_of(), 64, 256)?.registers <= n
+        let refused = false
+        let _ = schedule(g.view_of()) catch { Unsupported { .. } => {
+            refused = true
+            let none: Vec<u64> = []
+            none
+        } }
+        assert refused
+    }
+}
+
+test "bridge swap words" {
+    let compared: u64 = 0
+    for x in gpuc.compile(gpuc.swap())?.slots {
+        for r in 0..256 {
+            for at in 0..4 {
+                let y = x
+                if at == 0 { y.d = .Reg(r) } else if at == 1 { y.a = .Reg(r) } else if at == 2 { y.b = .Reg(r) } else { y.c = .Reg(r) }
+                let ours = gpuc.encode(y) catch { gpuc.Refused { .. } => continue }
+                let .Some(i) = inst_from(y) else { continue }
+                assert pack(i)? == ours
+                compared += 1
+            }
+        }
+    }
+    assert compared == 8159
+}
+
+test "bridge bank offsets" {
+    // Both encoders stop at the same offset, and write the same word up to it.
+    let compared: u64 = 0
+    for x in gpuc.compile(gpuc.swap())?.slots {
+        if x.b is .Bank(_) {
+            for offset in [0u64, 4, 0x42, 0x140, 0x1ffc, 0x7ff8, 0x7ffc, 0x8000, 0xfffc, 0x10000] {
+                let y = gpuc.Slot { b: .Bank(offset), ..x }
+                let ours = try { gpuc.encode(y)? }
+                let .Some(i) = inst_from(y) else { continue }
+                let theirs = try { pack(i)? }
+                match (ours, theirs) {
+                    (.Ok(a), .Ok(b)) => {
+                        assert a == b && offset % 4 == 0 && offset <= 0x7ffc
+                        compared += 1
+                    }
+                    (.Err(_), .Err(_)) => assert offset % 4 != 0 || offset >= 0x8000,
+                    _ => assert false,
+                }
+            }
+        }
+    }
+    assert compared == 5 * 6
+}

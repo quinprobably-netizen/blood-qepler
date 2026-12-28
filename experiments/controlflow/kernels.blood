@@ -1,0 +1,106 @@
+namespace flow
+
+// Typed programs that others can prove code against, a small one of our own, and helpers that write a few steps at once.
+
+/// Everything but the code that a caller of `prove` needs, for the kernel of this name.
+pub struct Claim { pub name: str, pub typed: Typed, pub places: Vec<Place> }
+
+/// The kernels that `flow prove` and `flow flips` know. This package has none. Add your own here: the name in the image,
+/// the typed program, and for each of its blocks the machine block and the registers of its parameters. Another
+/// package can prove more with `proofs` and claims of its own.
+pub fn claims() -> Vec<Claim> { [] }
+
+/// a × 16 + base, both signed 32 bits wide before.
+priv fn step_from(mut t: Typed, b: u64, base: u64, x: u64, factor: u64) -> u64 {
+    let wide = t.step(b, .Widen { of: x, signed: true })
+    t.step(b, .AddLong { a: base, b: wide, factor })
+}
+
+/// Four sums plus the four floats at this address.
+priv fn add_four(mut t: Typed, b: u64, sums: Vec<u64>, at: u64, when: Option<u64>) -> Vec<u64> {
+    let x = t.step(b, .Load { at, words: 4, as: .Float, when })
+    [t.step(b, .Fp { f: .Add, of: [sums[k], x + k] }) for k in 0..4]
+}
+
+const FOURS: u64 = 0x150
+const PANELS: u64 = 0x154
+
+/// The next index of this lane: blocks × lanes per block further on.
+priv fn next_index(mut t: Typed, b: u64, i: u64) -> u64 {
+    let blocks = t.step(b, .Setting(0x34))
+    let lanes = t.step(b, .Setting(0x28))
+    let all = t.step(b, .Product(blocks, lanes))
+    t.step(b, .Add(all, i))
+}
+
+priv fn test_with(mut t: Typed, b: u64, rel: Relation, signed: bool, x: u64, n: u64) -> u64 {
+    let k = t.step(b, .Number(n))
+    t.step(b, .Test { rel, signed, a: x, b: k })
+}
+
+/// The word with this number behind a 64-bit address.
+priv fn word_at(mut t: Typed, b: u64, base: u64, index: u64) -> u64 { move_far(mut t, b, base, index, 4) }
+
+/// base + index × size, with an index of 32 bits without a sign.
+priv fn move_far(mut t: Typed, b: u64, base: u64, index: u64, size: u64) -> u64 {
+    let wide = t.step(b, .Widen { of: index, signed: false })
+    t.step(b, .AddLong { a: base, b: wide, factor: size })
+}
+
+priv fn move_by(mut t: Typed, b: u64, at: u64, bytes: u64) -> u64 {
+    if bytes == 0 { return at }
+    let n = t.step(b, .Number(bytes))
+    let wide = t.step(b, .Widen { of: n, signed: false })
+    t.step(b, .AddLong { a: at, b: wide, factor: 1 })
+}
+
+/// Count to a limit: the next number and whether there is one more turn.
+priv fn count_on(mut t: Typed, b: u64, n: u64, limit: u64) -> (u64, u64) {
+    let one = t.step(b, .Number(1))
+    let next = t.step(b, .Add(n, one))
+    (next, test_with(mut t, b, .Lt, false, next, limit))
+}
+
+/// For every index of four lanes, y = part[0] + part[1] + ... from left to right, one panel at a time. One
+/// loop inside another, and a way around the inner one.
+pub fn short_sum() -> Typed {
+    let t = Typed.new()
+    t.never_written(.Setting(0x140))
+    let start = t.block("start", [])
+    let first = t.block("first panel", [.Word])
+    let more = t.block("one more panel", [.Word, .Float, .Float, .Float, .Float, .Long])
+    let store = t.block("store", [.Float, .Float, .Float, .Float])
+
+    let block = t.step(start, .BlockX)
+    let lanes = t.step(start, .Setting(0x28))
+    let lane = t.step(start, .LaneX)
+    let before = t.step(start, .Product(block, lanes))
+    let i0 = t.step(start, .Add(before, lane))
+    let fours = t.step(start, .Setting(FOURS))
+    let panels = t.step(start, .Setting(PANELS))
+    let part = t.step(start, .LongSetting(0x140))
+    let y = t.step(start, .LongSetting(0x148))
+    let none = t.step(start, .Test { rel: .Ge, signed: true, a: i0, b: fours })
+    t.finish(start, .Branch { on: none, yes: .Stop, no: .Next { block: first, args: [i0] } })
+
+    let i = t.param(first, 0)
+    let at = step_from(mut t, first, part, i, 16)
+    let x = t.step(first, .Load { at, words: 4, as: .Float, when: .None })
+    let one = t.step(first, .Number(1))
+    let several = test_with(mut t, first, .Gt, true, panels, 1)
+    t.finish(first, .Branch { on: several, yes: .Next { block: more, args: [one, x, x + 1, x + 2, x + 3, at] }, no: .Next { block: store, args: [x, x + 1, x + 2, x + 3] } })
+
+    let next_at = step_from(mut t, more, t.param(more, 5), fours, 16)
+    let sums = add_four(mut t, more, [t.param(more, 1 + k) for k in 0..4], next_at, .None)
+    let one = t.step(more, .Number(1))
+    let done = t.step(more, .Add(t.param(more, 0), one))
+    let on = t.step(more, .Test { rel: .Lt, signed: true, a: done, b: panels })
+    t.finish(more, .Branch { on, yes: .Next { block: more, args: [done, sums[0], sums[1], sums[2], sums[3], next_at] }, no: .Next { block: store, args: sums } })
+
+    let to = step_from(mut t, store, y, i, 16)
+    let _ = t.step(store, .Store { at: to, values: [t.param(store, k) for k in 0..4] })
+    let next = next_index(mut t, store, i)
+    let over = t.step(store, .Test { rel: .Ge, signed: true, a: next, b: fours })
+    t.finish(store, .Branch { on: over, yes: .Stop, no: .Next { block: first, args: [next] } })
+    t
+}

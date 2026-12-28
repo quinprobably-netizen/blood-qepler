@@ -1,0 +1,725 @@
+namespace flow
+
+// Every wrong program that broke earlier versions, and more of the same kind.
+// Those that have a test of their own were once "proven".
+
+/// "proven", or why not.
+priv fn answer_for(m: Program, t: Typed, places: Vec<Place>) -> str {
+    let _ = prove(m, t, places) catch { Refused { why } => return "$why" }
+    "proven"
+}
+
+priv fn code_answer(code: Vec<str>, t: Typed, places: Vec<Place>) -> str fails { Refused } { answer_for(read_code(code)?, t, places) }
+
+/// The same for code that `emit` writes itself.
+priv fn own_answer(t: Typed) -> str {
+    let _ = emit(t) catch { Refused { why } => return "$why" }
+    "proven"
+}
+
+/// Typed block n is machine block n, and only the last one has homes.
+priv fn in_order(n: u64, last: Vec<Home>) -> Vec<Place> { [Place { at: .Some(b), homes: if b + 1 == n { last.clone() } else { [] } } for b in 0..n] }
+
+/// Store(A, val), x = Load(A), Store(B, x).
+priv fn typed_store_then_load_same_addr() -> Typed {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let a = t.step(b0, .LongSetting(0x140))
+    let b = t.step(b0, .LongSetting(0x148))
+    let v = t.step(b0, .Setting(0x150))
+    let _ = t.step(b0, .Store { at: a, values: [v] })
+    let x = t.step(b0, .Load { at: a, words: 1, as: .Word, when: .None })
+    let _ = t.step(b0, .Store { at: b, values: [x] })
+    t
+}
+
+/// x = Load(A), Store(A, val), y = Load(A), Store(B, y).
+priv fn typed_load_store_reload_same_addr() -> Typed {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let a = t.step(b0, .LongSetting(0x140))
+    let b = t.step(b0, .LongSetting(0x148))
+    let v = t.step(b0, .Setting(0x150))
+    let _ = t.step(b0, .Load { at: a, words: 1, as: .Word, when: .None })
+    let _ = t.step(b0, .Store { at: a, values: [v] })
+    let y = t.step(b0, .Load { at: a, words: 1, as: .Word, when: .None })
+    let _ = t.step(b0, .Store { at: b, values: [y] })
+    t
+}
+
+/// Cross-warp global comm: Store(A, v), Barrier, x = Load(B), Store(C, x).
+priv fn typed_store_barrier_global_load() -> Typed {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let a = t.step(b0, .LongSetting(0x140))
+    let b = t.step(b0, .LongSetting(0x148))
+    let c = t.step(b0, .LongSetting(0x150))
+    let v = t.step(b0, .Setting(0x158))
+    let _ = t.step(b0, .Store { at: a, values: [v] })
+    let _ = t.step(b0, .Barrier { when: .None })
+    let x = t.step(b0, .Load { at: b, words: 1, as: .Word, when: .None })
+    let _ = t.step(b0, .Store { at: c, values: [x] })
+    t
+}
+
+/// Shared memory: SharedStore(0, v), Barrier, x = SharedLoad(0), Store(out, x).
+priv fn typed_shared_store_barrier_load() -> Typed {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let out = t.step(b0, .LongSetting(0x148))
+    let v = t.step(b0, .Setting(0x150))
+    let zero = t.step(b0, .Number(0))
+    let _ = t.step(b0, .SharedStore { at: zero, plus: 0, values: [v] })
+    let _ = t.step(b0, .Barrier { when: .None })
+    let x = t.step(b0, .SharedLoad { at: zero, plus: 0, words: 1, as: .Word })
+    let _ = t.step(b0, .Store { at: out, values: [x] })
+    t
+}
+
+/// Shared memory without barrier: SharedStore(0, v), x = SharedLoad(0), Store(out, x).
+priv fn typed_shared_store_then_load() -> Typed {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let out = t.step(b0, .LongSetting(0x148))
+    let v = t.step(b0, .Setting(0x150))
+    let zero = t.step(b0, .Number(0))
+    let _ = t.step(b0, .SharedStore { at: zero, plus: 0, values: [v] })
+    let x = t.step(b0, .SharedLoad { at: zero, plus: 0, words: 1, as: .Word })
+    let _ = t.step(b0, .Store { at: out, values: [x] })
+    t
+}
+
+/// x = Load(A), Store(B, x).
+priv fn typed_simple_load_store() -> Typed {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let a = t.step(b0, .LongSetting(0x140))
+    let b = t.step(b0, .LongSetting(0x148))
+    let x = t.step(b0, .Load { at: a, words: 1, as: .Word, when: .None })
+    let _ = t.step(b0, .Store { at: b, values: [x] })
+    t
+}
+
+/// 2-block loop: B0 -> B1 -> B2 -> B1, B2 -> B3.
+priv fn typed_two_block_loop() -> Typed {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let b1 = t.block("head", [.Word, .Word])
+    let b2 = t.block("step", [.Word, .Word])
+    let b3 = t.block("end", [.Word])
+    let n = t.step(b0, .Setting(0x150))
+    let y = t.step(b0, .LongSetting(0x148))
+    let z = t.step(b0, .Number(0))
+    let k = t.step(b0, .Number(7))
+    t.finish(b0, .Go(.Next { block: b1, args: [z, z] }))
+    let s1 = t.step(b1, .Add(t.param(b1, 1), k))
+    t.finish(b1, .Go(.Next { block: b2, args: [t.param(b1, 0), s1] }))
+    let one = t.step(b2, .Number(1))
+    let next = t.step(b2, .Add(t.param(b2, 0), one))
+    let on = t.step(b2, .Test { rel: .Lt, signed: false, a: next, b: n })
+    t.finish(b2, .Branch { on, yes: .Next { block: b1, args: [next, t.param(b2, 1)] }, no: .Next { block: b3, args: [t.param(b2, 1)] } })
+    let _ = t.step(b3, .Store { at: y, values: [t.param(b3, 0)] })
+    t
+}
+
+/// Loop with two parameters that are NOT swapped on back-edge.
+priv fn typed_noswap_loop() -> Typed {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let b1 = t.block("loop", [.Word, .Word, .Word])
+    let b2 = t.block("end", [.Word])
+    let a = t.step(b0, .Setting(0x150))
+    let b = t.step(b0, .Setting(0x154))
+    let y = t.step(b0, .LongSetting(0x148))
+    let z = t.step(b0, .Number(0))
+    t.finish(b0, .Go(.Next { block: b1, args: [z, a, b] }))
+    let one = t.step(b1, .Number(1))
+    let next = t.step(b1, .Add(t.param(b1, 0), one))
+    let on = test_with(mut t, b1, .Lt, false, next, 4)
+    t.finish(b1, .Branch { on, yes: .Next { block: b1, args: [next, t.param(b1, 1), t.param(b1, 2)] }, no: .Next { block: b2, args: [t.param(b1, 1)] } })
+    let _ = t.step(b2, .Store { at: y, values: [t.param(b2, 0)] })
+    t
+}
+
+/// Loop with two parameters that ARE swapped on back-edge.
+priv fn typed_swap_loop() -> Typed {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let b1 = t.block("loop", [.Word, .Word, .Word])
+    let b2 = t.block("end", [.Word])
+    let a = t.step(b0, .Setting(0x150))
+    let b = t.step(b0, .Setting(0x154))
+    let y = t.step(b0, .LongSetting(0x148))
+    let z = t.step(b0, .Number(0))
+    t.finish(b0, .Go(.Next { block: b1, args: [z, a, b] }))
+    let one = t.step(b1, .Number(1))
+    let next = t.step(b1, .Add(t.param(b1, 0), one))
+    let on = test_with(mut t, b1, .Lt, false, next, 4)
+    t.finish(b1, .Branch { on, yes: .Next { block: b1, args: [next, t.param(b1, 2), t.param(b1, 1)] }, no: .Next { block: b2, args: [t.param(b1, 1)] } })
+    let _ = t.step(b2, .Store { at: y, values: [t.param(b2, 0)] })
+    t
+}
+
+/// Loop using a constant 1 from B0 in B1.
+priv fn typed_const_in_loop() -> Typed {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let b1 = t.block("loop", [.Word])
+    let b2 = t.block("end", [])
+    let y = t.step(b0, .LongSetting(0x148))
+    let z = t.step(b0, .Number(0))
+    let c1 = t.step(b0, .Number(1))
+    t.finish(b0, .Go(.Next { block: b1, args: [z] }))
+    let _ = t.step(b1, .Store { at: y, values: [c1] })
+    let next = t.step(b1, .Add(t.param(b1, 0), c1))
+    let on = test_with(mut t, b1, .Lt, false, next, 4)
+    t.finish(b1, .Branch { on, yes: .Next { block: b1, args: [next] }, no: .Next { block: b2, args: [] } })
+    t
+}
+
+/// Diamond CFG: B0 -> {B1, B2} -> B3.
+priv fn typed_diamond() -> Typed {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let b1 = t.block("yes", [])
+    let b2 = t.block("no", [])
+    let b3 = t.block("join", [.Word])
+    let y = t.step(b0, .LongSetting(0x148))
+    let n = t.step(b0, .Setting(0x150))
+    let zero = t.step(b0, .Number(0))
+    let on = t.step(b0, .Test { rel: .Eq, signed: false, a: n, b: zero })
+    t.finish(b0, .Branch { on, yes: .Next { block: b1, args: [] }, no: .Next { block: b2, args: [] } })
+    let one = t.step(b1, .Number(1))
+    t.finish(b1, .Go(.Next { block: b3, args: [one] }))
+    let two = t.step(b2, .Number(2))
+    t.finish(b2, .Go(.Next { block: b3, args: [two] }))
+    let _ = t.step(b3, .Store { at: y, values: [t.param(b3, 0)] })
+    t
+}
+
+/// Partial proof target: before (at=.None) -> loop (1 block) -> after (.Outside).
+priv fn typed_partial_loop_with_tex_and_bar() -> Typed {
+    let t = Typed.new()
+    let before = t.block("before", [.Long, .Long, .Word, .Float])
+    let body = t.block("body", [.Word, .Float])
+    let after = t.block("after", [.Float])
+    t.finish(before, .Go(.Next { block: body, args: [t.param(before, 2), t.param(before, 3)] }))
+    t.never_written(.Param(t.param(before, 0)))
+    let loaded = t.step(body, .Load { at: t.param(before, 0), words: 1, as: .Float, when: .None })
+    let _ = t.step(body, .Barrier { when: .None })
+    let shf = t.step(body, .Above { of: loaded, by: 1 })
+    let sum = t.step(body, .Fp { f: .Add, of: [t.param(body, 1), shf] })
+    let one = t.step(body, .Number(1))
+    let next = t.step(body, .Add(t.param(body, 0), one))
+    let on = test_with(mut t, body, .Lt, false, next, 4)
+    t.finish(body, .Branch { on, yes: .Next { block: body, args: [next, sum] }, no: .Next { block: after, args: [sum] } })
+    t.finish(after, .Outside)
+    t
+}
+
+/// Typed program with a barrier only for warp_id == 0 (threadIdx.x >> 5 == 0).
+priv fn typed_warp_divergent_barrier() -> Typed {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let lane = t.step(b0, .LaneX)
+    let warp_id = t.step(b0, .Field { of: lane, at: 5, size: 27 })
+    let is_w0 = test_with(mut t, b0, .Eq, false, warp_id, 0)
+    let _ = t.step(b0, .Barrier { when: .Some(is_w0) })
+    t
+}
+
+/// Typed program with branch on warp_id == 0 where only warp 0 hits unconditional Barrier.
+priv fn typed_warp_branch_barrier() -> Typed {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let b1 = t.block("w0", [])
+    let b2 = t.block("join", [])
+    let lane = t.step(b0, .LaneX)
+    let warp_id = t.step(b0, .Field { of: lane, at: 5, size: 27 })
+    let is_w0 = test_with(mut t, b0, .Eq, false, warp_id, 0)
+    t.finish(b0, .Branch { on: is_w0, yes: .Next { block: b1, args: [] }, no: .Next { block: b2, args: [] } })
+    let _ = t.step(b1, .Barrier { when: .None })
+    t.finish(b1, .Go(.Next { block: b2, args: [] }))
+    t
+}
+
+/// Signed vs unsigned 64-bit address offset: base + signed(x) * 16.
+priv fn typed_signed_offset_load() -> Typed {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let base = t.step(b0, .LongSetting(0x140))
+    let out = t.step(b0, .LongSetting(0x148))
+    let idx = t.step(b0, .Setting(0x150))
+    let wide = t.step(b0, .Widen { of: idx, signed: true })
+    let at = t.step(b0, .AddLong { a: base, b: wide, factor: 16 })
+    let x = t.step(b0, .Load { at, words: 1, as: .Word, when: .None })
+    let _ = t.step(b0, .Store { at: out, values: [x] })
+    t
+}
+
+// F1. The same for a warp is not the same for a block.
+
+test "A22a a barrier for one warp only" { assert own_answer(typed_warp_divergent_barrier()) == "Why.BlockApart { 0: 3 }" }
+
+test "A22b a barrier on the way of one warp" { assert own_answer(typed_warp_branch_barrier()).starts_with("Why.BlockApart") }
+
+priv fn warp_number(mut t: Typed, b: u64) -> u64 { t.step(b, .Field { of: t.step(b, .LaneX), at: 5, size: 27 }) }
+
+test "a barrier in a loop with as many turns as the number of the warp" {
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let turn = t.block("turn", [.Word])
+    let warp = warp_number(mut t, start)
+    t.finish(start, .Go(.Next { block: turn, args: [t.step(start, .Number(0))] }))
+    let _ = t.step(turn, .Barrier { when: .None })
+    let next = t.step(turn, .Add(t.param(turn, 0), t.step(turn, .Number(1))))
+    let on = t.step(turn, .Test { rel: .Lt, signed: false, a: next, b: warp })
+    t.finish(turn, .Branch { on, yes: .Next { block: turn, args: [next] }, no: .Stop })
+    assert (try run(t, Launch { blocks: 1, lanes: 96 }, mut empty_world(0), 50)).is_err()
+    assert own_answer(t).starts_with("Why.BlockApart")
+}
+
+test "a barrier after one warp has ended" {
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let rest = t.block("rest", [])
+    let on = test_with(mut t, start, .Eq, false, warp_number(mut t, start), 0)
+    t.finish(start, .Branch { on, yes: .Stop, no: .Next { block: rest, args: [] } })
+    let _ = t.step(rest, .Barrier { when: .None })
+    assert own_answer(t).starts_with("Why.BlockApart")
+}
+
+test "a barrier that one warp never gets to, since it goes round for ever" {
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let round = t.block("round", [])
+    let rest = t.block("rest", [])
+    let on = test_with(mut t, start, .Eq, false, warp_number(mut t, start), 0)
+    t.finish(start, .Branch { on, yes: .Next { block: round, args: [] }, no: .Next { block: rest, args: [] } })
+    t.finish(round, .Go(.Next { block: round, args: [] }))
+    let _ = t.step(rest, .Barrier { when: .None })
+    assert own_answer(t).starts_with("Why.BlockApart")
+}
+
+test "a barrier for a number that depends on the way a warp came" {
+    // Both ways hand over a plain number, but not the same.
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let side = t.block("side", [])
+    let meet = t.block("meet", [.Word])
+    let on = test_with(mut t, start, .Eq, false, warp_number(mut t, start), 0)
+    t.finish(start, .Branch { on, yes: .Next { block: side, args: [] }, no: .Next { block: meet, args: [t.step(start, .Number(1))] } })
+    t.finish(side, .Go(.Next { block: meet, args: [t.step(side, .Number(2))] }))
+    let two = test_with(mut t, meet, .Eq, false, t.param(meet, 0), 2)
+    let _ = t.step(meet, .Barrier { when: .Some(two) })
+    assert own_answer(t).starts_with("Why.BlockApart")
+}
+
+test "a barrier for a number that somebody can write meanwhile" {
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let x = t.step(start, .Load { at: t.step(start, .LongSetting(0x140)), words: 1, as: .Word, when: .None })
+    let none = test_with(mut t, start, .Eq, false, x, 0)
+    let _ = t.step(start, .Barrier { when: .Some(none) })
+    assert own_answer(t).starts_with("Why.Apart")
+}
+
+test "warps on different ways can still shuffle, and share a barrier where the ways meet" {
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let side = t.block("side", [])
+    let meet = t.block("meet", [.Float])
+    let x = t.step(start, .Fp { f: .FromS32, of: [t.step(start, .LaneX)] })
+    let y = t.step(start, .LongSetting(0x148))
+    let on = test_with(mut t, start, .Eq, false, warp_number(mut t, start), 0)
+    t.finish(start, .Branch { on, yes: .Next { block: side, args: [] }, no: .Next { block: meet, args: [x] } })
+    t.finish(side, .Go(.Next { block: meet, args: [t.step(side, .Above { of: x, by: 1 })] }))
+    let _ = t.step(meet, .Barrier { when: .None })
+    let _ = t.step(meet, .Store { at: y, values: [t.param(meet, 0)] })
+    assert own_answer(t) == "proven"
+}
+
+// F2. What counts as proven has been checked.
+
+priv fn part_of_loop() -> Vec<Place> {
+    [
+        Place { at: .None, homes: [.Two { low: 2, high: 3 }, .Two { low: 4, high: 5 }, .Reg(6), .Reg(7)] },
+        Place { at: .Some(1), homes: [.Reg(6), .Reg(7)] },
+        Place { at: .Some(2), homes: [.Reg(7)] },
+    ]
+}
+
+const NO_WAIT: str = "S2R R10, SR_TID.X; ISETP.EQ.U32.AND P1, PT, R10, RZ, PT; LDG.E.T R8, [R2]; BAR.SYNC 0x0; SHFL.DOWN PT, R9, R8, 0x1, 0x1f; FADD R7, R7, R9; IADD32I R6, R6, 0x1; ISETP.LT.U32.AND P0, PT, R6, 0x4, PT; @P0 BRA 0x1"
+const WAITS: str = "LDG.E.P R8, [R2]; TEXDEPBAR 0x0; BAR.SYNC 0x0; SHFL.DOWN PT, R9, R8, 0x1, 0x1f; FADD R7, R7, R9; IADD32I R6, R6, 0x1; ISETP.LT.U32.AND P0, PT, R6, 0x4, PT; @P0 BRA 0x1"
+const SET_UP: str = "MOV R2, c[0x0][0x140]; MOV R3, c[0x0][0x144]; MOV R4, RZ; MOV R5, RZ; MOV R6, RZ; MOV R7, RZ"
+
+test "A27a a loop that nobody gets to, with a load that nobody waits for" {
+    assert code_answer(["EXIT", NO_WAIT, "EXIT"], typed_partial_loop_with_tex_and_bar(), part_of_loop())? == "Why.Unreached { 0: 1 }"
+}
+
+priv fn split_part() -> Typed {
+    let t = Typed.new()
+    let before = t.block("before", [.Long, .Word, .Float])
+    let split = t.block("split", [.Word, .Float])
+    let side = t.block("side", [])
+    let join = t.block("join", [])
+    let after = t.block("after", [.Float])
+    t.finish(before, .Go(.Next { block: split, args: [t.param(before, 1), t.param(before, 2)] }))
+    let on = test_with(mut t, split, .Eq, false, t.step(split, .LaneX), 0)
+    t.finish(split, .Branch { on, yes: .Next { block: side, args: [] }, no: .Next { block: join, args: [] } })
+    t.finish(side, .Go(.Next { block: join, args: [] }))
+    let _ = t.step(join, .Barrier { when: .None })
+    t.finish(join, .Go(.Next { block: after, args: [t.step(join, .Above { of: t.param(split, 1), by: 1 })] }))
+    t.finish(after, .Outside)
+    t
+}
+
+test "A27b lanes that part and shuffle where nobody gets to" {
+    let places: Vec<Place> = [
+        Place { at: .None, homes: [.Two { low: 2, high: 3 }, .Reg(6), .Reg(7)] },
+        Place { at: .Some(1), homes: [.Reg(6), .Reg(7)] },
+        Place { at: .Some(2), homes: [] },
+        Place { at: .Some(3), homes: [] },
+        Place { at: .Some(4), homes: [.Reg(8)] },
+    ]
+    let split = "S2R R10, SR_TID.X; ISETP.EQ.U32.AND P0, PT, R10, RZ, PT; @!P0 BRA 0x3"
+    let join = "BAR.SYNC 0x0; SHFL.DOWN PT, R8, R7, 0x1, 0x1f"
+    assert code_answer(["EXIT", split.clone(), "NOP", join.clone(), "EXIT"], split_part(), places)? == "Why.Unreached { 0: 1 }"
+    // With a way to it, the lanes that part are seen.
+    assert code_answer([SET_UP, split, "NOP", join, "EXIT"], split_part(), places)?.starts_with("Why.Apart")
+}
+
+test "a part behind a jump over it, a branch that is never taken, or a loop without an end" {
+    // In the second one, only a branch under @!PT leads to the part.
+    let past = part_of_loop()
+    for (first, last) in [("$SET_UP; BRA 0x2", "EXIT"), ("$SET_UP; BRA 0x0", "EXIT"), ("$SET_UP; BRA 0x2", "@!PT BRA 0x1")] {
+        let code: Vec<str> = [first.clone(), NO_WAIT, last.clone()]
+        if last != "EXIT" { code.push("EXIT") }
+        assert code_answer(code, typed_partial_loop_with_tex_and_bar(), past)? == "Why.Unreached { 0: 1 }"
+    }
+    assert code_answer([SET_UP, WAITS, "EXIT"], typed_partial_loop_with_tex_and_bar(), past)? == "proven"
+}
+
+// F3 is in forge/, since it takes another package to try it.
+
+// F4. A load that never runs is no wait and no partner.
+
+priv fn copied(words: u64, when: Option<bool>) -> Typed {
+    let t = Typed.new()
+    let b = t.block("all", [])
+    t.never_written(.Setting(0x140))
+    let from = t.step(b, .LongSetting(0x140))
+    let to = t.step(b, .LongSetting(0x148))
+    let x = t.step(b, .Load { at: from, words, as: .Float, when: .None })
+    if when is .Some(on) { let _ = t.step(b, .Load { at: from, words, as: .Float, when: .Some(t.step(b, .Known(on))) }) }
+    let _ = t.step(b, .Store { at: to, values: [x + k for k in 0..words] })
+    t
+}
+
+const TWO_ADDRESSES: str = "MOV R2, c[0x0][0x140]; MOV R3, c[0x0][0x144]; MOV R4, c[0x0][0x148]; MOV R5, c[0x0][0x14c]"
+
+test "A28 a load under !PT that stands in for a wait" {
+    let code = "$TWO_ADDRESSES; LDG.E.P R6, [R2]; @!PT LDG.E.P RZ, [R2]; TEXDEPBAR 0x1; ST.E [R4], R6; EXIT"
+    assert code_answer([code.clone()], copied(1, .None), in_order(1, []))? == "Why.Outstanding { at: 7, name: 6 }"
+    assert code_answer([code], copied(1, .Some(false)), in_order(1, []))? == "Why.Outstanding { at: 7, name: 6 }"
+    assert code_answer(["$TWO_ADDRESSES; LDG.E.P R6, [R2]; LDG.E.P RZ, [R2]; TEXDEPBAR 0x1; ST.E [R4], R6; EXIT"], copied(1, .None), in_order(1, []))? == "proven"
+}
+
+test "A34 a load under !PT that stands in for the partner of .T" {
+    let code = "$TWO_ADDRESSES; LDG.E.128.T R8, [R2]; @!PT LDG.E.128.P R20, [R2]; TEXDEPBAR 0x1; ST.E.128 [R4], R8; EXIT"
+    assert code_answer([code.clone()], copied(4, .None), in_order(1, []))? == "Why.Unmodelled { 0: 4 }"
+    // Even if everything is waited for.
+    assert code_answer([code.replace("BAR 0x1", "BAR 0x0")], copied(4, .None), in_order(1, []))? == "Why.Unmodelled { 0: 4 }"
+}
+
+test "a load under a predicate that is always false" {
+    // The predicate is set to false, or compares a register with itself. The typed program does not know of
+    // the guard, or has the same.
+    for never in ["PSETP.AND.AND P1, PT, !PT, PT, PT", "ISETP.NE.U32.AND P1, PT, R4, R4, PT"] {
+        let code = "$TWO_ADDRESSES; $never; LDG.E.P R6, [R2]; @P1 LDG.E.P RZ, [R2]; TEXDEPBAR 0x1; ST.E [R4], R6; EXIT"
+        assert code_answer([code.clone()], copied(1, .None), in_order(1, []))? == "Why.OtherLoad { block: 0, at: 6 }"
+        assert code_answer([code], copied(1, .Some(false)), in_order(1, []))? == "Why.Unmodelled { 0: 6 }"
+    }
+}
+
+test "a load under a predicate that the typed program has no word of" {
+    // No lane has a number of 0x1000 or more, but nothing here knows that.
+    let code = "$TWO_ADDRESSES; S2R R0, SR_TID.X; SHR.U32 R0, R0, 0x5; ISETP.EQ.U32.AND P1, PT, R0, R4, PT; LDG.E.P R6, [R2]; @P1 LDG.E.P RZ, [R2]; TEXDEPBAR 0x1; ST.E [R4], R6; EXIT"
+    assert code_answer([code], copied(1, .None), in_order(1, []))? == "Why.OtherLoad { block: 0, at: 8 }"
+}
+
+// F5. Global memory that somebody can write to.
+
+priv fn why_one(code: str, t: Typed) -> str fails { Refused } { code_answer([code.clone()], t, in_order(1, []))? }
+
+const THREE_VALUES: str = "MOV R2, c[0x0][0x140]; MOV R3, c[0x0][0x144]; MOV R4, c[0x0][0x148]; MOV R5, c[0x0][0x14c]; MOV R6, c[0x0][0x150]"
+const FOUR_VALUES: str = "MOV R2, c[0x0][0x140]; MOV R3, c[0x0][0x144]; MOV R4, c[0x0][0x148]; MOV R5, c[0x0][0x14c]; MOV R6, c[0x0][0x150]; MOV R7, c[0x0][0x154]; MOV R8, c[0x0][0x158]"
+
+test "A11 a load moved before the store to the same place" {
+    let t = typed_store_then_load_same_addr()
+    assert why_one("$THREE_VALUES; LD.E R7, [R2]; ST.E [R2], R6; ST.E [R4], R7; EXIT", t)? == "Why.OtherEffect { block: 0, step: 1 }"
+    assert why_one("$THREE_VALUES; ST.E [R2], R6; LD.E R7, [R2]; ST.E [R4], R7; EXIT", t)? == "proven"
+}
+
+test "A12 a second load left out after a store" {
+    let t = typed_load_store_reload_same_addr()
+    assert why_one("$THREE_VALUES; LD.E R7, [R2]; ST.E [R2], R6; ST.E [R4], R7; EXIT", t)? == "Why.OtherEffect { block: 0, step: 1 }"
+    assert why_one("$THREE_VALUES; LD.E R7, [R2]; ST.E [R2], R6; LD.E R7, [R2]; ST.E [R4], R7; EXIT", t)? == "proven"
+}
+
+test "A13 a load moved before a barrier" {
+    let t = typed_store_barrier_global_load()
+    assert why_one("$FOUR_VALUES; LD.E R9, [R4]; ST.E [R2], R8; BAR.SYNC 0x0; ST.E [R6], R9; EXIT", t)? == "Why.OtherEffect { block: 0, step: 2 }"
+    // Past the store, but still before the barrier.
+    assert why_one("$FOUR_VALUES; ST.E [R2], R8; LD.E R9, [R4]; BAR.SYNC 0x0; ST.E [R6], R9; EXIT", t)? == "Why.OtherEffect { block: 0, step: 2 }"
+    assert why_one("$FOUR_VALUES; ST.E [R2], R8; BAR.SYNC 0x0; LD.E R9, [R4]; ST.E [R6], R9; EXIT", t)? == "proven"
+}
+
+test "A32 a load through the texture cache after a store" {
+    let code = "$THREE_VALUES; ST.E [R2], R6; LDG.E.P R7, [R2]; TEXDEPBAR 0x0; ST.E [R4], R7; EXIT"
+    assert why_one(code, typed_store_then_load_same_addr())? == "Why.MayBeWritten { block: 0, at: 6 }"
+    // Without any store of its own as well, since the typed program does not say that nobody writes.
+    assert why_one("$TWO_ADDRESSES; LDG.E.P R7, [R2]; TEXDEPBAR 0x0; ST.E [R4], R7; EXIT", typed_simple_load_store())? == "Why.MayBeWritten { block: 0, at: 4 }"
+}
+
+/// Four words from one address and then one word to the last of them, or the other way round.
+priv fn overlapping(load_first: bool) -> Typed {
+    let t = Typed.new()
+    let b = t.block("all", [])
+    let a = t.step(b, .LongSetting(0x140))
+    let y = t.step(b, .LongSetting(0x148))
+    let n = t.step(b, .Setting(0x150))
+    let last = move_by(mut t, b, a, 0x80)
+    if !load_first { let _ = t.step(b, .Store { at: last, values: [n] }) }
+    let x = t.step(b, .Load { at: a, words: 4, as: .Word, when: .None })
+    if load_first { let _ = t.step(b, .Store { at: last, values: [n] }) }
+    let _ = t.step(b, .Store { at: y, values: [x, x + 1, x + 2, x + 3] })
+    t
+}
+
+/// The load and the store of `overlapping`, in this order.
+priv fn both_in_order(load_first: bool) -> str {
+    if load_first { return "LD.E.128 R8, [R2]; ST.E [R2+0x80], R6" }
+    "ST.E [R2+0x80], R6; LD.E.128 R8, [R2]"
+}
+
+test "a load moved in front of a store, or behind one" {
+    // The two addresses differ, and whether they overlap is not worked out. The order counts.
+    for load_first in [true, false] {
+        assert why_one("$THREE_VALUES; ${both_in_order(load_first)}; ST.E.128 [R4], R8; EXIT", overlapping(load_first))? == "proven"
+        assert why_one("$THREE_VALUES; ${both_in_order(!load_first)}; ST.E.128 [R4], R8; EXIT", overlapping(load_first))? == "Why.OtherEffect { block: 0, step: 1 }"
+    }
+}
+
+/// Each turn stores what is in one place, and then the number of the turn there.
+priv fn taking_turns() -> Typed {
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let turn = t.block("turn", [.Word])
+    let a = t.step(start, .LongSetting(0x140))
+    let y = t.step(start, .LongSetting(0x148))
+    let _ = t.step(start, .Load { at: a, words: 1, as: .Word, when: .None })
+    t.finish(start, .Go(.Next { block: turn, args: [t.step(start, .Number(0))] }))
+    let x = t.step(turn, .Load { at: a, words: 1, as: .Word, when: .None })
+    let _ = t.step(turn, .Store { at: y, values: [x] })
+    let _ = t.step(turn, .Store { at: a, values: [t.param(turn, 0)] })
+    let next = t.step(turn, .Add(t.param(turn, 0), t.step(turn, .Number(1))))
+    let on = test_with(mut t, turn, .Lt, false, next, 4)
+    t.finish(turn, .Branch { on, yes: .Next { block: turn, args: [next] }, no: .Stop })
+    t
+}
+
+test "a load kept from before a loop that stores to the same place" {
+    let places = in_order(2, [.Reg(6)])
+    let rest = "ST.E [R4], R7; ST.E [R2], R6; IADD32I R6, R6, 0x1; ISETP.LT.U32.AND P0, PT, R6, 0x4, PT; @P0 BRA 0x1"
+    let start = "$TWO_ADDRESSES; LD.E R7, [R2]; MOV R6, RZ"
+    assert code_answer([start.clone(), rest.clone(), "EXIT"], taking_turns(), places)? == "Why.OtherEffect { block: 1, step: 0 }"
+    assert code_answer([start, "LD.E R7, [R2]; $rest", "EXIT"], taking_turns(), places)? == "proven"
+}
+
+test "a load moved before a store that only some lanes do" {
+    // Lane 0 stores, and then all lanes load from there.
+    let t = Typed.new()
+    let head = t.block("head", [])
+    let store = t.block("store", [])
+    let meet = t.block("meet", [])
+    let a = t.step(head, .LongSetting(0x140))
+    let y = t.step(head, .LongSetting(0x148))
+    let n = t.step(head, .Setting(0x150))
+    let others = test_with(mut t, head, .Ne, false, t.step(head, .LaneX), 0)
+    t.finish(head, .Branch { on: others, yes: .Next { block: meet, args: [] }, no: .Next { block: store, args: [] } })
+    let _ = t.step(store, .Store { at: a, values: [n] })
+    t.finish(store, .Go(.Next { block: meet, args: [] }))
+    let _ = t.step(meet, .Store { at: y, values: [t.step(meet, .Load { at: a, words: 1, as: .Word, when: .None })] })
+    let set = "$THREE_VALUES; S2R R0, SR_TID.X; ISETP.NE.U32.AND P1, PT, R0, RZ, PT"
+    assert code_answer(["$set; LD.E R7, [R2]; @!P1 ST.E [R2], R6; ST.E [R4], R7; EXIT"], t, all_in_one(3))? == "Why.OtherEffect { block: 0, step: 1 }"
+    assert code_answer(["$set; @!P1 ST.E [R2], R6; LD.E R7, [R2]; ST.E [R4], R7; EXIT"], t, all_in_one(3))? == "proven"
+}
+
+// F6. Shared memory, the load that nobody uses.
+
+const Y_AND_VALUE: str = "MOV R4, c[0x0][0x148]; MOV R5, c[0x0][0x14c]; MOV R6, c[0x0][0x150]"
+
+test "A16 a load from shared memory before the first store to it" {
+    let code = "$Y_AND_VALUE; LDS R9, [RZ]; STS [RZ], R6; BAR.SYNC 0x0; LDS R7, [RZ]; ST.E [R4], R7; EXIT"
+    assert why_one(code, typed_shared_store_barrier_load())? == "Why.OtherLoad { block: 0, at: 3 }"
+    // Between the store and the barrier it comes too early as well, and after the right one it is one too many.
+    assert why_one("$Y_AND_VALUE; STS [RZ], R6; LDS R9, [RZ]; BAR.SYNC 0x0; LDS R7, [RZ]; ST.E [R4], R7; EXIT", typed_shared_store_barrier_load())? == "Why.OtherLoad { block: 0, at: 4 }"
+    assert why_one("$Y_AND_VALUE; STS [RZ], R6; BAR.SYNC 0x0; LDS R7, [RZ]; LDS R9, [RZ]; ST.E [R4], R7; EXIT", typed_shared_store_barrier_load())? == "Why.OtherLoad { block: 0, at: 6 }"
+    assert why_one("$Y_AND_VALUE; STS [RZ], R6; BAR.SYNC 0x0; LDS R7, [RZ]; ST.E [R4], R7; EXIT", typed_shared_store_barrier_load())? == "proven"
+}
+
+// F7. Programs that nobody can write down, or that mean nothing.
+
+test "A29 instructions that have no word" {
+    let t = Typed.new()
+    let b = t.block("all", [])
+    let a = t.step(b, .LongSetting(0x140))
+    let y = t.step(b, .LongSetting(0x148))
+    let zero = t.step(b, .Number(0))
+    let _ = t.step(b, .Load { at: a, words: 4, as: .Word, when: .None })
+    let _ = t.step(b, .Store { at: y, values: [zero, zero, zero, zero] })
+    let insts: Vec<Inst> = [Inst { op: .MovBank, args: [.Reg(3 + k), .Bank { bank: 0, offset: 0x140 + 4 * k }] } for k in 0..4]
+    // An odd base, four registers from 7 on, and four times RZ.
+    insts.push(Inst { op: .Load128, args: [.Reg(7), .At { reg: 3, plus: 0 }] })
+    insts.push(Inst { op: .Store128, args: [.At { reg: 5, plus: 0 }, .Reg(ZERO_REG)] })
+    insts.push(Inst { op: .Exit, args: [] })
+    assert answer_for(Program { blocks: [Block { insts }] }, t, in_order(1, [])) == "Why.NoEncoding { 0: 4 }"
+}
+
+test "A30 the result of a load that some lanes did not do" {
+    let t = Typed.new()
+    let b = t.block("all", [])
+    let a = t.step(b, .LongSetting(0x140))
+    let y = t.step(b, .LongSetting(0x148))
+    let on = test_with(mut t, b, .Lt, false, t.step(b, .LaneX), 16)
+    let x = t.step(b, .Load { at: a, words: 1, as: .Word, when: .Some(on) })
+    // A sum of it is no better. The pick has to be on the same flag, and take it where that is true.
+    let sum = t.step(b, .Add(x, x))
+    let zero = t.step(b, .Number(0))
+    let good = t.step(b, .Pick { on, a: sum, b: zero })
+    let turned = t.step(b, .Pick { on: t.step(b, .Not(on)), a: zero, b: sum })
+    let wrong = t.step(b, .Pick { on, a: zero, b: sum })
+    let other = t.step(b, .Pick { on: test_with(mut t, b, .Lt, false, t.step(b, .LaneX), 8), a: sum, b: zero })
+    for (value, fine) in [(x, false), (sum, false), (wrong, false), (other, false), (good, true), (turned, true)] {
+        let t = t.clone()
+        let _ = t.step(b, .Store { at: y, values: [value] })
+        assert (try check_typed(t)).is_ok() == fine
+    }
+    // Handed over on an edge, and as a condition.
+    let next = t.block("next", [.Word])
+    let to_next: To = .Next { block: next, args: [x] }
+    t.finish(b, .Go(to_next))
+    assert (try check_typed(t)).is_err()
+    let to_next: To = .Next { block: next, args: [zero] }
+    t.finish(b, .Branch { on: test_with(mut t, b, .Eq, false, x, 0), yes: to_next.clone(), no: to_next })
+    assert (try check_typed(t)).is_err()
+}
+
+test "A31 blocks that nobody gets to and that use each other's values" {
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let one = t.block("one", [])
+    let two = t.block("two", [])
+    t.finish(start, .Go(.Stop))
+    let x = t.step(one, .Add(1, 1))
+    assert x == 0 && t.step(two, .Add(x, x)) == 1
+    t.finish(one, .Go(.Next { block: two, args: [] }))
+    t.finish(two, .Go(.Next { block: one, args: [] }))
+    assert (try check_typed(t)).is_err()
+}
+
+// F8. A part of a program is proven for what the code before it leaves, which is not anything at all.
+
+test "A35 a loop that is only right if the code before it treats all lanes alike" {
+    let t = typed_partial_loop_with_tex_and_bar()
+    assert code_answer([SET_UP, WAITS, "EXIT"], t, part_of_loop())? == "proven"
+    assert code_answer([SET_UP.replace("MOV R6, RZ", "S2R R6, SR_TID.X"), WAITS, "EXIT"], t, part_of_loop())? == "Why.Apart { 0: 8 }"
+}
+
+// What was always refused, and has to go on being refused.
+
+const LOOP_START: str = "MOV R2, c[0x0][0x148]; MOV R3, c[0x0][0x14c]; MOV R4, RZ; MOV R5, c[0x0][0x150]; MOV R6, c[0x0][0x154]"
+const LOOP_END: str = "ISETP.LT.U32.AND P0, PT, R4, 0x4, PT; @P0 BRA 0x1"
+
+test "A01 to A07 loops that go wrong after the first turn" {
+    let end = "ISETP.GT.U32.AND P0, PT, R0, R4, PT"
+    assert code_answer(with_block(1, "IADD R5, R5, R6; MOV R6, R4; IADD32I R4, R4, 0x1; $end; @P0 BRA 0x1"), counting(), count_places())? == "Why.OtherValue { block: 1, to: 1, param: 1 }"
+    assert code_answer(with_block(1, "IADD R5, R5, R4; IADD32I R4, R4, 0x1; $end; IADD32I R0, R0, 0x1; @P0 BRA 0x1"), counting(), count_places())? == "Why.OtherCondition { 0: 1 }"
+    let shifted = "MOV R0, c[0x0][0x150]; IADD32I R0, R0, 0x1; MOV R2, c[0x0][0x148]; MOV R3, c[0x0][0x14c]; MOV32I R4, 0x1; MOV R5, RZ"
+    assert code_answer([shifted, "IADD R5, R5, R4; IADD32I R4, R4, 0x1; $end; @P0 BRA 0x1", "ST.E [R2], R5; EXIT"], counting(), count_places())? == "Why.OtherCondition { 0: 1 }"
+    let two_blocks: Vec<str> = ["MOV R0, c[0x0][0x150]; MOV R2, c[0x0][0x148]; MOV R3, c[0x0][0x14c]; MOV R4, RZ; MOV R5, RZ; MOV32I R6, 0x7", "IADD R5, R5, R6", "IADD32I R4, R4, 0x1; IADD32I R6, R6, 0x1; $end; @P0 BRA 0x1", "ST.E [R2], R5; EXIT"]
+    let places = in_order(4, [.Reg(5)])
+    for b in [1u64, 2] { places[b].homes = [.Reg(4), .Reg(5)] }
+    assert code_answer(two_blocks, typed_two_block_loop(), places)? == "Why.OtherValue { block: 1, to: 2, param: 1 }"
+    let places = in_order(3, [.Reg(5)])
+    places[1].homes = [.Reg(4), .Reg(5), .Reg(6)]
+    assert code_answer([LOOP_START, "IADD32I R4, R4, 0x1; MOV R7, R5; MOV R5, R6; MOV R6, R7; $LOOP_END", "ST.E [R2], R5; EXIT"], typed_noswap_loop(), places)? == "Why.OtherValue { block: 1, to: 1, param: 1 }"
+    assert code_answer([LOOP_START, "IADD32I R4, R4, 0x1; MOV R5, R6; MOV R6, R5; $LOOP_END", "ST.E [R2], R5; EXIT"], typed_swap_loop(), places)? == "Why.OtherValue { block: 1, to: 1, param: 2 }"
+    let places = in_order(3, [])
+    places[1].homes = [.Reg(4)]
+    let start = "MOV R2, c[0x0][0x148]; MOV R3, c[0x0][0x14c]; MOV R4, RZ; MOV32I R6, 0x1; MOV32I R7, 0x2"
+    assert code_answer([start, "ST.E [R2], R6; IADD32I R4, R4, 0x1; MOV R8, R6; MOV R6, R7; MOV R7, R8; $LOOP_END", "EXIT"], typed_const_in_loop(), places)? == "Why.OtherEffect { block: 1, step: 0 }"
+}
+
+test "A08 to A10 a value that only one way brings" {
+    let start = "MOV R2, c[0x0][0x148]; MOV R3, c[0x0][0x14c]; MOV R0, c[0x0][0x150]"
+    let asks = "ISETP.EQ.U32.AND P0, PT, R0, RZ, PT; @!P0 BRA 0x2"
+    let places = in_order(4, [.Reg(5)])
+    assert code_answer(["$start; $asks", "MOV32I R5, 0x1; BRA 0x3", "NOP", "ST.E [R2], R5; EXIT"], typed_diamond(), places)? == "Why.Undefined { at: 8, name: 5 }"
+    assert code_answer(["$start; MOV32I R5, 0x1; $asks", "BRA 0x3", "NOP", "ST.E [R2], R5; EXIT"], typed_diamond(), places)? == "Why.OtherValue { block: 2, to: 3, param: 0 }"
+    let guarded = "$start; ISETP.EQ.U32.AND P0, PT, R0, RZ, PT; ISETP.NE.U32.AND P1, PT, R0, RZ, PT; @P1 MOV32I R5, 0x1; @!P0 BRA 0x2"
+    assert verdict([guarded, "ISETP.EQ.U32.AND P1, PT, R0, RZ, PT; BRA 0x3", "NOP", "@P1 ST.E [R2], R5; EXIT"])? == .Some(.Undefined { at: 10, name: 5 })
+}
+
+test "A14 A15 A17 to A19 shared memory and barriers in another order" {
+    let plain = typed_shared_store_then_load()
+    let synced = typed_shared_store_barrier_load()
+    assert why_one("$Y_AND_VALUE; LDS R7, [RZ]; STS [RZ], R6; ST.E [R4], R7; EXIT", plain)? == "Why.OtherEffect { block: 0, step: 1 }"
+    assert why_one("$Y_AND_VALUE; STS [RZ], R6; LDS R7, [RZ]; BAR.SYNC 0x0; ST.E [R4], R7; EXIT", synced)? == "Why.OtherEffect { block: 0, step: 2 }"
+    assert why_one("$Y_AND_VALUE; BAR.SYNC 0x0; STS [RZ], R6; LDS R7, [RZ]; ST.E [R4], R7; EXIT", synced)? == "Why.OtherEffect { block: 0, step: 0 }"
+    assert why_one("$FOUR_VALUES; BAR.SYNC 0x0; ST.E [R2], R8; LD.E R9, [R4]; ST.E [R6], R9; EXIT", typed_store_barrier_global_load())? == "Why.OtherEffect { block: 0, step: 0 }"
+    assert why_one("$Y_AND_VALUE; STS [RZ], R6; LDS R7, [RZ]; ST.E [R4], R7; EXIT", synced)? == "Why.OtherEffect { block: 0, step: 1 }"
+}
+
+/// All lanes but those below `limit` go around a block, or end, and then there is a shuffle or a barrier.
+priv fn parted(limit: u64, ends: bool, shuffles: bool) -> Typed {
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let some = t.block("some", [])
+    let x = t.step(start, .FloatBits(0x40000000))
+    let on = test_with(mut t, start, .Lt, false, t.step(start, .LaneX), limit)
+    let last = if ends { some } else { t.block("meet", []) }
+    t.finish(start, .Branch { on, yes: if ends { .Stop } else { .Next { block: some, args: [] } }, no: .Next { block: last, args: [] } })
+    if !ends { t.finish(some, .Go(.Next { block: last, args: [] })) }
+    let _ = t.step(last, if shuffles { .Above { of: x, by: 1 } } else { .Barrier { when: .None } })
+    t
+}
+
+test "A20 A21 A23 lanes that part before a shuffle or barrier" {
+    let start = "S2R R0, SR_TID.X; MOV32I R1, 0x40000000"
+    assert code_answer(["$start; ISETP.LT.U32.AND P0, PT, R0, 0x1, PT; @!P0 BRA 0x2", "NOP", "SHFL.DOWN PT, R2, R1, 0x1, 0x1f; EXIT"], parted(1, false, true), in_order(3, []))? == "Why.Apart { 0: 5 }"
+    assert code_answer(["$start; ISETP.LT.U32.AND P0, PT, R0, 0x10, PT; @!P0 BRA 0x2", "NOP", "BAR.SYNC 0x0; EXIT"], parted(16, false, false), in_order(3, []))? == "Why.Apart { 0: 5 }"
+    assert code_answer(["$start; ISETP.LT.U32.AND P0, PT, R0, 0x1, PT; @P0 EXIT", "SHFL.DOWN PT, R2, R1, 0x1, 0x1f; EXIT"], parted(1, true, true), in_order(2, []))? == "Why.Apart { 0: 4 }"
+}
+
+test "A24 to A26 a branch to the wrong word" {
+    let start = "MOV R0, c[0x0][0x150]; MOV R2, c[0x0][0x148]; MOV R3, c[0x0][0x14c]; MOV R4, RZ; MOV R5, RZ"
+    let p = read_code(["$start; NOP; NOP", COUNT[1].clone(), COUNT[2].clone()])?
+    let words = section(p, [2 << 58, 2 << 58])?
+    // The branch at 0x60 names the control word at 0x40. Eight further is the first instruction of the loop, and
+    // sixteen further the second.
+    assert answer_for(read_section(table(), words)?.program, counting(), count_places()) == "proven"
+    words[12] += 8 << 23
+    assert (try read_section(table(), words)) is .Err(Refused { why }) && why == .Target(10)
+    words[12] += 8 << 23
+    assert answer_for(read_section(table(), words)?.program, counting(), count_places()) == "Why.OtherValue { block: 1, to: 1, param: 1 }"
+    // In the middle of a group each instruction is named by its own address.
+    let middle = section(read_code([start, COUNT[1].clone(), COUNT[2].clone()])?, [2 << 58, 2 << 58])?
+    assert answer_for(read_section(table(), middle)?.program, counting(), count_places()) == "proven"
+}
+
+test "A33 an upper half without the sign" {
+    let code = "$THREE_VALUES; IMAD.U32.U32 R8.CC, R6, 0x10, R2; IMAD.U32.U32.HI.X R9, R6, 0x10, R3; LD.E R7, [R8]; ST.E [R4], R7; EXIT"
+    assert why_one(code, typed_signed_offset_load())? == "Why.OtherEffect { block: 0, step: 0 }"
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "sm37"
+    entry: "sm37.main"
+}

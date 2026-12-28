@@ -1,0 +1,123 @@
+namespace flow
+
+// What the fused Q8 multiply adds to this package: FFMA, I2F.F32.S8, IMNMX.U32 and LD.E.U16, two more offset bits of
+// LDS, and for typed programs a load of two bytes, a fused multiply-add that keeps subnormals, and a signed byte as a float.
+
+test "the added forms have the words that NVIDIA wrote" {
+    let rows = table()
+    let known: Vec<(str, u64)> = [
+        ("LD.E.U16 R50, [R2+0x2]", 0xc2800000011c08c8),
+        ("LD.E.U16 R47, [R2]", 0xc2800000001c08bc),
+        ("LD.E.U16 R43, [R2+0x20]", 0xc2800000101c08ac),
+        ("I2F.F32.S8 R50, R50", 0xe5c00000191c88ca),
+        ("F2F.F32.F16 R47, R47", 0xe5400000179c18be),
+        ("FFMA R32, R32, R52, R49", 0xcc00c4001a1c8082),
+        ("IMNMX.U32 R2, R39, 0xc, PT", 0xc1001c00061c9c09),
+        ("IADD32I R10.CC, R2, 0x22", 0x40800000111c0829),
+        ("LDS R7, [R0+0x380]", 0x7a600001c01c001e),
+    ]
+    for (text, word) in known {
+        let i = parse(rows, text) ?? { assert false; continue }
+        assert encode(i) == .Some(word) && render(decode(rows, word)?) == text
+    }
+    for text in ["LD.E.U16 R50, [R2+0x1]", "LD.E.U16 R50, [R2+0x40]", "LD.E.U16 R50, [R3]", "IMNMX.U32 R2, R39, 0xd, PT", "LDS R7, [R0+0x10]"] {
+        let i = parse(rows, text) ?? { assert false; continue }
+        assert encode(i) == .None
+    }
+}
+
+/// x[c0 & 15, at most 12] is no part of it: one weight of a block times a word of the launch, plus another word.
+priv fn one_weight() -> Typed {
+    let t = Typed.new()
+    let b = t.block("all", [])
+    let from = t.step(b, .LongSetting(0x140))
+    let two = t.step(b, .Number(2))
+    let far = t.step(b, .Widen { of: two, signed: false })
+    let next = t.step(b, .AddLong { a: from, b: far, factor: 1 })
+    let half = t.step(b, .LoadHalf { at: from })
+    let pair = t.step(b, .LoadHalf { at: next })
+    let scale = t.step(b, .Fp { f: .FromF16, of: [half] })
+    let high = t.step(b, .Field { of: pair, at: 8, size: 8 })
+    let q = t.step(b, .Fp { f: .FromS8, of: [high] })
+    let w = t.step(b, .Fp { f: .Mul, of: [scale, q] })
+    let first = t.step(b, .Fp { f: .FromS8, of: [pair] })
+    let sum = t.step(b, .Fp { f: .Fma, of: [w, first, scale] })
+    let lane = t.step(b, .LaneX)
+    let most = t.step(b, .Number(12))
+    let less = t.step(b, .Test { rel: .Lt, signed: false, a: lane, b: most })
+    let column = t.step(b, .Pick { on: less, a: lane, b: most })
+    let _ = t.step(b, .SharedStore { at: column, plus: 0, values: [sum] })
+    t
+}
+
+priv const RIGHT: [str; 13] = [
+    "MOV R2, c[0x0][0x140]", "MOV R3, c[0x0][0x144]", "LD.E.U16 R4, [R2]", "LD.E.U16 R5, [R2+0x2]", "F2F.F32.F16 R4, R4", "SHR.U32 R6, R5, 0x8",
+    "I2F.F32.S8 R6, R6", "FMUL R6, R4, R6", "I2F.F32.S8 R7, R5", "FFMA R6, R6, R7, R4", "S2R R8, SR_TID.X", "IMNMX.U32 R8, R8, 0xc, PT", "STS [R8], R6",
+]
+
+/// The code above with one line changed.
+priv fn verdict_with(at: u64, text: str) -> str {
+    let rows = table()
+    let insts: Vec<Inst> = []
+    for x in RIGHT { insts.push(parse(rows, x) ?? { return "not in the table: $x" }) }
+    if at < insts.len() { insts[at] = parse(rows, text) ?? { return "not in the table: $text" } }
+    insts.push(Inst { op: .Exit, args: [] })
+    let done = prove(Program { blocks: [Block { insts }] }, one_weight(), [Place { at: .Some(0), homes: [] }]) catch { Refused { why } => return "refused $why" }
+    "proven ${done.instructions}"
+}
+
+test "the added instructions are proven for what they do and for nothing else" {
+    assert verdict_with(99, "") == "proven 14"
+    // The order of the two factors does not matter.
+    assert verdict_with(9, "FFMA R6, R7, R6, R4") == "proven 14"
+    let store = "refused Why.OtherEffect { block: 0, step: 0 }"
+    for (at, text) in [
+        (9u64, "FFMA.FTZ R6, R6, R7, R4"), (9, "FFMA R6, R4, R7, R6"), (5, "SHR.U32 R6, R5, 0x7"), (6, "I2F.F32.U16 R6, R6"), (6, "I2F.F32.S16 R6, R6"), (6, "I2F.F32.S8 R6, R5"),
+        (8, "I2F.F32.S16 R7, R5"), (11, "IMNMX.U32 R8, R8, 0x8, PT"), (7, "FMUL.FTZ R6, R4, R6"), (4, "MOV R4, R4"),
+        // The bytes beside these, and more than these.
+        (3, "LD.E.U16 R5, [R2+0x4]"), (3, "LD.E.U16 R5, [R2]"), (3, "LD.E R5, [R2]"),
+    ] { assert verdict_with(at, text) == store }
+}
+
+test "a signed byte, a half and a fused product are what their definitions say" {
+    for b in 0..256u64 {
+        let want: f32 = if b < 128 { b.to_f32() } else { b.to_f32() - 256.0 }
+        // Nobody looks at the bits above.
+        for more in [0u64, 0xffffff00, 0x12345600] { assert float_of(.FromS8, [b | more])? == bits_from(want) }
+    }
+    // The smallest numbers stay. The product alone would be zero, and the two roundings of an unfused one differ.
+    assert float_of(.Fma, [0x3f800000, 1, 0])? == 1 && float_of(.FmaFlush, [0x3f800000, 1, 0])? == 0
+    assert float_of(.Fma, [0x3f800001, 0x3f800001, 0xbf800002])? == 0x28800000
+    assert float_of(.FromF16, [1])? == 0x33800000
+    let w = empty_world(0)
+    put_long(mut w, 0x140, 0x500000000)
+    w.global.insert(0x500000000, 0xc0de3c00)
+    w.global.insert(0x500000004, 0x11223344)
+    let t = Typed.new()
+    let b = t.block("all", [])
+    let from = t.step(b, .LongSetting(0x140))
+    let n = t.step(b, .Setting(0x150))
+    let far = t.step(b, .Widen { of: n, signed: false })
+    let at = t.step(b, .AddLong { a: from, b: far, factor: 1 })
+    let x = t.step(b, .LoadHalf { at })
+    let to = t.step(b, .LongSetting(0x148))
+    let _ = t.step(b, .Store { at: to, values: [x] })
+    put_long(mut w, 0x148, 0x600000000)
+    for (plus, want) in [(0u64, 0x3c00u64), (2, 0xc0de), (4, 0x3344), (6, 0x1122)] {
+        w.bank.insert(0x150, plus)
+        run(t, Launch { blocks: 1, lanes: 32 }, mut w, 100)?
+        assert w.stores.get_cloned(0x600000000) == .Some(want)
+    }
+    w.bank.insert(0x150, 1)
+    assert (try run(t, Launch { blocks: 1, lanes: 32 }, mut w, 100)) is .Err(.Address(0x500000001))
+}
+
+/// The same code, with a load that nobody asked for behind the last effect.
+test "an added load that the program does not do is refused" {
+    let rows = table()
+    let insts: Vec<Inst> = []
+    for x in RIGHT { insts.push(parse(rows, x) ?? { assert false; continue }) }
+    insts.push(parse(rows, "LD.E.U16 R9, [R2+0x4]") ?? { assert false; return })
+    insts.push(Inst { op: .Exit, args: [] })
+    assert (try prove(Program { blocks: [Block { insts }] }, one_weight(), [Place { at: .Some(0), homes: [] }])) is .Err(Refused { why: .OtherLoad { block: 0, at: 13 } })
+}

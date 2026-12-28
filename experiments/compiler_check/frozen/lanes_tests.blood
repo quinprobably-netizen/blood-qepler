@@ -1,0 +1,301 @@
+namespace gpuc
+
+// A second reading of the machine words, used as the judge. It decodes 64-bit words by its own
+// masks and runs whole blocks of lanes. It shares no table with the compiler. It models order
+// and data, never cycles, so agreement here says nothing about the timing on a GK210.
+
+/// Never written. Any arithmetic on it stays unwritten, and an address made from it faults.
+const EMPTY: u64 = 0xffffffffffffffff
+/// Not exact in binary, so (q × s) × x and (q × x) × s round differently.
+const SCALE: f32 = 0.1
+
+priv struct Region { base: u64, width: u64, cells: Vec<u64> }
+
+priv struct Machine {
+    bank: Vec<u64>
+    regions: Vec<Region>
+    lanes: u64
+    blocks: u64
+    regs: Vec<u64>
+    carry: Vec<u64>
+    shared: Vec<u64>
+    fault: bool = false
+    /// Numbers of the first lane and block. Far ones make the high half of an index product
+    /// matter, and a block past 2^25 makes the swap index negative.
+    first_lane: u64 = 0
+    first_block: u64 = 0
+}
+
+priv fn machine(lanes: u64, blocks: u64) -> Machine {
+    let bank = Vec.filled(96, EMPTY)
+    bank[0x11] = 0x2000
+    Machine { bank, regions: [], lanes, blocks, regs: [], carry: [], shared: [] }
+}
+
+/// Bind the next pointer argument at byte `at` of bank 0 to a fresh buffer.
+priv fn bind_buffer(mut m: Machine, at: u64, base: u64, width: u64, move cells: Vec<u64>) {
+    m.bank[at / 4] = base & 0xffffffff
+    m.bank[at / 4 + 1] = base >> 32
+    m.regions.push(Region { base, width, cells })
+}
+
+priv fn get(m: Machine, lane: u64, r: u64) -> u64 {
+    if r == 255 { 0 } else { m.regs[lane * 256 + r] }
+}
+
+priv fn put(mut m: Machine, lane: u64, r: u64, v: u64) {
+    if r == 255 { m.fault = true } else { m.regs[lane * 256 + r] = v }
+}
+
+/// The cell behind the pointer in registers r and r + 1. Odd pairs fault.
+priv fn cell(mut m: Machine, lane: u64, r: u64, width: u64) -> (u64, u64) {
+    if r % 2 == 0 && r < 254 {
+        let lo = get(m, lane, r)
+        let hi = get(m, lane, r + 1)
+        if lo != EMPTY && hi != EMPTY {
+            let at = lo | (hi << 32)
+            for i in 0..m.regions.len() {
+                let base = m.regions[i].base
+                let size = m.regions[i].width * m.regions[i].cells.len()
+                if m.regions[i].width == width && at >= base && at < base + size && (at - base) % width == 0 {
+                    return (i, (at - base) / width)
+                }
+            }
+        }
+    }
+    m.fault = true
+    (0, 0)
+}
+
+priv fn low(x: u64) -> u64 { x & 0xffffffff }
+
+priv fn real(x: u64) -> f32 { std.f32.from_bits(low(x).to_u32()) }
+
+priv fn step(mut m: Machine, w: u64, from: u64, to: u64) {
+    let d = (w >> 2) & 255
+    let a = (w >> 10) & 255
+    let b = (w >> 23) & 255
+    let c = (w >> 42) & 255
+    let wide = (w >> 23) & 0xffffffff
+    let slot = (w >> 23) & 0x3fff
+    let da: u64 = 0x3fc00 | 0x3fc
+    let k: u64 = 0x3fff << 23
+    let i32: u64 = 0xffffffff << 23
+    let rb: u64 = 0xff << 23
+    let rc: u64 = 0xff << 42
+    let keep_d = w & ~0x3fcu64
+    let keep_dk = w & ~(0x3fc | k)
+    let keep_da = w & ~da
+    let keep_dak = w & ~(da | k)
+    let keep_dakc = w & ~(da | k | rc)
+    let keep_dab = w & ~(da | rb)
+    if keep_da == 0x78b803e7809c0002 {
+        // SHFL.BFLY, lane mask 1. Read every lane before writing any.
+        let seen: Vec<u64> = []
+        for t in from..to { seen.push(get(m, t, a)) }
+        for t in from..to {
+            let peer = t ^ 1
+            if peer >= to { m.fault = true } else { put(mut m, t, d, seen[peer - from]) }
+        }
+        return
+    }
+    let uses_bank = keep_dk == 0x64c03c00001c0002 || keep_dak == 0x60840000001c0002 || keep_dak == 0x60804000001c0002
+        || keep_dak == 0x60c40800001c0002 || keep_dakc == 0x92100000001c0002 || keep_dakc == 0x93180000001c0002
+        || keep_dak == 0x63400000001c0002
+    if uses_bank && (slot >= m.bank.len() || m.bank[slot] == EMPTY) {
+        m.fault = true
+        return
+    }
+    let bank = if uses_bank { m.bank[slot] } else { 0 }
+    for t in from..to {
+        let x = get(m, t, a)
+        if keep_dk == 0x64c03c00001c0002 { put(mut m, t, d, bank) }
+        else if keep_d == 0x86400000109c0002 { put(mut m, t, d, low(m.first_lane + t % m.lanes)) }
+        else if keep_d == 0x86400000129c0002 { put(mut m, t, d, low(m.first_block + t / m.lanes)) }
+        else if w & ~(0x3fc | i32) == 0x74000000001fc002 { put(mut m, t, d, wide) }
+        else if keep_dak == 0x60840000001c0002 || keep_dak == 0x60c40800001c0002 {
+            let shift: u64 = if keep_dak == 0x60c40800001c0002 { 2 } else { 0 }
+            let sum = if x == EMPTY { EMPTY } else { low(x << shift) + bank }
+            put(mut m, t, d, if sum == EMPTY { EMPTY } else { low(sum) })
+            m.carry[t] = if sum == EMPTY { EMPTY } else { sum >> 32 }
+        }
+        else if keep_dak == 0x60804000001c0002 {
+            put(mut m, t, d, if x == EMPTY || m.carry[t] == EMPTY { EMPTY } else { low(x + bank + m.carry[t]) })
+        }
+        else if keep_dakc == 0x92100000001c0002 || keep_dakc == 0x93180000001c0002 {
+            let y = get(m, t, c)
+            if x == EMPTY || y == EMPTY || m.carry[t] == EMPTY { put(mut m, t, d, EMPTY) }
+            else {
+                let high = (x * y) >> 32
+                // A negative first factor subtracts the second from the high word. The second stays below 2^31.
+                if keep_dakc == 0x93180000001c0002 && x >= 0x80000000 { high = low(high + 0x100000000 - y) }
+                if y >= 0x80000000 { m.fault = true }
+                put(mut m, t, d, low(high + bank + m.carry[t]))
+            }
+        }
+        else if keep_dakc == 0xa1080000001c0001 {
+            let z = get(m, t, c)
+            put(mut m, t, d, if x == EMPTY || z == EMPTY { EMPTY } else { low(x * slot + z) })
+        }
+        else if w & ~(da | i32) == 0x22000000001c0000 { put(mut m, t, d, if x == EMPTY { EMPTY } else { x ^ wide }) }
+        else if keep_dab == 0xc2400000001c0001 { put(mut m, t, d, if x == EMPTY || b > 31 { EMPTY } else { low(x << b) }) }
+        else if keep_da == 0xc1800000001c0000 || keep_da == 0xc0800000001c0000 || keep_da == 0xc4800000001c0000 {
+            let (r, i) = cell(mut m, t, a, if keep_da == 0xc4800000001c0000 { 4 } else { 1 })
+            if m.fault { return }
+            let v = m.regions[r].cells[i]
+            put(mut m, t, d, if keep_da == 0xc1800000001c0000 && v > 127 { v + 0xffffff00 } else { v })
+        }
+        else if keep_da == 0xe4800000001c0000 {
+            let (r, i) = cell(mut m, t, a, 4)
+            if m.fault { return }
+            m.regions[r].cells[i] = get(m, t, d)
+        }
+        else if keep_da == 0x7ae00000001c0002 || keep_da == 0x7a600000001c0002 {
+            if x == EMPTY || x % 4 != 0 || x / 4 >= m.shared.len() {
+                m.fault = true
+                return
+            }
+            if keep_da == 0x7ae00000001c0002 { m.shared[x / 4] = get(m, t, d) } else { put(mut m, t, d, m.shared[x / 4]) }
+        }
+        else if w & ~(0x3fc | rb) == 0xe5c00000001c9802 || w & ~(0x3fc | rb) == 0xe5c00000001c1802 {
+            let y = get(m, t, b)
+            if y == EMPTY { put(mut m, t, d, EMPTY) }
+            else {
+                let half = y & 0xffff
+                let signed = w & 0x8000 != 0 && half > 0x7fff
+                let f: f32 = if signed { -((0x10000 - half).to_f32()) } else { half.to_f32() }
+                put(mut m, t, d, f.to_bits().to_u64())
+            }
+        }
+        else if keep_dak == 0x63400000001c0002 { put(mut m, t, d, if x == EMPTY { EMPTY } else { (real(x) * real(bank)).to_bits().to_u64() }) }
+        else if keep_dab == 0xe3400000001c0002 || keep_dab == 0xe2c00000001c0002 {
+            let y = get(m, t, b)
+            if x == EMPTY || y == EMPTY { put(mut m, t, d, EMPTY) }
+            else {
+                let f: f32 = if keep_dab == 0xe3400000001c0002 { real(x) * real(y) } else { real(x) + real(y) }
+                put(mut m, t, d, f.to_bits().to_u64())
+            }
+        }
+        else { m.fault = true }
+        if m.fault { return }
+    }
+}
+
+/// Run every block. Lanes of one warp move together, and each warp runs alone until the next
+/// barrier, first or last warp first. A read that needs a missing barrier then sees EMPTY.
+priv fn run_words(words: Vec<u64>, mut m: Machine, last_first: bool) {
+    let bar: u64 = 0x8540dc00001c0002
+    let exit: u64 = 0x18000000001c003c
+    let total = m.lanes * m.blocks
+    m.regs = Vec.filled(total * 256, EMPTY)
+    m.carry = Vec.filled(total, EMPTY)
+    let warps = (m.lanes + 31) / 32
+    for block in 0..m.blocks {
+        m.shared = Vec.filled(64, EMPTY)
+        let start: u64 = 0
+        while true {
+            let stop: Option<u64> = .None
+            for n in 0..warps {
+                let warp = if last_first { warps - 1 - n } else { n }
+                let from = block * m.lanes + warp * 32
+                let to = std.num.min(from + 32, (block + 1) * m.lanes)
+                let pc = start
+                while pc < words.len() && words[pc] != bar && words[pc] != exit {
+                    step(mut m, words[pc], from, to)
+                    if m.fault { return }
+                    pc += 1
+                }
+                stop = .Some(pc)
+            }
+            let .Some(pc) = stop else { return }
+            if pc >= words.len() {
+                m.fault = true
+                return
+            }
+            if words[pc] == exit { break }
+            start = pc + 1
+        }
+    }
+}
+
+priv fn bits_of(f: f32) -> u64 { f.to_bits().to_u64() }
+
+/// Input buffers straddle a 4 GiB line, so a dropped carry moves the address.
+priv fn pointwise_machine() -> Machine { pointwise_from(0) }
+
+/// The arguments stay the same. The buffers sit where lane `first` and later should look.
+priv fn pointwise_from(first: u64) -> Machine {
+    let m = machine(40, 1)
+    m.first_lane = first
+    bind_buffer(mut m, 0x140, 0x1fffffff0, 1, [(i * 37 + 120) & 255 for i in 0..40])
+    m.bank[0x148 / 4] = bits_of(SCALE)
+    bind_buffer(mut m, 0x150, 0x2ffffff80, 4, [bits_of(i.to_f32() - 7.0) for i in 0..40])
+    bind_buffer(mut m, 0x158, 0x5ffffffc0, 4, Vec.filled(40, EMPTY))
+    m.regions[0].base += first
+    m.regions[1].base += 4 * first
+    m.regions[2].base += 4 * first
+    m
+}
+
+priv fn byte_value(m: Machine, i: u64, signed: bool) -> f32 {
+    let q = m.regions[0].cells[i]
+    if signed && q > 127 { q.to_f32() - 256.0 } else { q.to_f32() }
+}
+
+/// Do these words compute the kernel behind listing `which` in both warp orders?
+priv fn computes(words: Vec<u64>, which: u64) -> bool {
+    let far: [u64; 4] = [0, 0, 0x7fffffe0, 0xc0000005]
+    let far_block: [u64; 4] = [0, 0, 0x1c00000, 0x3000000]
+    for run in 0..4 {
+        let last_first = run % 2 == 1
+        let m = if which == 4 { swap_from(far_block[run]) } else { pointwise_from(far[run]) }
+        run_words(words, mut m, last_first)
+        if m.fault { return false }
+        if which == 4 {
+            for i in 0..128 { if m.regions[1].cells[i] != m.regions[0].cells[i ^ 33] { return false } }
+        } else {
+            for i in 0..40 {
+                let part = byte_value(m, i, which < 2) * SCALE
+                let x = real(m.regions[1].cells[i])
+                let want = if which % 2 == 0 { part * x } else { part + x }
+                if m.regions[2].cells[i] != bits_of(want) { return false }
+            }
+        }
+        for t in 0..m.lanes * m.blocks { if get(m, t, 1) != 0x2000 { return false } }
+    }
+    true
+}
+
+priv fn swap_from(first: u64) -> Machine {
+    let m = machine(64, 2)
+    m.first_block = first
+    bind_buffer(mut m, 0x140, 0x5ffffff80, 4, [0xa5000000 + 7919 * i for i in 0..128])
+    bind_buffer(mut m, 0x148, 0x9ffffff00, 4, Vec.filled(128, EMPTY))
+    // The index is a signed 32-bit number, and the address moves by four times it.
+    let index = first * 64
+    for i in 0..2 {
+        if index < 0x80000000 { m.regions[i].base += 4 * index } else { m.regions[i].base -= 4 * (0x100000000 - index) }
+    }
+    m
+}
+
+test "judge accepts the references" {
+    let all = listings()
+    for i in 0..5 { assert computes(all[i].words, i) }
+    // It tells the four pointwise kernels apart and notices a missing barrier or a lost carry.
+    for i in 0..4 { for j in 0..4 { assert computes(all[i].words, j) == (i == j) } }
+    let swapped = all[4].words.clone()
+    swapped[14] = swapped[15]
+    assert !computes(swapped, 4)
+    let carry = all[0].words.clone()
+    carry[4] = all[0].words[5]
+    carry[5] = all[0].words[4]
+    assert !computes(carry, 0)
+    // A wrong stride register only shows far from lane 0.
+    let stride = all[0].words.clone()
+    stride[10] = stride[10] ^ ((8u64 ^ 3) << 42)
+    assert !computes(stride, 0)
+    let unsigned = all[4].words.clone()
+    unsigned[7] = 0x92102c00289c000e
+    assert !computes(unsigned, 4)
+}

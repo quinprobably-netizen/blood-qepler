@@ -1,0 +1,14 @@
+namespace sm37
+
+test "signed and unsigned image layout" {
+    let a = image("dequant", true, false)
+    let b = image("offset", true, true)
+    let c = image("unsigned_weight", false, false)
+    assert a.len() == 2152
+    assert b.len() == 2152
+    assert c.len() == 2216
+    assert a.view_of()[0x4c0 + 0x78 + 7] == 0xe3
+    assert b.view_of()[0x4c0 + 0x78 + 7] == 0xe2
+    assert c.view_of()[0x500 + 0x38 + 7] == 0xc0
+    assert c.view_of()[0x500 + 0x68 + 1] == 0x18
+}

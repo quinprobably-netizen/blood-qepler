@@ -1,0 +1,338 @@
+namespace dispatch
+
+// Used by the generated tests. `n` is the request line of reference/upstream.c.
+
+/// What Mesa's function gets, with its two banks.
+priv fn as_mesa(n: [u64; 12]) -> Launch {
+    Launch {
+        program: n[0], code: CODE_BYTES, grid: [n[1], n[2], n[3]], block: [n[4], n[5], n[6]], registers: n[7], shared: n[8], local: n[9], barriers: n[10]
+        banks: [Bank { slot: 0, at: n[11] + 0x50000, bytes: 0x10000 }, Bank { slot: 7, at: n[11] + 0xb0000, bytes: 0x800 }]
+    }
+}
+
+priv fn assert_words(rows: [Row], want: [u32; 64]) fails { Refused } {
+    let got = pack(rows)?
+    assert got.len() == 64
+    for i in 0..64 { assert got[i] == want[i] }
+}
+
+/// Encoding only, for "vector mesa" and "mesa launch". Whether `describe` takes them is for "launch verdicts".
+priv fn assert_mesa(n: [u64; 12], want: [u32; 64]) fails { Refused } { assert_words(encode(as_mesa(n))?.view_of(), want)? }
+
+/// One bank by Mesa's setter alone, in the slot it names.
+priv fn assert_bank(n: [u64; 3], want: [u32; 64]) fails { Refused } {
+    let l = small()
+    l.banks = [Bank { slot: n[0], at: n[1], bytes: n[2] }]
+    assert_words(describe(l)?.filter { r => r.name.starts_with("constant_buffer_") }.view_of(), want)?
+}
+
+priv fn assert_named(n: [u64; 5], want: [u32; 64]) fails { Refused } {
+    let l = small()
+    l.program = n[0]
+    l.block[0] = n[1]
+    l.registers = n[2]
+    l.banks = [Bank { slot: 0, at: n[3], bytes: n[4] }]
+    assert_words(describe(l)?.view_of(), want)?
+}
+
+priv fn assert_launch(n: [u64; 1], want: [u32; 6]) fails { Refused } {
+    let got = launch_words(n[0])?
+    assert got.len() == 6
+    for i in 0..6 { assert got[i] == want[i] }
+}
+
+/// Our kernel's needs, one lane.
+priv fn small() -> Launch {
+    Launch {
+        program: 0x80, code: 192, grid: [1, 1, 1], block: [1, 1, 1], registers: 9, shared: 0, local: 0, barriers: 0
+        banks: [Bank { slot: 0, at: 0x1234567800, bytes: 512 }]
+    }
+}
+
+/// Why `describe` says no. Alone, without `pack` behind it.
+priv fn refusal(l: Launch) -> Option<Refused> {
+    let _ = try { describe(l)? } catch { e => return .Some(e) }
+    .None
+}
+
+priv fn raw_refusal(l: Launch) -> Option<Refused> {
+    let _ = try { encode(l)? } catch { e => return .Some(e) }
+    .None
+}
+
+/// A copy of `small` with one number changed. 0 to 2 are the grid, 3 to 5 the block.
+priv fn changed(which: u64, value: u64) -> Launch {
+    let l = small()
+    match which {
+        0 | 1 | 2 => l.grid[which] = value,
+        3 | 4 | 5 => l.block[which - 3] = value,
+        6 => l.program = value,
+        7 => l.registers = value,
+        8 => l.shared = value,
+        9 => l.local = value,
+        10 => l.barriers = value,
+        _ => l.code = value,
+    }
+    l
+}
+
+// The largest number each field holds, and the next one, which `pack` never gets to see.
+test "encode widths" {
+    for (which, most) in [
+        (0u64, 0xffffffffu64), (1, 0xffff), (2, 0xffff), (3, 0xffff), (4, 0xffff), (5, 0xffff), (6, 0xffffffff), (7, 255), (9, 0xfffff0), (10, 31),
+    ] {
+        let rows = encode(changed(which, most))?
+        assert pack(rows.view_of())?.len() == 64
+        for r in rows { assert r.value >> r.width == 0 }
+        for value in [most + 1, most + 15, 1 << 32, std.u64.MAX - 1, std.u64.MAX] { assert raw_refusal(changed(which, value)) == .Some(.TooWide) }
+        assert raw_refusal(changed(which, 0)) == .None
+    }
+    // Rounded up to 256, and only three ways to split L1.
+    for (shared, bytes, split) in [
+        (0u64, 0u64, 1u64), (1, 256, 1), (256, 256, 1), (257, 512, 1), (16384, 16384, 1), (16385, 16640, 2), (32768, 32768, 2), (32769, 33024, 3), (49152, 49152, 3),
+    ] {
+        let rows = encode(changed(8, shared))?
+        assert rows.any { r => r.name == "shared_memory_size" && r.value == bytes }
+        assert rows.any { r => r.name == "l1_configuration" && r.value == split }
+    }
+    for shared in [49153u64, 0x40000, std.u64.MAX] { assert raw_refusal(changed(8, shared)) == .Some(.Unsupported) }
+    // No field holds the length of the code.
+    for code in [0u64, 1, std.u64.MAX] { assert encode(changed(11, code))?.len() == 30 }
+}
+
+test "encode banks" {
+    let top: u64 = 0x10000000000
+    for (slot, at, bytes, want) in [
+        (0u64, 0u64, 0u64, Option<Refused>.None), (7, top - 1, 0x1ffff, .None), (3, top, 1, .Some(.TooWide)), (3, 0, 0x20000, .Some(.TooWide)),
+        (3, std.u64.MAX, 1, .Some(.TooWide)), (3, 0, std.u64.MAX, .Some(.TooWide)), (8, 0, 1, .Some(.Unsupported)), (std.u64.MAX, 0, 1, .Some(.Unsupported)),
+    ] {
+        let l = small()
+        l.banks = [Bank { slot, at, bytes }]
+        assert raw_refusal(l) == want
+    }
+    // All eight at once, then each slot a second time.
+    let l = small()
+    l.banks = [Bank { slot, at: 0x5000000000 + 0x100 * slot, bytes: 256 } for slot in 0..8]
+    assert encode(l)?.len() == 26 + 4 * 8
+    assert refusal(l) == .None
+    for slot in 0..8 {
+        l.banks.push(Bank { slot, at: 0x6000000000, bytes: 256 })
+        assert raw_refusal(l) == .Some(.BadRow)
+        assert refusal(l) == .Some(.BadRow)
+        let _ = l.banks.pop()?
+    }
+}
+
+// The last value within each limit, and the first one past it. `field` is the most the bytes can say, from the
+// widths in NVIDIA's header. Past that the reason is the encoding, whatever the limit below it rests on.
+test "launch limits" {
+    assert refusal(small()) == .None
+    for (which, most, field) in [
+        (0u64, 0x7fffffffu64, 0xffffffffu64), (1, 0xffff, 0xffff), (2, 0xffff, 0xffff), (3, 1024, 0xffff), (4, 1024, 0xffff), (5, 64, 0xffff),
+        (9, 0x7fb0, 0xfffff0), (10, 16, 31),
+    ] {
+        assert refusal(changed(which, most)) == .None
+        for value in [most + 1, field, field + 1, 0x80000000, 1 << 32, std.u64.MAX] {
+            if value > most { assert refusal(changed(which, value)) == .Some(if value > field { .TooWide } else { .Unsupported }) }
+        }
+        // An empty axis has no threads. An image may well need none of the rest.
+        assert refusal(changed(which, 0)) == (if which < 6 { .Some(.Unsupported) } else { .None })
+    }
+    // Shared memory ends with the largest way to split L1. Its field could say more.
+    assert refusal(changed(8, 48 << 10)) == .None && refusal(changed(8, 0)) == .None
+    for value in [49153u64, 0x3ffff, std.u64.MAX] { assert refusal(changed(8, value)) == .Some(.Unsupported) }
+    // What the limit on local memory stands for: 32 threads and their call stack stay below 1 MB.
+    assert 32 * MOST_LOCAL + CALL_STACK < 1 << 20
+    assert 32 * (MOST_LOCAL + 16) + CALL_STACK >= 1 << 20
+}
+
+/// Requests that Mesa's tables allow and `describe` refuses, by index in ASKED. Picked by hand from the numbers in
+/// ASKED, not from what `describe` said.
+/// Bank 0 below 4 GiB: at 0x50000 three times, at 0xfff90000, and at 0xffffff00.
+const LOW: [u64; 5] = [19, 34, 42, 47, 73]
+/// All three bases fit. At 62 the extra 256 code bytes cross the 32-bit
+/// limit, at 64 bank 7 crosses 40 bits, and at 103 the code crosses 32 bits.
+const HIGH: [u64; 3] = [62, 64, 103]
+/// 17 to 20 barriers.
+const BARRED: [u64; 6] = [60, 157, 159, 183, 185, 194]
+/// 257 threads with 255 registers, and 297 with 214. See "launch registers". Every other request that Mesa allows
+/// with more than 256 threads has far fewer registers.
+const CROWDED: [u64; 2] = [92, 132]
+
+priv fn has(list: [u64], i: u64) -> bool { list.any { n => n == i } }
+
+// Mesa's own tables, read by reference/layout.py, and the launcher's stricter rules.
+test "launch verdicts" {
+    assert ASKED.len() == 200 && ALLOWED.len() == 200
+    let vectors: u64 = 0
+    let others: u64 = 0
+    let taken: u64 = 0
+    let unfit: u64 = 0
+    for i in 0..200 {
+        let l = as_mesa(ASKED[i])
+        let ours: Option<Refused> = if has(LOW, i) || has(HIGH, i) { .Some(.OutOfRange) } else if has(BARRED, i) || has(CROWDED, i) { .Some(.Unsupported) } else { .None }
+        assert ours.is_none() || ALLOWED[i]
+        if ALLOWED[i] { assert refusal(l) == ours } else { assert refusal(l).is_some() }
+        // A grid of 65,536 along y or z has no encoding, and neither has more than 48 KB of shared memory.
+        // Everything else that is refused here has one.
+        if raw_refusal(l) is .Some(why) {
+            assert why == (if l.shared > 48 << 10 { .Unsupported } else { .TooWide }) && !ALLOWED[i]
+            unfit += 1
+        }
+        if ALLOWED[i] { if i < 48 { vectors += 1 } else { others += 1 } }
+        if refusal(l).is_none() {
+            // The words of "vector mesa" and "mesa launch" are those of `encode`. These have to be the same.
+            assert pack(describe(l)?.view_of())? == pack(encode(l)?.view_of())?
+            taken += 1
+        }
+    }
+    // Of the 48 vectors Mesa would let 5 through. We take one of them.
+    assert vectors == 5 && others == 113 && unfit == 3
+    assert taken == 5 + 113 - 5 - 3 - 6 - 2
+}
+
+test "launch threads" {
+    for (x, y, z, registers, want) in [
+        (1024u64, 1u64, 1u64, 64u64, Option<Refused>.None), (1024, 1, 1, 65, .Some(.Unsupported)), (1, 1024, 1, 64, .None), (32, 32, 1, 9, .None),
+        (4, 4, 64, 9, .None), (16, 1, 64, 9, .None), (1024, 2, 1, 9, .Some(.Unsupported)), (1025, 1, 1, 9, .Some(.Unsupported)),
+        (33, 32, 1, 9, .Some(.Unsupported)), (41, 25, 1, 9, .Some(.Unsupported)), (17, 1, 64, 9, .Some(.Unsupported)), (1024, 1024, 64, 9, .Some(.Unsupported)),
+        (1, 1, 1, 4, .None), (1, 1, 1, 3, .Some(.Unsupported)), (1, 1, 1, 0, .Some(.Unsupported)),
+        // 8 bits hold up to 255.
+        (1, 1, 1, 255, .None), (1, 1, 1, 256, .Some(.TooWide)), (256, 1, 1, 256, .Some(.TooWide)), (1, 1, 1, std.u64.MAX, .Some(.TooWide)),
+    ] { assert refusal(shaped(x, y, z, registers)) == want }
+}
+
+priv fn shaped(x: u64, y: u64, z: u64, registers: u64) -> Launch {
+    let l = small()
+    l.block = [x, y, z]
+    l.registers = registers
+    l
+}
+
+// Worked out by hand from the text of cuda_occupancy.h:1324-1338: warps in fours, times 32 threads' registers
+// rounded up to 256. Whether the compiled header agrees is not for this file to say.
+test "launch registers" {
+    for (x, y, z, registers, occupied) in [
+        (1u64, 1u64, 1u64, 4u64, 1024u64),     // 4 x 256
+        (1, 1, 1, 9, 2048),                    // 4 x 512, 288 rounded up
+        (32, 1, 1, 255, 32768),                // 4 x 8,192, 8,160 rounded up
+        (33, 1, 1, 255, 32768),                // 2 warps are 4 as well
+        (1024, 1, 1, 9, 16384),                // 32 x 512, the most of our images
+        (256, 1, 1, 192, 49152),               // 8 x 6,144
+        (16, 4, 4, 255, 65536),                // 8 x 8,192, no register left
+        (257, 1, 1, 168, 64512),               // 12 x 5,376
+        (32, 32, 1, 64, 65536),                // 32 x 2,048
+        // Too many. Each of these gets by if one of the steps is left out.
+        (257, 1, 1, 255, 98304),               // 12 x 8,192. As single threads 65,535
+        (11, 3, 9, 214, 82944),                // 12 x 6,912. As single threads 63,558
+        (18, 16, 1, 225, 89088),               // 12 x 7,424. As 9 full warps 64,800
+        (257, 1, 1, 192, 73728),               // 12 x 6,144. As 9 warps instead of 12, 55,296
+        (257, 1, 1, 169, 67584),               // 12 x 5,632. Without rounding 5,408 up, 64,896
+        (1024, 1, 1, 65, 73728),               // 32 x 2,304. Without rounding 2,080 up, 66,560
+    ] {
+        assert occupied_registers(x * y * z, registers) == occupied
+        assert refusal(shaped(x, y, z, registers)) == (if occupied <= 65536 { .None } else { .Some(.Unsupported) })
+    }
+}
+
+// Every number of threads. 4 warps are 128 threads. With G such groups a warp may have 65,536 / 4G registers, which
+// is 512 / G per thread, rounded down to a multiple of 8. A derivation by hand of the same rule, not a second source.
+test "launch registers of every block" {
+    let most = [255u64, 255, 168, 128, 96, 80, 72, 64]
+    let taken: u64 = 0
+    for threads in 1..=1024 {
+        let last = most[(threads - 1) / 128]
+        for registers in [4u64, last] { assert refusal(shaped(threads, 1, 1, registers)) == .None }
+        if last < 255 { for registers in [last + 1, 255] { assert refusal(shaped(threads, 1, 1, registers)) == .Some(.Unsupported) } }
+        taken += last - 3
+    }
+    // Of the 258,048 pairs from 4 to 255 registers, so many are taken if nothing changes between the ones tried here.
+    assert taken == 140032
+}
+
+// `encode` first, then sense, then Mesa's limits, then our own. Each repair uncovers the next reason.
+test "launch order" {
+    let l = small()
+    l.registers = 256
+    l.block = [0, 1025, 1]
+    l.program = 0x40
+    l.code = 0
+    l.barriers = 17
+    assert refusal(l) == .Some(.TooWide)
+    l.registers = 255
+    assert refusal(l) == .Some(.Unsupported)
+    l.block[0] = 1
+    assert refusal(l) == .Some(.OutOfRange)
+    l.code = 192
+    assert refusal(l) == .Some(.Misaligned)
+    l.program = 0xfffffe80
+    assert refusal(l) == .Some(.Unsupported)
+    l.block[1] = 257
+    assert refusal(l) == .Some(.OutOfRange)
+    l.program = 0
+    assert refusal(l) == .Some(.Unsupported)
+    l.registers = 168
+    assert refusal(l) == .Some(.Unsupported)
+    l.barriers = 16
+    assert refusal(l) == .None
+}
+
+test "launch code" {
+    // 192 bytes of code and the free bytes behind them end at 32 bits or before.
+    for (program, want) in [
+        (0u64, Option<Refused>.None), (0xfffffe00, .None), (0xfffffe40, .Some(.Misaligned)), (0xfffffe80, .Some(.OutOfRange)), (0xffffff00, .Some(.OutOfRange)),
+        (0xffffff80, .Some(.OutOfRange)), (0x100000000, .Some(.TooWide)), (std.u64.MAX - 127, .Some(.TooWide)), (std.u64.MAX, .Some(.TooWide)),
+        (0x40, .Some(.Misaligned)), (0x81, .Some(.Misaligned)),
+    ] { assert refusal(changed(6, program)) == want }
+    for (program, code, want) in [
+        (0u64, 0xffffff00u64, Option<Refused>.None), (0, 0xffffff01, .Some(.OutOfRange)), (0x80, 0xffffff00, .Some(.OutOfRange)), (0x80, 0xfffffe80, .None),
+        (0, 0, .Some(.OutOfRange)), (0, std.u64.MAX, .Some(.OutOfRange)), (0xfffffe80, 0x80, .None), (0xffffff00, 1, .Some(.OutOfRange)),
+    ] {
+        let l = changed(6, program)
+        l.code = code
+        assert refusal(l) == want
+    }
+}
+
+test "launch banks" {
+    let top: u64 = 0x10000000000
+    let floor: u64 = 0x100000000
+    for (slot, at, bytes, want) in [
+        (0u64, floor, 256u64, Option<Refused>.None), (7, top - 0x10000, 0x10000, .None), (6, top - 0x100, 0x100, .None), (1, top - 0x100, 0x200, .Some(.OutOfRange)),
+        (0, floor - 0x100, 0x200, .Some(.OutOfRange)), (0, 0, 512, .Some(.OutOfRange)), (0, 0x1000000, 512, .Some(.OutOfRange)), (0, top, 256, .Some(.TooWide)),
+        (0, std.u64.MAX - 255, 512, .Some(.TooWide)), (0, floor + 1, 512, .Some(.Misaligned)), (0, floor + 0x80, 512, .Some(.Misaligned)),
+        (0, floor, 0, .Some(.OutOfRange)), (0, floor, 1, .Some(.Misaligned)), (0, floor, 0x160, .Some(.Misaligned)), (0, floor, 0x180, .Some(.Misaligned)), (0, floor, 0x10100, .Some(.OutOfRange)),
+        (0, floor, std.u64.MAX - 255, .Some(.TooWide)), (8, floor, 512, .Some(.Unsupported)), (std.u64.MAX, floor, 512, .Some(.Unsupported)),
+        // Mesa's rules come before ours, and alignment before size.
+        (0, floor + 0x80, 0x10100, .Some(.Misaligned)), (0, 0, 0x10100, .Some(.OutOfRange)),
+        // There is no ninth slot, so what it would hold does not matter.
+        (8, 0, 1, .Some(.Unsupported)),
+    ] {
+        let l = small()
+        l.banks = [Bank { slot, at, bytes }]
+        assert refusal(l) == want
+    }
+    let none = small()
+    none.banks = []
+    assert describe(none)?.len() == 26
+}
+
+priv fn row_refusal(rows: [Row]) -> Option<Refused> {
+    let _ = try { pack(rows)? } catch { e => return .Some(e) }
+    .None
+}
+
+test "descriptor rows" {
+    for (low, width, value, want) in [
+        (0u64, 32u64, 0xffffffffu64, Option<Refused>.None), (0, 32, 0x100000000, .Some(.TooWide)), (2047, 1, 1, .None), (2047, 1, 2, .Some(.TooWide)),
+        (2048, 1, 0, .Some(.BadRow)), (31, 2, 0, .Some(.BadRow)), (0, 33, 0, .Some(.BadRow)), (5, 0, 0, .Some(.BadRow)),
+        (std.u64.MAX, 1, 0, .Some(.BadRow)), (0, std.u64.MAX, 0, .Some(.BadRow)),
+    ] { assert row_refusal([Row { name: "x", low, width, value, from: .Image }]) == want }
+    // A second claim on a bit is refused even when both values are zero.
+    assert row_refusal([
+        Row { name: "a", low: 64, width: 8, value: 0, from: .Image }, Row { name: "b", low: 71, width: 1, value: 0, from: .Image },
+    ]) == .Some(.BadRow)
+    assert row_refusal([
+        Row { name: "a", low: 64, width: 8, value: 0, from: .Image }, Row { name: "b", low: 72, width: 1, value: 0, from: .Image },
+    ]) == .None
+}

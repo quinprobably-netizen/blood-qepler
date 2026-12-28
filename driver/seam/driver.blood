@@ -1,0 +1,51 @@
+namespace launch
+
+/// The session's `Driver` on the real library. Each `Call` is one call in `cuda`, made on the
+/// calling thread, and its reply is passed on as it came: a null handle stays a `Handle(0)` for the
+/// session to judge. The latch belongs to the process, so a new layer finds it as the last one left it.
+pub layer Driver.Native: Driver needs { cuda.Api } {
+    /// Fails with `NOT_CALLED` if the binding turned the call down or the process is quarantined.
+    fn call(call: Call) -> Reply fails { DriverError } {
+        if cuda.quarantined() { fail DriverError { code: cuda.NOT_CALLED } }
+        forward(call) catch { cuda.Refused { code } => fail DriverError { code } }
+    }
+    fn quarantine() { cuda.quarantine() }
+    fn quarantined() -> bool { cuda.quarantined() }
+}
+
+priv fn forward(call: Call) -> Reply needs { cuda.Api } fails { cuda.Refused } {
+    match call {
+        .Init => done(cuda.init()?)
+        .Device(ordinal) => .Value(cuda.device(ordinal)?)
+        .Attribute { which, device } => .Value(cuda.attribute(device, number(which))?)
+        .CreateContext(device) => .Handle(cuda.create_context(device, 0)?)
+        .LoadModule(image) => .Handle(cuda.load_module(image.view_of())?)
+        .FindFunction { module, entry } => .Handle(cuda.find_function(module, entry)?)
+        .Allocate(bytes) => .Handle(cuda.alloc(bytes)?)
+        .CopyIn { to, bytes } => done(cuda.copy_in(to, bytes.view_of())?)
+        .Launch { function, launch } => {
+            let a = launch.args
+            done(cuda.launch_pointwise(function, launch.grid, launch.block, a.q, a.scale, a.x, a.out)?)
+        }
+        .Synchronize => done(cuda.synchronize()?)
+        .CopyOut { from, bytes } => {
+            let read: Vec<u8> = Vec.filled(bytes, 0u8)
+            cuda.copy_out(mut read, from)?
+            .Bytes(read)
+        }
+        .Free(address) => done(cuda.free(address)?)
+        .Unload(module) => done(cuda.unload_module(module)?)
+        .DestroyContext(context) => done(cuda.destroy_context(context)?)
+    }
+}
+
+priv fn done(_nothing: ()) -> Reply { .Done }
+
+priv fn number(which: Attribute) -> i32 {
+    match which {
+        .ComputeMajor => cuda.COMPUTE_CAPABILITY_MAJOR
+        .ComputeMinor => cuda.COMPUTE_CAPABILITY_MINOR
+        .MaxBlockWidth => cuda.MAX_BLOCK_DIM_X
+        .MaxThreadsPerBlock => cuda.MAX_THREADS_PER_BLOCK
+    }
+}

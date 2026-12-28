@@ -1,0 +1,55 @@
+namespace flow
+
+// Which finished code sections have been seen as a whole, control words included. A control word says
+// how long the card waits between instructions, and nothing here can compute one. So a section is only
+// given out if it is, word for word, one that NVIDIA's assembler made.
+
+/// SHA-256 over the words of a section, eight bytes each with the lowest first. These are the 14 straight
+/// programs of experiments/compiler.
+const OBSERVED: [(str, str); 14] = [
+    ("dequant", "22cd5b8de97edfcc383241e6a62f5cbb7c9d58992fa19e98c355efbf7c3fe8b5"),
+    ("offset", "851e0c240d93671ec9a38a68cfb3fceb61d1e721b620a85036b981bb0e3bb486"),
+    ("unsigned_weight", "d5fe008e3598b1c265a2455f9d8637e16d00486bd609bf11339c3e1bed5b33a2"),
+    ("unsigned_offset", "d690576afe5d96ef89aa85aaa5b654044f87928c7dc71fc971aeb34576497d73"),
+    ("swap", "5b2e74acb048f3c0f2d5eb49a5e9bf28138186f1b29c59acff31009f3e26d9e3"),
+    ("q8_panels2", "0f1df38c1fd73bcbe4cb700f3c0239c5473255c1754b2dfeaaa331dd871a2782"),
+    ("q8_panels8", "4bb5aa95f4d7ae085d581d0c18b3905bd47c27ffee95a5893e0ed0165f393a1d"),
+    ("q8_slice2_3251", "195cc1ab54adf12feb4f6d791d662056a5cfae8af6afbbcf45635b66e937ab8d"),
+    ("q8_slice2_3328", "1a4755defdd7f1619c7886946cf1883a71ba56fb6dd0fd1b69b8d297f03b6738"),
+    ("q8_slice2_3405", "69487d3f9e34bc3b7d4b6981b09c09669e7df1c6c543ec54335ed4f2826a6786"),
+    ("q8_slice8_333", "06897786aba9958fd8126c670663784fdc6b24652851fd0c053458f9b97687a6"),
+    ("q8_slice8_422", "9bb70c00984eb51656cd83df105f843852ca1d18af70f70b9add7fa2f4e32417"),
+    ("q8_slice8_423", "f2e5e700e88559036275672244377ed6440a6fd5b3902ac18805eaf244b532e6"),
+    ("q8_slice8_512", "31014f2c09942693c8f6b9b88a2fc71c9a5462981e4d23be822e0688dd650a23"),
+]
+
+/// The name of the listing these words are from.
+pub fn observed(words: Vec<u64>) -> Option<str> {
+    let bytes = std.bytes.Bytes.with_capacity(8 * words.len())
+    for w in words { bytes.push_u64_le(w) }
+    let digest = lower_hex(std.crypto.sha256(bytes.view_of()))
+    for (name, known) in OBSERVED { if known == digest { return .Some(name.clone()) } }
+    .None
+}
+
+priv fn lower_hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for b in bytes {
+        let x = b.to_u64()
+        out.push(digits[x / 16..x / 16 + 1])
+        out.push(digits[x % 16..x % 16 + 1])
+    }
+    out
+}
+
+/// A finished section that has been observed word for word, and the listing that it is from. Only `seal` makes one, and
+/// nobody else can change it, though anybody can read it.
+pub struct Sealed { priv name: str, priv words: Vec<u64> }
+
+/// The section of a program around these control words, if exactly that has been observed.
+pub fn seal(p: Program, control: Vec<u64>) -> Sealed fails { Refused } {
+    let words = section(p, control)?
+    let .Some(name) = observed(words) else { fail Refused { why: .TimingUnproven } }
+    Sealed { name, words }
+}

@@ -1,0 +1,181 @@
+namespace flow
+
+/// start(n) counts in `loop`, and `end` stores.
+priv fn counting() -> Typed {
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let body = t.block("loop", [.Word, .Word])
+    let end = t.block("end", [.Word])
+    let n = t.step(start, .Setting(0x150))
+    let y = t.step(start, .LongSetting(0x148))
+    let zero = t.step(start, .Number(0))
+    t.finish(start, .Go(.Next { block: body, args: [zero, zero] }))
+    let sum = t.step(body, .Add(t.param(body, 1), t.param(body, 0)))
+    let one = t.step(body, .Number(1))
+    let next = t.step(body, .Add(t.param(body, 0), one))
+    let on = t.step(body, .Test { rel: .Lt, signed: false, a: next, b: n })
+    t.finish(body, .Branch { on, yes: .Next { block: body, args: [next, sum] }, no: .Next { block: end, args: [sum] } })
+    let _ = t.step(end, .Store { at: y, values: [t.param(end, 0)] })
+    t
+}
+
+priv fn refused(t: Typed) -> bool { (try check_typed(t)).is_err() }
+
+test "a typed program names only what is there, with the right type" {
+    let good = counting()
+    check_typed(good)?
+    // Values: n 2 words, so the first of `start` is number 3 after the three parameters.
+    let n = good.regions[0].steps[0].first
+    let y = good.regions[0].steps[1].first
+    let sum = good.regions[1].steps[0].first
+    let on = good.regions[1].steps[3].first
+    let bad: Vec<Typed> = []
+    // A value of the loop is not there at the start, and one after the loop is not there in it.
+    let t = good.clone()
+    let _ = t.step(0, .Add(n, sum))
+    bad.push(t.clone())
+    // A word is no address, a flag is no number, an address is no flag.
+    for act in [Act.Store { at: n, values: [n] }, .Add(n, on), .Not(y), .Load { at: y, words: 3, as: .Word, when: .None }, .Load { at: y, words: 1, as: .Flag, when: .None },
+        .Field { of: n, at: 30, size: 3 }, .Field { of: n, at: 0, size: 0 }, .Setting(0x151), .LongSetting(0x144), .Number(1 << 32), .Fp { f: .Add, of: [n, n] }, .Fp { f: .FromS32, of: [n, n] },
+        .Barrier { when: .Some(n) }, .Pick { on, a: y, b: y }, .Pick { on, a: on, b: on }, .Store { at: y, values: [n, n] }, .Store { at: y, values: [] }, .SharedLoad { at: n, plus: 4, words: 2, as: .Word }, .Above { of: n, by: 0 }, .Add(n, 999), .Add(n, NOBODY)] {
+        let t = good.clone()
+        let _ = t.step(1, act)
+        bad.push(t.clone())
+    }
+    // Edges: a missing block, the first block, too few values, a value of another type.
+    for to in [To.Next { block: 7, args: [] }, .Next { block: 0, args: [] }, .Next { block: 1, args: [n] }, .Next { block: 1, args: [n, on] }, .Next { block: 1, args: [n, sum] }] {
+        let t = good.clone()
+        t.finish(0, .Go(to.clone()))
+        bad.push(t.clone())
+    }
+    let t = good.clone()
+    t.finish(1, .Branch { on: sum, yes: .Stop, no: .Stop })
+    bad.push(t.clone())
+    for t in bad { assert refused(t) }
+    check_typed(short_sum())?
+    assert refused(Typed.new())
+}
+
+test "a value counts only where every way has passed its block" {
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let side = t.block("side", [])
+    let meet = t.block("meet", [])
+    let lane = t.step(start, .LaneX)
+    let on = test_with(mut t, start, .Eq, false, lane, 1)
+    t.finish(start, .Branch { on, yes: .Next { block: side, args: [] }, no: .Next { block: meet, args: [] } })
+    let only_here = t.step(side, .Number(5))
+    t.finish(side, .Go(.Next { block: meet, args: [] }))
+    let above = dominators(t)
+    assert above[meet] == [true, false, true] && above[side] == [true, true, false]
+    let fine = t.clone()
+    let _ = fine.step(meet, .Add(lane, lane))
+    check_typed(fine)?
+    let _ = t.step(meet, .Add(lane, only_here))
+    assert refused(t)
+}
+
+// The prover, on machine code written by hand for `counting`.
+
+const COUNT: [str; 3] = [
+    "MOV R0, c[0x0][0x150]; MOV R2, c[0x0][0x148]; MOV R3, c[0x0][0x14c]; MOV R4, RZ; MOV R5, RZ; MOV R6, RZ",
+    "IADD R5, R5, R4; IADD32I R4, R4, 0x1; ISETP.GT.U32.AND P0, PT, R0, R4, PT; @P0 BRA 0x1",
+    "ST.E [R2], R5; EXIT",
+]
+
+priv fn count_places() -> Vec<Place> {
+    [Place { at: .Some(0), homes: [] }, Place { at: .Some(1), homes: [.Reg(4), .Reg(5)] }, Place { at: .Some(2), homes: [.Reg(5)] }]
+}
+
+priv fn objection(code: Vec<str>, places: Vec<Place>) -> Option<Why> fails { Refused } {
+    let m = read_code(code)?
+    let _ = prove(m, counting(), places) catch { Refused { why } => return .Some(why) }
+    .None
+}
+
+/// The code with one block replaced.
+priv fn with_block(b: u64, text: str) -> Vec<str> { [if k == b { text.clone() } else { COUNT[k].clone() } for k in 0..3] }
+
+test "the right code is proven, and also when it asks the opposite" {
+    let done = prove(read_code(with_block(9, ""))?, counting(), count_places())?
+    assert done.blocks == 3 && done.instructions == 12 && done.effects == 1 && done.loads == 0
+    // @!P0 leaves the loop, and a block of its own goes round.
+    let turned: Vec<str> = [COUNT[0].clone(), "IADD R5, R5, R4; IADD32I R4, R4, 0x1; ISETP.GT.U32.AND P0, PT, R0, R4, PT; @!P0 BRA 0x3", "BRA 0x1", COUNT[2].clone()]
+    let places = count_places()
+    places[2].at = .Some(3)
+    assert objection(turned, places)? == .None
+    // The same with the values moved on that way, and back.
+    let moved: Vec<str> = [COUNT[0].clone(), "IADD R7, R5, R4; IADD32I R8, R4, 0x1; ISETP.GT.U32.AND P0, PT, R0, R8, PT; @!P0 BRA 0x3", "MOV R4, R8; MOV R5, R7; BRA 0x1", "ST.E [R2], R7; EXIT"]
+    places[2].homes = [.Reg(7)]
+    assert objection(moved, places)? == .None
+    places[2].homes = [.Reg(5)]
+    assert objection(moved, places)? == .Some(.OtherValue { block: 1, to: 2, param: 0 })
+}
+
+test "code that does anything else is not proven" {
+    let cases: Vec<(u64, str, Why)> = [
+        // The branch goes round when it should leave.
+        (1, "IADD R5, R5, R4; IADD32I R4, R4, 0x1; ISETP.GT.U32.AND P0, PT, R0, R4, PT; @!P0 BRA 0x1", .OtherShape(1)),
+        // One turn more, a signed comparison, the counter before it grew, another predicate.
+        (1, "IADD R5, R5, R4; IADD32I R4, R4, 0x1; ISETP.GE.U32.AND P0, PT, R0, R4, PT; @P0 BRA 0x1", .OtherCondition(1)),
+        (1, "IADD R5, R5, R4; IADD32I R4, R4, 0x1; ISETP.GT.AND P0, PT, R0, R4, PT; @P0 BRA 0x1", .OtherCondition(1)),
+        (1, "ISETP.GT.U32.AND P0, PT, R0, R4, PT; IADD R5, R5, R4; IADD32I R4, R4, 0x1; @P0 BRA 0x1", .OtherCondition(1)),
+        // The sum takes the counter after it grew, and the counter grows by two.
+        (1, "IADD32I R4, R4, 0x1; IADD R5, R5, R4; ISETP.GT.U32.AND P0, PT, R0, R4, PT; @P0 BRA 0x1", .OtherValue { block: 1, to: 1, param: 1 }),
+        (1, "IADD R5, R5, R4; IADD32I R4, R4, 0x2; ISETP.GT.U32.AND P0, PT, R0, R4, PT; @P0 BRA 0x1", .OtherCondition(1)),
+        // The bound is lost in the loop.
+        (1, "IADD R5, R5, R4; IADD32I R4, R4, 0x1; ISETP.GT.U32.AND P0, PT, R0, R4, PT; MOV R0, R4; @P0 BRA 0x1", .OtherCondition(1)),
+        // R6 is the counter in the first turn, and one behind it from then on.
+        (1, "IADD R5, R5, R6; MOV R6, R4; IADD32I R4, R4, 0x1; ISETP.GT.U32.AND P0, PT, R0, R4, PT; @P0 BRA 0x1", .OtherValue { block: 1, to: 1, param: 1 }),
+        // Another value, another place, twice, never, and under a guard.
+        (2, "ST.E [R2], R4; EXIT", .OtherEffect { block: 2, step: 0 }),
+        (2, "ST.E [R2+0x80], R5; EXIT", .OtherEffect { block: 2, step: 0 }),
+        (2, "ST.E [R2], R5; ST.E [R2], R5; EXIT", .OtherEffect { block: 2, step: 1 }),
+        (2, "MOV RZ, RZ; EXIT", .OtherEffect { block: 2, step: 0 }),
+        (2, "@!P0 ST.E [R2], R5; EXIT", .OtherEffect { block: 2, step: 0 }),
+        // A load nobody asked for, whose result is not even used.
+        (2, "LD.E R9, [R2]; ST.E [R2], R5; EXIT", .OtherLoad { block: 2, at: 10 }),
+        // A start with another sum, and an upper half of another address.
+        (0, "MOV R0, c[0x0][0x150]; MOV R2, c[0x0][0x148]; MOV R3, c[0x0][0x14c]; MOV R4, RZ; MOV32I R5, 0x1; MOV R6, RZ", .OtherValue { block: 0, to: 1, param: 1 }),
+    ]
+    for (b, text, why) in cases { assert objection(with_block(b, text), count_places())? == .Some(why) }
+    let wrong_half = with_block(0, "MOV R0, c[0x0][0x150]; MOV R2, c[0x0][0x148]; MOV R3, c[0x0][0x154]; MOV R4, RZ; MOV R5, RZ; MOV R6, RZ")
+    assert objection(wrong_half, count_places())?.is_some()
+}
+
+test "wrong hints lead to a refusal" {
+    let code = with_block(9, "")
+    let places = count_places()
+    places[1].homes = [.Reg(5), .Reg(4)]
+    assert objection(code, places)?.is_some()
+    let places = count_places()
+    places[2].homes = [.Reg(4)]
+    assert objection(code, places)? == .Some(.OtherValue { block: 1, to: 2, param: 0 })
+    for homes in [Vec<Home>.new(), [.Reg(4)], [.Reg(4), .Reg(4)], [.Reg(4), .Flag(Flag { index: 0 })], [.Reg(ZERO_REG), .Reg(5)]] {
+        let places = count_places()
+        places[1].homes = homes.clone()
+        assert objection(code, places)? == .Some(.OtherShape(0))
+    }
+    for at in [Option<u64>.None, .Some(0), .Some(2), .Some(9)] {
+        let places = count_places()
+        places[1].at = at
+        assert objection(code, places)?.is_some()
+    }
+    // Two blocks that do the same, and code that has it once. Each block needs its own.
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let ends: Vec<u64> = [t.block("one", []), t.block("two", [])]
+    let y = t.step(start, .LongSetting(0x148))
+    let n = t.step(start, .Setting(0x150))
+    let zero = t.step(start, .Number(0))
+    let on = t.step(start, .Test { rel: .Eq, signed: false, a: n, b: zero })
+    t.finish(start, .Branch { on, yes: .Next { block: ends[0], args: [] }, no: .Next { block: ends[1], args: [] } })
+    for b in ends { let _ = t.step(b, .Store { at: y, values: [n] }) }
+    let start_code = "MOV R2, c[0x0][0x148]; MOV R3, c[0x0][0x14c]; MOV R0, c[0x0][0x150]; ISETP.EQ.U32.AND P0, PT, R0, RZ, PT;"
+    let twice = read_code(["$start_code @P0 BRA 0x2", "ST.E [R2], R0; EXIT", "ST.E [R2], R0; EXIT"])?
+    let done = prove(twice, t, [Place { at: .Some(0), homes: [] }, Place { at: .Some(2), homes: [] }, Place { at: .Some(1), homes: [] }])?
+    assert done.blocks == 3 && done.effects == 2
+    let once = read_code(["$start_code @P0 BRA 0x1", "ST.E [R2], R0; EXIT"])?
+    let same = try prove(once, t, [Place { at: .Some(0), homes: [] }, Place { at: .Some(1), homes: [] }, Place { at: .Some(1), homes: [] }])
+    assert same is .Err(Refused { why }) && why == .OtherShape(2)
+}

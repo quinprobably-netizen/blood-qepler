@@ -1,0 +1,146 @@
+namespace flow
+
+/// Operands that this form can hold, with literal bits that some listing has in it.
+priv fn some_args(f: Form, mut state: u64) -> Vec<Arg> {
+    let out: Vec<Arg> = []
+    for p in f.parts {
+        let r = next_random(mut state)
+        let one: Option<Arg> = match p {
+            .Write(n) | .Data(n) => .Some(.Reg(if n == 1 { r % 256 } else { r % 60 * n })),
+            .WriteCarry | .Read(_) => .Some(.Reg(r % 256)),
+            .Wide(seen) => .Some(.At { reg: r % 100 * 2, plus: (r >> 16) & seen }),
+            .Pair => .Some(.At { reg: r % 100 * 2, plus: 0 }),
+            .Near(seen) => .Some(.At { reg: r % 256, plus: (r >> 16) & seen }),
+            .Bank { launch: seen, image } => {
+                let bits: Option<u64> = if r % 2 == 0 { image } else { .None }
+                .Some(if bits is .Some(own) { .Bank { bank: 2, offset: (r >> 16) & own } } else { .Bank { bank: 0, offset: (r >> 16) & seen } })
+            }
+            .Literal { seen, .. } => .Some(.Imm((r >> 8) & seen)),
+            .Signed(seen) => {
+                let x = (r >> 8) & 0x7ffff & seen
+                .Some(.Imm(if r % 2 == 0 && seen == LOW { x | 0xfff80000 } else { x }))
+            }
+            .Special => .Some(.Imm([0u64, 0x21, 0x25, 0x26][r % 4])),
+            .WriteFlag => .Some(.Flag(Flag { index: r % 7 })),
+            .ReadFlag(_) => .Some(.Flag(Flag { index: r % 8, not: r / 8 % 2 == 1 })),
+            .Truth(_) => .Some(.Flag(Flag { index: 7, not: r % 2 == 1 })),
+            .Target => .Some(.To(r % 0x7ffff * 8)),
+            .Always | .Shown(_) => .None,
+        }
+        if one is .Some(a) { out.push(a) }
+    }
+    out
+}
+
+test "every form comes back from its word and from its text" (seed: u64) {
+    let rows = table()
+    let state = seed
+    for r in rows { for _ in 0..12 {
+        let guard = if r.op == .SetJoin { ALWAYS } else { Flag { index: next_random(mut state) % 8, not: next_random(mut state) % 2 == 1 } }
+        let i = Inst { op: r.op, when: guard, args: some_args(r.form, mut state) }
+        let w = encode(i) ?? { assert false; continue }
+        // Exactly one row reads it, and that one reads it right.
+        let hits: u64 = 0
+        for other_row in rows { if (w ^ other_row.form.bits) & other_row.care == 0 { hits += 1 } }
+        assert hits == 1 && decode(rows, w)? == i
+        assert parse(rows, render(i)) == .Some(i)
+        assert !is_control(w)
+    } }
+}
+
+/// Words copied by hand from a listing.
+test "known instructions have known words" {
+    let rows = table()
+    let known: Vec<(str, u64, u64)> = [
+        ("MOV R1, c[0x0][0x44]", 0x08, 0x64c03c00089c0006),
+        ("BRA 0x2d78", 0x2d78, SELF_BRANCH),
+        ("NOP", 0, NOP_WORD),
+        // From the listings of the wide fused kernels.
+        ("LD.E R53, [R40+0x4]", 0, 0xc4800000021ca0d4),
+        ("LD.E R6, [R56+0x24]", 0, 0xc4800000121ce018),
+        ("LD.E R49, [R56+0x40]", 0, 0xc4800000201ce0c4),
+    ]
+    for (text, at, word) in known {
+        let i = parse(rows, text) ?? { assert false; continue }
+        assert encode_at(i, at) == .Some(word) && render(decode_at(rows, word, at)?) == text
+    }
+}
+
+test "operands without an observed encoding are refused" {
+    let r: Arg = .Reg(4)
+    let pt: Arg = .Flag(ALWAYS)
+    let bad: Vec<Inst> = [
+        // Four registers start at a multiple of four, a pair at an even one, and neither reaches RZ.
+        Inst { op: .Load128, args: [.Reg(6), .At { reg: 2, plus: 0 }] },
+        Inst { op: .Load128, args: [.Reg(4), .At { reg: 3, plus: 0 }] },
+        Inst { op: .Load128, args: [.Reg(ZERO_REG), .At { reg: 2, plus: 0 }] },
+        Inst { op: .Load128, args: [.Reg(4), .At { reg: 254, plus: 0 }] },
+        Inst { op: .SharedLoad64, args: [.Reg(3), .At { reg: 2, plus: 0 }] },
+        // An offset bit that no listing sets.
+        Inst { op: .Load32, args: [r, .At { reg: 2, plus: 0x80 }] },
+        Inst { op: .Load32, args: [r, .At { reg: 2, plus: 2 }] },
+        Inst { op: .Store128, args: [.At { reg: 2, plus: 8 }, .Reg(4)] },
+        // P7 cannot be written, and PSETP is only known with PT and !PT.
+        Inst { op: .SetFlag, args: [.Flag(ALWAYS), pt] },
+        Inst { op: .SetFlag, args: [.Flag(Flag { index: 0 }), .Flag(Flag { index: 1 })] },
+        // A comparison and a literal that no listing has.
+        Inst { op: .Test { rel: .Lt, signed: true, with: .Reg, either: false }, args: [.Flag(Flag { index: 0 }), r, r, pt] },
+        Inst { op: .Test { rel: .Ge, signed: true, with: .Literal, either: false }, args: [.Flag(Flag { index: 0 }), r, .Imm(0x1000), pt] },
+        Inst { op: .ShiftLeft, args: [r, r, .Imm(32)] },
+        Inst { op: .MulImmAdd, args: [r, r, .Imm(0x80000), r] },
+        Inst { op: .Add, args: [r, r, .Reg(256)] },
+        Inst { op: .Add, args: [r, r] },
+        Inst { op: .Add, args: [r, r, r, r] },
+        Inst { op: .Add, when: Flag { index: 8 }, args: [r, r, r] },
+        Inst { op: .MovBank, args: [r, .Bank { bank: 0, offset: 2 }] },
+        Inst { op: .SetJoin, when: Flag { index: 0 }, args: [.To(8)] },
+        Inst { op: .AndImm, args: [r, r, .Half { data: 0, high: false }] },
+        // 24 bits of signed distance, in whole words.
+        Inst { op: .Branch, args: [.To(0x800000)] },
+        Inst { op: .Branch, args: [.To(4)] },
+    ]
+    for i in bad { assert encode(i) == .None }
+    assert encode(Inst { op: .Branch, args: [.To(0x7ffff8)] }).is_some() && encode(Inst { op: .Branch, args: [.To(0xffffffffff800000)] }).is_some()
+}
+
+/// Listings read bank 0 up to 0x1bc, and bank 2 up to 4 and only in one form. A word with another bank
+/// or offset would name a constant that no launch and no image of theirs has.
+test "a constant is only read from a bank and an offset that a listing uses in this form" {
+    let rows = table()
+    let r: Arg = .Reg(4)
+    let good: Vec<(Op, u64, u64)> = [(.MovBank, 0, 0x1bc), (.MovBank, 0, 0x44), (.AddBankHigh, 0, 0x16c), (.UMulHighBank2, 2, 0), (.UMulHighBank2, 2, 4), (.UMulHighBank2, 0, 0x140)]
+    let bad: Vec<(Op, u64, u64)> = [
+        (.MovBank, 1, 0x44), (.MovBank, 2, 0), (.MovBank, 3, 0x140), (.MovBank, 31, 0x140), (.MovBank, 0, 0x200), (.MovBank, 0, 0x7ffc), (.MovBank, 0, 0x142),
+        (.AddBankHigh, 0, 0x80), (.AddBankHigh, 2, 4), (.UMulHighBank2, 2, 8), (.UMulHighBank2, 0, 0x200), (.UMulHighBank2, 18, 0),
+    ]
+    for (op, number_of, offset) in good {
+        let args = bank_args(op, number_of, offset, r)
+        let w = encode(Inst { op, args: args.clone() }) ?? { assert false; continue }
+        assert decode(rows, w)?.args == args
+    }
+    let checked: u64 = 0
+    for (op, number_of, offset) in bad {
+        assert encode(Inst { op, args: bank_args(op, number_of, offset, r) }) == .None
+        // The same word put together by hand is not read either.
+        if offset % 4 == 0 {
+            let w = (encode(Inst { op, args: bank_args(op, if op == .UMulHighBank2 { 2 } else { 0 }, 0, r) }) ?? { assert false; continue }) & (((0x3fffu64 << 23) | (31 << 37)) ^ std.u64.MAX)
+            assert (try decode(rows, w | (offset / 4) << 23 | number_of << 37)).is_err()
+            checked += 1
+        }
+    }
+    assert checked == bad.len() - 1
+}
+
+/// Arguments for a form with one constant, registers everywhere else.
+priv fn bank_args(op: Op, number_of: u64, offset: u64, r: Arg) -> Vec<Arg> {
+    let out: Vec<Arg> = []
+    for p in form(op).parts { out.push(if p is .Bank { .. } { .Bank { bank: number_of, offset } } else { r }) }
+    out
+}
+
+test "text that is not in the table is refused" {
+    let rows = table()
+    for text in ["", "IADD", "IADD R1, R2", "IADD R1, R2, R3, R4", "IADD R1 R2, R3", "IADD R1, R2, R300", "@P9 EXIT", "BAR.SYNC 0x1", "SHFL.IDX P0, R1, R2, R3, 0x1f", "FROB R1"] {
+        assert parse(rows, text).is_none()
+    }
+}

@@ -1,0 +1,168 @@
+namespace dispatch
+
+// Compared with the other two packages of the pointwise path. test.sh copies them in next to this file.
+
+priv struct Section { name: str, at: u64, bytes: u64, info: u64 }
+
+priv fn sections(file: [u8]) -> Vec<Section> {
+    let table = std.bytes.load_u64_le(file, 40)
+    let count = std.bytes.load_u16_le(file, 60).to_u64()
+    let names = std.bytes.load_u64_le(file, table + 64 * std.bytes.load_u16_le(file, 62).to_u64() + 24)
+    let found: Vec<Section> = []
+    for i in 0..count {
+        let s = table + 64 * i
+        let from = names + std.bytes.load_u32_le(file, s).to_u64()
+        let to = from
+        while file[to] != 0 { to += 1 }
+        found.push(Section {
+            name: std.text.from_utf8_lossy(file[from..to])
+            at: std.bytes.load_u64_le(file, s + 24)
+            bytes: std.bytes.load_u64_le(file, s + 32)
+            info: std.bytes.load_u32_le(file, s + 44).to_u64()
+        })
+    }
+    found
+}
+
+priv fn section(all: [Section], name: str) -> Section fails { std.NotFound } {
+    for s in all { if s.name == name { return Section { name: s.name.clone(), at: s.at, bytes: s.bytes, info: s.info } } }
+    fail std.NotFound {}
+}
+
+/// The arguments an image declares: where they start in bank 0, their total length, and offset and size of each.
+priv struct Declared { start: u64, length: u64, bank: u64, at: [u64; 4], bytes: [u64; 4], seen: u64 }
+
+/// Walk the records of `.nv.info.NAME`. Each starts with a format, a tag and 16 bits, which are the value
+/// itself (format 3) or the length of what follows (format 4). Tags as NVIDIA's listing names them:
+/// 0x0a PARAM_CBANK, 0x19 CBANK_PARAM_SIZE, 0x17 KPARAM_INFO.
+priv fn declared(b: [u8]) -> Declared {
+    let d = Declared { start: 0, length: 0, bank: 0, at: [0; 4], bytes: [0; 4], seen: 0 }
+    let at: u64 = 0
+    while at < b.len() {
+        let half = std.bytes.load_u16_le(b, at + 2).to_u64()
+        match (b[at], b[at + 1]) {
+            (4, 0x0a) => {
+                // A symbol number, then offset and length. Symbol 2 is the bank's own section.
+                d.bank = std.bytes.load_u32_le(b, at + 4).to_u64()
+                d.start = std.bytes.load_u16_le(b, at + 8).to_u64()
+                assert std.bytes.load_u16_le(b, at + 10) == 32
+            }
+            (3, 0x19) => d.length = half,
+            (4, 0x17) => {
+                assert half == 12
+                let i = std.bytes.load_u16_le(b, at + 8).to_u64()
+                d.at[i] = std.bytes.load_u16_le(b, at + 10).to_u64()
+                // The size sits in the upper bits of the last word.
+                d.bytes[i] = (std.bytes.load_u32_le(b, at + 12) >> 18).to_u64()
+                d.seen += 1
+            }
+            _ => {}
+        }
+        assert b[at] == 3 || b[at] == 4
+        at += if b[at] == 4 { 4 + half } else { 4 }
+    }
+    assert at == b.len()
+    d
+}
+
+// All four images in one made-up code segment. What the descriptor and the bank say has to lead back to
+// the bytes and the arguments of the right image.
+test "bridge images" {
+    let segment = std.bytes.Bytes.zeroed(0x1000).into_vec()
+    for (index, name, input, last) in [
+        (0u64, "dequant", sm37.ByteInput.Signed, sm37.Step.MulF32), (1, "offset", .Signed, .AddF32),
+        (2, "unsigned_weight", .Unsigned, .MulF32), (3, "unsigned_offset", .Unsigned, .AddF32),
+    ] {
+        let image = sm37.compile(sm37.Program { symbol: name.clone(), input, steps: [.ScaleF32, last] })?
+        let file = image.view_of()
+        let all = sections(file)
+        for s in all { assert !s.name.starts_with(".nv.shared") && !s.name.starts_with(".nv.local") }
+
+        let text = section(all.view_of(), ".text.$name")?
+        assert text.bytes == CODE_BYTES && text.info >> 24 == REGISTERS
+        let r = fixture(name, 257)?
+        for i in 0..CODE_BYTES {
+            assert segment[r.entry + i] == 0
+            segment[r.entry + i] = file[text.at + i]
+        }
+
+        let info = section(all.view_of(), ".nv.info.$name")?
+        let d = declared(file[info.at..info.at + info.bytes])
+        assert d.bank == 2 && d.start == ARGUMENTS && d.length == 32 && d.seen == 4
+        assert section(all.view_of(), ".nv.constant0.$name")?.bytes == d.start + d.length
+        assert d.start + d.length <= BANK_BYTES
+
+        // Read each argument where the image will load it.
+        let made = dispatch(r)?
+        let bank = made.bank.view_of()
+        assert d.bytes[0] == 8 && std.bytes.load_u64_le(bank, d.start + d.at[0]) == r.q.base
+        assert d.bytes[1] == 4 && std.bytes.load_u32_le(bank, d.start + d.at[1]) == r.scale.to_bits()
+        assert d.bytes[2] == 8 && std.bytes.load_u64_le(bank, d.start + d.at[2]) == r.x.base
+        assert d.bytes[3] == 8 && std.bytes.load_u64_le(bank, d.start + d.at[3]) == r.out.base
+
+        // The entry in the descriptor names this image's first instruction and nobody else's.
+        let entry = read(made.descriptor.view_of())?.entry
+        assert entry == 0x80 + 0x100 * index
+        for i in 0..CODE_BYTES { assert segment[entry + i] == file[text.at + i] }
+        assert entry + CODE_BYTES + CODE_TAIL <= segment.len()
+    }
+}
+
+priv fn planned(r: Request) -> Result<launch.Launch, launch.InvalidLaunch> {
+    let device = launch.Device { session: 7, major: 3, minor: 7, limit: 1024 }
+    try launch.plan(device, launch.Buffers {
+        q: launch.Span { base: r.q.base, bytes: r.q.bytes, session: 7 }
+        scale: r.scale
+        x: launch.Span { base: r.x.base, bytes: r.x.bytes, session: 7 }
+        out: launch.Span { base: r.out.base, bytes: r.out.bytes, session: 7 }
+    }, r.lanes)
+}
+
+// Each planned value lies where the planner says.
+test "bridge planner" {
+    for lanes in [1u64, 33, 257, 1024] {
+        let r = fixture("dequant", lanes)?
+        let p = planned(r)?
+        let made = dispatch(r)?
+        let b = made.bank.view_of()
+        assert std.bytes.load_u64_le(b, ARGUMENTS + p.offsets[0].to_u64()) == p.args.q
+        assert std.bytes.load_u32_le(b, ARGUMENTS + p.offsets[1].to_u64()) == p.args.scale.to_bits()
+        assert std.bytes.load_u64_le(b, ARGUMENTS + p.offsets[2].to_u64()) == p.args.x
+        assert std.bytes.load_u64_le(b, ARGUMENTS + p.offsets[3].to_u64()) == p.args.out
+        let d = made.descriptor.view_of()
+        for (at, want) in [(48u64, p.grid[0]), (52, p.grid[1] | p.grid[2] << 16), (76, p.block[1] | p.block[2] << 16)] {
+            assert std.bytes.load_u32_le(d, at) == want
+        }
+        assert read(d)?.lanes == p.block[0].to_u64()
+    }
+}
+
+// What the planner takes and we don't is only a matter of where a buffer lies.
+test "bridge refusals" {
+    let top: u64 = 0x10000000000
+    for (lanes, scale, q, x, out, plan, ours) in [
+        (257u64, 0x3f000000u32, 0x2000000000u64, 0x3000000000u64, 0x4000000000u64, true, true),
+        // Refused by both: lanes, scale, alignment, overlap.
+        (0, 0x3f000000, 0x2000000000, 0x3000000000, 0x4000000000, false, false), (1025, 0x3f000000, 0x2000000000, 0x3000000000, 0x4000000000, false, false),
+        (257, 0x7f800000, 0x2000000000, 0x3000000000, 0x4000000000, false, false), (257, 0xff800000, 0x2000000000, 0x3000000000, 0x4000000000, false, false),
+        (257, 0x7fc00000, 0x2000000000, 0x3000000000, 0x4000000000, false, false), (257, 0x7f800001, 0x2000000000, 0x3000000000, 0x4000000000, false, false),
+        (257, 0x3f000000, 0x2000000000, 0x3000000002, 0x4000000000, false, false), (257, 0x3f000000, 0x2000000000, 0x3000000000, 0x4000000001, false, false),
+        (257, 0x3f000000, 0x3000000001, 0x3000000000, 0x4000000000, false, false), (257, 0x3f000000, 0, 0x3000000000, 0x4000000000, false, false),
+        // Both take every finite scale.
+        (257, 0x7f7fffff, 0x2000000000, 0x3000000000, 0x4000000000, true, true), (257, 0x80000001, 0x2000000000, 0x3000000000, 0x4000000000, true, true),
+        // Below 4 GiB or past 40 bits only the planner goes along.
+        (257, 0x3f000000, 0x10000, 0x3000000000, 0x4000000000, true, false), (257, 0x3f000000, 0x2000000000, 0x1000000, 0x4000000000, true, false),
+        (257, 0x3f000000, 0x2000000000, 0x3000000000, top, true, false), (257, 0x3f000000, 0x2000000000, 0x3000000000, top - 1024, true, false),
+        (257, 0x3f000000, 0x2000000000, 0x3000000000, top - 1028, true, true), (257, 0x3f000000, 0x100000000, 0x3000000000, 0x4000000000, true, true),
+    ] {
+        let r = fixture("dequant", 257)?
+        r.lanes = lanes
+        r.scale = f32.from_bits(scale)
+        r.q = Span { base: q, bytes: 257 }
+        r.x = Span { base: x, bytes: 1028 }
+        r.out = Span { base: out, bytes: 1028 }
+        assert planned(r).is_ok() == plan
+        assert (try dispatch(r)).is_ok() == ours
+        assert plan || !ours
+    }
+}

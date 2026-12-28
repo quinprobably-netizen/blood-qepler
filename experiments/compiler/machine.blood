@@ -1,0 +1,312 @@
+namespace gpuc
+
+// Machine code before and after register allocation. `shape` is the one description of what a
+// form reads and writes. Lowering, liveness, allocation and ordering all go through it.
+
+/// Instruction forms with a word in the local listings.
+@derive(Copy, Eq, std.Show)
+pub enum Op {
+    StackTop
+    LaneX
+    BlockX
+    MovImm
+    AddLow
+    AddHigh
+    ScaleAddLow
+    ScaleAddLow16
+    MulHighU32
+    MulHighS32
+    MulAddImm
+    XorImm
+    ShlImm
+    LoadS8
+    LoadU8
+    Load32
+    Load128
+    Store32
+    Store128
+    SharedLoad32
+    SharedStore32
+    Barrier
+    ShuffleXor1
+    ConvertS8
+    ConvertU8
+    MulBankF32
+    MulF32
+    AddF32
+    TestAtLeast
+    ExitIf
+    Exit
+}
+
+/// The part one operand position plays. Pair is a 64-bit address in an even register and the next.
+/// DefFour and UseFour are four words in a register divisible by four and the next three.
+@derive(Copy, Eq)
+pub enum Role { Absent, Def, Use, DefFour, UseFour, Pair, Zero, Bank, Literal }
+
+@derive(Copy, Eq)
+pub enum Flag { Untouched, Sets, Reads }
+
+/// Effects beyond registers, for ordering. Leave ends some lanes.
+@derive(Copy, Eq)
+pub enum Memory { Free, GlobalRead, GlobalWrite, SharedRead, SharedWrite, Fence, Cross, Leave, End }
+
+@derive(Copy)
+pub struct Shape {
+    d: Role = .Absent
+    a: Role = .Absent
+    b: Role = .Absent
+    c: Role = .Absent
+    carry: Flag = .Untouched
+    pred: Flag = .Untouched
+    memory: Memory = .Free
+}
+
+pub fn shape(op: Op) -> Shape {
+    match op {
+        .StackTop => Shape { d: .Def, b: .Bank },
+        .LaneX | .BlockX => Shape { d: .Def },
+        .MovImm => Shape { d: .Def, b: .Literal },
+        .AddLow | .ScaleAddLow | .ScaleAddLow16 => Shape { d: .Def, a: .Use, b: .Bank, carry: .Sets },
+        .AddHigh => Shape { d: .Def, a: .Zero, b: .Bank, carry: .Reads },
+        .MulHighU32 | .MulHighS32 => Shape { d: .Def, a: .Use, b: .Bank, c: .Use, carry: .Reads },
+        .MulAddImm => Shape { d: .Def, a: .Use, b: .Literal, c: .Use },
+        .XorImm | .ShlImm => Shape { d: .Def, a: .Use, b: .Literal },
+        .LoadS8 | .LoadU8 | .Load32 => Shape { d: .Def, a: .Pair, memory: .GlobalRead },
+        .Load128 => Shape { d: .DefFour, a: .Pair, b: .Literal, memory: .GlobalRead },
+        .Store32 => Shape { d: .Use, a: .Pair, memory: .GlobalWrite },
+        .Store128 => Shape { d: .UseFour, a: .Pair, memory: .GlobalWrite },
+        .SharedLoad32 => Shape { d: .Def, a: .Use, memory: .SharedRead },
+        .SharedStore32 => Shape { d: .Use, a: .Use, memory: .SharedWrite },
+        .Barrier => Shape { memory: .Fence },
+        .ShuffleXor1 => Shape { d: .Def, a: .Use, memory: .Cross },
+        .ConvertS8 | .ConvertU8 => Shape { d: .Def, b: .Use },
+        .MulBankF32 => Shape { d: .Def, a: .Use, b: .Bank },
+        .MulF32 | .AddF32 => Shape { d: .Def, a: .Use, b: .Use },
+        .TestAtLeast => Shape { a: .Use, b: .Literal, pred: .Sets },
+        .ExitIf => Shape { pred: .Reads, memory: .Leave },
+        .Exit => Shape { memory: .End },
+    }
+}
+
+/// An operand that still names values. Four(v) is v and the three values numbered after it.
+@derive(Copy, Eq)
+pub enum Arg { Absent, Val(u64), Pair(u64, u64), Four(u64), Zero, Bank(u64), Imm(u64) }
+
+/// `carry` is the value of the carry flag that this instruction sets or reads, and `pred` the value
+/// of the predicate P0. The card keeps the two apart, so a test may stand inside a carry chain.
+@derive(Copy, Eq)
+pub struct Inst {
+    pub op: Op
+    pub d: Arg = .Absent
+    pub a: Arg = .Absent
+    pub b: Arg = .Absent
+    pub c: Arg = .Absent
+    pub carry: Option<u64> = .None
+    pub pred: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Class { Word, Carry, Pred }
+
+/// Straight-line code. Each value is written once.
+pub struct Code {
+    pub insts: Vec<Inst>
+    /// One entry per value.
+    pub classes: Vec<Class>
+    /// (low, high) values that must sit in an even register and the next one.
+    pub pairs: Vec<(u64, u64)>
+    /// The first of four values that must sit in four registers in a row, the first divisible by four.
+    pub fours: Vec<u64> = []
+    /// (value, register) fixed by the ABI. Only these may use a reserved register.
+    pub pins: Vec<(u64, u64)>
+    /// Values that must survive to the end.
+    pub live_out: Vec<u64>
+}
+
+/// Values that need registers side by side, lowest register first. The first register is a
+/// multiple of how many there are.
+pub fn Code.groups(c: Code) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[lo, hi] for (lo, hi) in c.pairs]
+    // `check_code` refuses numbers past the last value, and these have no neighbors to list.
+    for v in c.fours { if v < LAST_FOUR { out.push([v, v + 1, v + 2, v + 3]) } }
+    out
+}
+
+/// An operand after allocation. RZ is Reg(255).
+@derive(Copy, Eq)
+pub enum Field { Absent, Reg(u64), Bank(u64), Imm(u64) }
+
+/// One placed instruction. This is what an encoder receives.
+@derive(Copy, Eq)
+pub struct Slot {
+    pub op: Op
+    pub d: Field = .Absent
+    pub a: Field = .Absent
+    pub b: Field = .Absent
+    pub c: Field = .Absent
+}
+
+pub const ZERO_REG: u64 = 255
+/// Stands for the carry flag wherever registers are listed.
+pub const CARRY: u64 = 256
+/// Stands for P0, the only predicate in the listings. Numbers below CARRY are registers.
+pub const PRED: u64 = 257
+
+/// What stands for the register of a value that takes none.
+priv fn flag_of(c: Class) -> u64 { if c == .Pred { PRED } else { CARRY } }
+
+/// From here on, adding four to a value would leave 64 bits.
+const LAST_FOUR: u64 = std.u64.MAX - 4
+
+/// What one instruction touches. Values before allocation, registers after it.
+pub struct Effects { reads: Vec<u64>, writes: Vec<u64>, memory: Memory }
+
+/// The effects of something that is no instruction. It conflicts with everything, so it keeps its
+/// place among the others.
+priv fn stuck() -> Effects { Effects { reads: [], writes: [], memory: .End } }
+
+/// Operands in the wrong place count as reads. `check_code` refuses them.
+pub fn Inst.effects(i: Inst) -> Effects {
+    let s = shape(i.op)
+    let e = Effects { reads: [], writes: [], memory: s.memory }
+    for (role, arg) in [(s.d, i.d), (s.a, i.a), (s.b, i.b), (s.c, i.c)] {
+        match arg {
+            .Val(v) => if role == .Def { e.writes.push(v) } else { e.reads.push(v) },
+            .Pair(lo, hi) => {
+                e.reads.push(lo)
+                e.reads.push(hi)
+            }
+            .Four(v) => {
+                if v >= LAST_FOUR { return stuck() }
+                for x in v..v + 4 { if role == .DefFour { e.writes.push(x) } else { e.reads.push(x) } }
+            }
+            .Absent | .Zero | .Bank(_) | .Imm(_) => {}
+        }
+    }
+    if i.carry is .Some(v) { if s.carry == .Sets { e.writes.push(v) } else { e.reads.push(v) } }
+    if i.pred is .Some(v) { if s.pred == .Sets { e.writes.push(v) } else { e.reads.push(v) } }
+    e
+}
+
+/// A slot that is not well formed names no registers.
+pub fn Slot.effects(x: Slot) -> Effects {
+    if !well_formed(x) { return stuck() }
+    let s = shape(x.op)
+    let e = Effects { reads: [], writes: [], memory: s.memory }
+    for (role, field) in [(s.d, x.d), (s.a, x.a), (s.b, x.b), (s.c, x.c)] {
+        let .Reg(r) = field else { continue }
+        if r == ZERO_REG { continue }
+        let count: u64 = match role {
+            .DefFour | .UseFour => 4,
+            .Pair => 2,
+            _ => 1,
+        }
+        for n in r..r + count { if role == .Def || role == .DefFour { e.writes.push(n) } else { e.reads.push(n) } }
+    }
+    if s.carry == .Sets { e.writes.push(CARRY) }
+    if s.carry == .Reads { e.reads.push(CARRY) }
+    if s.pred == .Sets { e.writes.push(PRED) }
+    if s.pred == .Reads { e.reads.push(PRED) }
+    e
+}
+
+priv fn arg_fits(role: Role, arg: Arg) -> bool {
+    match role {
+        .Absent => arg == .Absent,
+        .Def | .Use => arg is .Val(_),
+        .DefFour | .UseFour => arg is .Four(_),
+        .Pair => arg is .Pair(_, _),
+        .Zero => arg == .Zero,
+        .Bank => arg is .Bank(_),
+        .Literal => arg is .Imm(_),
+    }
+}
+
+/// Whether every field is one its form can have, with registers that exist. The same as `arg_fits`
+/// after allocation.
+priv fn well_formed(x: Slot) -> bool {
+    let s = shape(x.op)
+    field_fits(s.d, x.d) && field_fits(s.a, x.a) && field_fits(s.b, x.b) && field_fits(s.c, x.c)
+}
+
+priv fn field_fits(role: Role, f: Field) -> bool {
+    match (role, f) {
+        (.Absent, .Absent) | (.Bank, .Bank(_)) | (.Literal, .Imm(_)) => true,
+        (.Def, .Reg(r)) | (.Use, .Reg(r)) => r < ZERO_REG,
+        (.DefFour, .Reg(r)) | (.UseFour, .Reg(r)) => r < ZERO_REG - 3,
+        (.Pair, .Reg(r)) => r < ZERO_REG - 1,
+        (.Zero, .Reg(r)) => r == ZERO_REG,
+        _ => false,
+    }
+}
+
+priv fn Arg.names(a: Arg, v: u64) -> bool {
+    match a {
+        .Val(x) => x == v,
+        .Pair(lo, hi) => lo == v || hi == v,
+        .Four(x) => v >= x && v - x < 4,
+        .Absent | .Zero | .Bank(_) | .Imm(_) => false,
+    }
+}
+
+/// Whether the instruction names this value in the place for its class and in no other.
+priv fn class_fits(i: Inst, c: Class, v: u64) -> bool { (c == .Carry) == (i.carry == .Some(v)) && (c == .Pred) == (i.pred == .Some(v)) }
+
+/// Every operand fits its form and names words only, every value is written once before it is
+/// read, every address pair and every four is declared, and the carry flag and P0 still hold the
+/// value each reader expects. A test is read before the next one, so the exits keep all tests in
+/// order. Lanes that leave early need every value that has to last, just as the others do.
+pub fn check_code(code: Code) fails { Refused } {
+    let written = Vec.filled(code.classes.len(), false)
+    let flag: Option<u64> = .None
+    let pred: Option<u64> = .None
+    let unread = false
+    for at in 0..code.insts.len() {
+        let i = code.insts[at]
+        let s = shape(i.op)
+        let fits = arg_fits(s.d, i.d) && arg_fits(s.a, i.a) && arg_fits(s.b, i.b) && arg_fits(s.c, i.c)
+        if !fits || i.carry.is_some() != (s.carry != .Untouched) || i.pred.is_some() != (s.pred != .Untouched) { fail Refused { why: .Malformed(at) } }
+        if i.a is .Pair(lo, hi) && !code.pairs.contains((lo, hi)) { fail Refused { why: .Malformed(at) } }
+        if i.d is .Four(v) && (v >= written.len() || !code.fours.contains(v)) { fail Refused { why: .Malformed(at) } }
+        // Below, a value is a flag exactly when `carry` or `pred` names it. So no operand may name it as well.
+        for named in [i.carry, i.pred] {
+            if named is .Some(v) && (i.d.names(v) || i.a.names(v) || i.b.names(v) || i.c.names(v)) { fail Refused { why: .Malformed(at) } }
+        }
+        let e = i.effects()
+        for v in e.reads {
+            if v >= written.len() || !written[v] { fail Refused { why: .Undefined { at, value: v } } }
+            if !class_fits(i, code.classes[v], v) { fail Refused { why: .Malformed(at) } }
+            if code.classes[v] == .Carry && flag != .Some(v) { fail Refused { why: .CarryLost { at, value: v } } }
+            if code.classes[v] == .Pred {
+                if pred != .Some(v) { fail Refused { why: .PredicateLost { at, value: v } } }
+                unread = false
+            }
+        }
+        for v in e.writes {
+            if v >= written.len() || written[v] { fail Refused { why: .Malformed(at) } }
+            if !class_fits(i, code.classes[v], v) { fail Refused { why: .Malformed(at) } }
+            written[v] = true
+            if code.classes[v] == .Carry { flag = .Some(v) }
+            if code.classes[v] == .Pred {
+                if unread { fail Refused { why: .Malformed(at) } }
+                pred = .Some(v)
+                unread = true
+            }
+        }
+        if s.memory == .Leave {
+            for v in code.live_out { if v >= written.len() || !written[v] { fail Refused { why: .Undefined { at, value: v } } } }
+        }
+        if (s.memory == .End) != (at + 1 == code.insts.len()) { fail Refused { why: .Malformed(at) } }
+    }
+    let end = code.insts.len()
+    if end == 0 || written.contains(false) || unread { fail Refused { why: .Malformed(end) } }
+    for v in code.fours { if v >= written.len() { fail Refused { why: .Malformed(end) } } }
+    let grouped: Vec<u64> = []
+    for g in code.groups() { for v in g {
+        if v >= written.len() || grouped.contains(v) || code.classes[v] != .Word { fail Refused { why: .Malformed(end) } }
+        grouped.push(v)
+    } }
+    for (v, _) in code.pins { if v >= written.len() || code.classes[v] != .Word { fail Refused { why: .Malformed(end) } } }
+    for v in code.live_out { if v >= written.len() || code.classes[v] != .Word { fail Refused { why: .Malformed(end) } } }
+}

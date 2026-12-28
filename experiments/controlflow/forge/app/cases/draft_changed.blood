@@ -1,0 +1,14 @@
+namespace app
+
+// refused: sealed_field_write: program
+/// The same with a draft that is real.
+test "another package changes the code of a draft" {
+    let t = flow.Typed.new()
+    let start = t.block("start", [])
+    let y = t.step(start, .LongSetting(0x148))
+    let _ = t.step(start, .Store { at: y, values: [t.step(start, .Setting(0x150))] })
+    let draft = flow.emit(t)?
+    let bad = flow.Program { blocks: [flow.Block { insts: [flow.Inst { op: .Exit, args: [] }] }] }
+    draft.program = bad.clone() // here
+    assert draft.program != bad
+}

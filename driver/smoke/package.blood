@@ -1,0 +1,7 @@
+Package {
+    name: "smoke"
+    entry: "smoke.main"
+    // Only the link stub made by check.sh has this symbol, next to the 14 of ../cuda.
+    ffi: Ffi { symbols: ["k80_fake_driver"] }
+    deps: [Dep { name: "cuda", source: .Path { path: "../cuda" }, allow_ffi: true }]
+}

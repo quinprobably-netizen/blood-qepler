@@ -1,0 +1,24 @@
+namespace swapbind
+
+// The one request that the reviews of the kernel, its image and this path are about. Nothing in it is up to the caller
+// but the die, and the words. `run` takes the others.
+
+/// Two blocks, so the second one has another block index than zero.
+pub const CANONICAL_BLOCKS: u64 = 2
+pub const SWAP_MASK: u64 = 33
+/// swap.cubin in experiments/swap/reference/reference.sha256: ce33dbc5b8fb3e6afccfcc9379b1c2bf40d5b600817350b7db8d8b9d88542226.
+pub const SWAP_IMAGE_BYTES: u64 = 2216
+priv const SWAP_IMAGE_SHA256: [u8; 32] = [
+    0xce, 0x33, 0xdb, 0xc5, 0xb8, 0xfb, 0x3e, 0x6a, 0xfc, 0xcf, 0xcc, 0x93, 0x79, 0xb1, 0xc2, 0xbf,
+    0x40, 0xd5, 0xb6, 0x00, 0x81, 0x73, 0x50, 0xb7, 0xdb, 0x8d, 0x8b, 0x9d, 0x88, 0x54, 0x22, 0x26,
+]
+
+/// What the frozen manifest says about swap.cubin.
+pub fn swap_manifest() -> swap_launch.Manifest {
+    swap_launch.Manifest { entry: "swap", bytes: SWAP_IMAGE_BYTES, sha256: SWAP_IMAGE_SHA256 }
+}
+
+/// out[i] = in[i ^ 33] with the frozen swap.cubin, on exactly two blocks of 64 lanes.
+pub fn run_canonical(ordinal: i32, move image: Vec<u8>, move input: Vec<u8>) -> Vec<u8> needs { cuda.Api, Api, Caller } fails { Fault } {
+    run(Request { ordinal, image: move image, manifest: swap_manifest(), mask: SWAP_MASK, blocks: CANONICAL_BLOCKS, input: move input })?
+}

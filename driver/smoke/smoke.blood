@@ -1,0 +1,159 @@
+/// One pointwise request through the `cuda` binding, for the fake library in ../fake only. It
+/// releases what it took and prints no result after a fault. Ownership, guards, quarantine and the
+/// manifest check belong to runtime/.
+namespace smoke
+
+/// The fake library exports this symbol and NVIDIA's driver does not. The loader binds it before anything
+/// runs. That lock stops accidents, not somebody who means to.
+priv extern service Lock {
+    fn fake() -> i32 = "k80_fake_driver"
+}
+
+const SCALE: f32 = 0.5
+
+/// The smoke test's own finding, next to the binding's codes.
+const WRONG_VALUE: i32 = -2
+
+/// `smoke IMAGE ENTRY N` prints N results as FP32 bit patterns. `smoke widths` makes calls that fail
+/// on purpose, with values that only survive at full width.
+pub fn main() -> u8 {
+    provide { std.sys.Host, cuda.Api, Lock } {
+        if Lock.fake() != 1 { return 4 }
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "widths" { return widths() }
+        if args.len() != 3 { return 2 }
+        let n = std.num.parse_u64(args[2]) catch { std.Malformed { .. } | std.Overflow { .. } => return 2 }
+        let image = std.sys.Fs.read(args[0]) catch { std.sys.IoError { .. } => return 2 }
+        let ys = request(image.view_of(), args[1], n) catch {
+            cuda.Refused { code } => {
+                std.sys.Stdio.eprintln("fault $code")
+                return 3
+            }
+        }
+        let text = std.bytes.Bytes.new()
+        for i in 0..n {
+            let y = ys[4 * i].to_u64()
+                | (ys[4 * i + 1].to_u64() << 8)
+                | (ys[4 * i + 2].to_u64() << 16)
+                | (ys[4 * i + 3].to_u64() << 24)
+            text.push_u64(y)
+            text.push_byte('\n')
+        }
+        std.sys.Stdio.write_out(text.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    }
+    0
+}
+
+/// The first fault wins. A later one is only reported.
+priv fn close(
+    move result: Result<Vec<u8>, cuda.Refused>,
+    move closed: Result<(), cuda.Refused>
+) -> Vec<u8> needs { std.sys.Stdio } fails { cuda.Refused } {
+    match move result {
+        .Err(first) => {
+            if closed is .Err(later) { std.sys.Stdio.eprintln("cleanup ${later.code}") }
+            fail first
+        }
+        .Ok(ys) => {
+            match move closed {
+                .Err(late) => fail late
+                .Ok(_) => ys
+            }
+        }
+    }
+}
+
+priv fn some(handle: u64) -> u64 fails { cuda.Refused } {
+    if handle == 0 { fail cuda.Refused { code: WRONG_VALUE } }
+    handle
+}
+
+priv fn request(image: [u8], name: str, n: u64) -> Vec<u8> needs { cuda.Api, std.sys.Stdio } fails { cuda.Refused } {
+    cuda.init()?
+    let device = cuda.device(0)?
+    let major = if device < 0 { -1 } else { cuda.attribute(device, cuda.COMPUTE_CAPABILITY_MAJOR)? }
+    let minor = if major != 3 { -1 } else { cuda.attribute(device, cuda.COMPUTE_CAPABILITY_MINOR)? }
+    let limit = if minor != 7 { -1 } else { cuda.attribute(device, cuda.MAX_BLOCK_DIM_X)? }
+    if limit < n.to_i32() { fail cuda.Refused { code: WRONG_VALUE } }
+    let context = some(cuda.create_context(device, 0)?)?
+    let result = try in_context(image, name, n)
+    close(move result, try cuda.destroy_context(context))?
+}
+
+priv fn in_context(image: [u8], name: str, n: u64) -> Vec<u8> needs { cuda.Api, std.sys.Stdio } fails { cuda.Refused } {
+    let module = some(cuda.load_module(image)?)?
+    let result = try in_module(module, name, n)
+    close(move result, try cuda.unload_module(module))?
+}
+
+priv fn in_module(module: u64, name: str, n: u64) -> Vec<u8> needs { cuda.Api, std.sys.Stdio } fails { cuda.Refused } {
+    let function = some(cuda.find_function(module, name)?)?
+    let owned: Vec<u64> = []
+    let result = try transfer(function, n, mut owned)
+    while (try owned.pop()).ok() is .Some(address) {
+        result = try close(move result, try cuda.free(address))
+    }
+    match move result {
+        .Ok(ys) => ys
+        .Err(first) => fail first
+    }
+}
+
+priv fn buffer(bytes: u64, mut owned: Vec<u64>) -> u64 needs { cuda.Api } fails { cuda.Refused } {
+    let address = some(cuda.alloc(bytes)?)?
+    owned.push(address)
+    address
+}
+
+priv fn transfer(function: u64, n: u64, mut owned: Vec<u64>) -> Vec<u8> needs { cuda.Api } fails { cuda.Refused } {
+    let q: Vec<u8> = [((0xfd + 37 * i) % 256).to_u8() for i in 0..n]
+    let x = std.bytes.Bytes.new()
+    for i in 0..n { x.push_u32_le((2.0 - 0.25 * (i % 32).to_f32()).to_bits()) }
+    let q_at = buffer(n, mut owned)?
+    let x_at = buffer(4 * n, mut owned)?
+    let out_at = buffer(4 * n, mut owned)?
+    cuda.copy_in(q_at, q.view_of())?
+    cuda.copy_in(x_at, x.view_of())?
+    cuda.launch_pointwise(function, [1, 1, 1], [n.to_u32(), 1, 1], q_at, SCALE, x_at, out_at)?
+    cuda.synchronize()?
+    let ys: Vec<u8> = Vec.filled(4 * n, 0u8)
+    cuda.copy_out(mut ys, out_at)?
+    let back: Vec<u8> = Vec.filled(n, 0u8)
+    cuda.copy_out(mut back, q_at)?
+    if back != q { fail cuda.Refused { code: WRONG_VALUE } }
+    ys
+}
+
+/// Raw calls, so that arguments can be wrong. The fake checks every size against its allocations
+/// before it touches memory.
+priv fn widths() -> u8 needs { cuda.Api, std.sys.Stdio } {
+    let big = std.ffi.CSize.from_u64(0x100000004)
+    let context: u64 = 0
+    let device: i32 = -1
+    let huge: u64 = 0
+    let at: u64 = 0
+    let four: Vec<u8> = Vec.filled(4, 0u8)
+    let five: Vec<u8> = Vec.filled(5, 0u8)
+    let codes: Vec<i32> = [
+        cuda.Api.init(0x80000001),
+        cuda.Api.init(0),
+        cuda.Api.device(mut device, -5),
+        cuda.Api.device(mut device, 0),
+        cuda.Api.create_context(mut context, 0x80000004, device),
+        cuda.Api.create_context(mut context, 4, device),
+        cuda.Api.alloc(mut huge, big),
+        cuda.Api.alloc(mut at, std.ffi.CSize.from_u64(4)),
+        cuda.Api.copy_in(at, five.view_of()),
+        cuda.Api.copy_out(mut four, at, big),
+        cuda.Api.launch_pointwise(0xf00000000000000f, 2, 3, 4, 5, 6, 0x80000007, 11, -0.125, 12, 13),
+        cuda.Api.free(at),
+        cuda.Api.destroy_context(context)
+    ]
+    let text = std.bytes.Bytes.new()
+    for code in codes {
+        text.push_i64(code.to_i64())
+        text.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(text.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}

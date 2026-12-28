@@ -1,0 +1,256 @@
+namespace flow
+
+// Where an address comes from is not always how it is written. These are relatives of N1a to N2 in attack_tests.blood:
+// other ways to an address, or to a block, that a proof took for something else. The third version proved the wrong programs in
+// here, except where a test says so.
+
+const FIVE_VALUES: str = "$FOUR_VALUES; MOV R10, c[0x0][0x160]"
+
+/// The first block hands over an address: `kept` on one way, and what the launch has as a plain number on the other. The
+/// second one stores by way of `to`, or of what it was handed, and then loads by way of the other one of the two.
+priv fn either_address(stores_there: bool) -> Typed {
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let next = t.block("next", [.Long])
+    t.never_written(.Setting(0x140))
+    let kept = t.step(start, .LongSetting(0x140))
+    let other_one = t.step(start, .LongSetting(0x148))
+    let y = t.step(start, .LongSetting(0x150))
+    let n = t.step(start, .Setting(0x158))
+    let number_there = t.step(start, .Widen { of: t.step(start, .Setting(0x160)), signed: false })
+    let on = test_with(mut t, start, .Eq, false, n, 0)
+    t.finish(start, .Branch { on, yes: .Next { block: next, args: [if stores_there { other_one } else { kept }] }, no: .Next { block: next, args: [number_there] } })
+    let p = t.param(next, 0)
+    let _ = t.step(next, .Store { at: if stores_there { p } else { other_one }, values: [n] })
+    let x = t.step(next, .Load { at: if stores_there { kept } else { p }, words: 1, as: .Word, when: .None })
+    let _ = t.step(next, .Store { at: y, values: [x] })
+    t
+}
+
+priv fn either_address_code(low: u64, last: str) -> Vec<str> {
+    ["$FIVE_VALUES; ISETP.EQ.U32.AND P0, PT, R8, RZ, PT; @P0 BRA 0x2", "MOV R$low, R10; MOV R${low + 1}, RZ", "$last; ST.E [R6], R9; EXIT"]
+}
+
+priv fn either_address_places(low: u64) -> Vec<Place> { [Place { at: .Some(0), homes: [] }, Place { at: .Some(2), homes: [.Two { low, high: low + 1 }] }] }
+
+test "a load that nobody writes to on one way and anybody on the other" {
+    let t = either_address(false)
+    // The way with the number leads to where the program has just stored. The load may not come first.
+    assert code_answer(either_address_code(2, "LD.E R9, [R2]; ST.E [R4], R8"), t, either_address_places(2))? == "Why.OtherEffect { block: 1, step: 1 }"
+    assert code_answer(either_address_code(2, "ST.E [R4], R8; LDG.E.P R9, [R2]; TEXDEPBAR 0x0"), t, either_address_places(2))? == "Why.MayBeWritten { block: 1, at: 13 }"
+    let done = prove(read_code(either_address_code(2, "ST.E [R4], R8; LD.E R9, [R2]"))?, t, either_address_places(2))?
+    assert done.assumes.is_empty()
+    let w = empty_world(0)
+    for (at, x) in [(0x140u64, 0x1000u64), (0x148, 0x2000), (0x150, 0x3000)] { put_long(mut w, at, x) }
+    w.bank.insert(0x158, 99)
+    w.bank.insert(0x160, 0x2000)
+    w.global.insert(0x2000, 42)
+    run(t, Launch { blocks: 1, lanes: 32 }, mut w, 50)?
+    assert w.stores.get_cloned(0x3000) == .Some(99)
+}
+
+test "a store that has its own address on one way and any number on the other" {
+    let t = either_address(true)
+    assert code_answer(either_address_code(4, "LD.E R9, [R2]; ST.E [R4], R8"), t, either_address_places(4))? == "Why.Typed { 0: 9 }"
+    assert own_answer(t) == "Why.Typed { 0: 9 }"
+    let found = areas(t)[t.param(1, 0)]
+    assert found == [.Setting(0x148), .Unclear]
+}
+
+test "half a pointer is no number, whatever is made of it" {
+    // Behind a pick, a field, a load, a shuffle and a block parameter. The word itself is refused, so none of them
+    // has to be followed.
+    for half in [0x140u64, 0x144, 0x148, 0x14c, 0x170, 0x174] { for how in 0..4 {
+        let t = copied(1, .None)
+        t.never_written(.Setting(0x170))
+        let x = t.step(0, .Setting(half))
+        let zero = t.step(0, .Number(0))
+        let y = match how {
+            0 => t.step(0, .Pick { on: test_with(mut t, 0, .Eq, false, zero, 0), a: x, b: zero }),
+            1 => t.step(0, .Field { of: x, at: 3, size: 29 }),
+            2 => t.step(0, .Load { at: t.step(0, .AddLong { a: t.step(0, .LongSetting(0x140)), b: t.step(0, .Widen { of: x, signed: false }), factor: 4 }), words: 1, as: .Word, when: .None }),
+            _ => x,
+        }
+        let next = t.block("next", [.Word])
+        t.finish(0, .Go(.Next { block: next, args: [y] }))
+        let at = t.step(next, .AddLong { a: t.step(next, .LongSetting(0x148)), b: t.step(next, .Widen { of: t.param(next, 0), signed: true }), factor: 1 })
+        let _ = t.step(next, .Store { at, values: [zero] })
+        assert (try check_typed(t)) is .Err(Refused { why }) && why == .Typed(4)
+    } }
+    // The words beside them are numbers like any other.
+    for word in [0x13cu64, 0x150, 0x16c, 0x178] {
+        let t = copied(1, .None)
+        t.never_written(.Setting(0x170))
+        let _ = t.step(0, .Setting(word))
+        check_typed(t)?
+    }
+    // Nothing takes an address apart, and nothing puts one into memory, so there is no other way to its words.
+    let t = Typed.new()
+    let b = t.block("all", [])
+    let p = t.step(b, .LongSetting(0x140))
+    let n = t.step(b, .Number(8))
+    let zero = t.step(b, .Number(0))
+    for act in [Act.Add(p, n), .Minus(n, p), .Scaled { of: p, factor: 1, plus: n }, .Product(p, n), .Field { of: p, at: 0, size: 32 }, .Insert { from: p, at: 0, size: 8, over: n }, .ShiftBy(p, n),
+        .Widen { of: p, signed: false }, .Test { rel: .Lt, signed: false, a: p, b: p }, .Pick { on: t.step(b, .Known(true)), a: p, b: p }, .Fp { f: .FromS32, of: [p] },
+        .Store { at: p, values: [p] }, .SharedStore { at: zero, plus: 0, values: [p] }, .SharedLoad { at: p, plus: 0, words: 1, as: .Word }, .Lookup { of: p, index: zero }, .Above { of: p, by: 1 }] {
+        let t = t.clone()
+        let _ = t.step(b, act)
+        assert (try check_typed(t)).is_err()
+    }
+}
+
+test "the sum of two addresses, or a multiple of one, is unclear on every way" {
+    let t = Typed.new()
+    let b = t.block("all", [])
+    let p = t.step(b, .LongSetting(0x140))
+    let q = t.step(b, .LongSetting(0x148))
+    let n = t.step(b, .Widen { of: t.step(b, .Setting(0x150)), signed: false })
+    let p_n = t.step(b, .AddLong { a: p, b: n, factor: 8 })
+    let n_p = t.step(b, .AddLong { a: n, b: p, factor: 1 })
+    let twice = t.step(b, .AddLong { a: n, b: p, factor: 2 })
+    let both_of = t.step(b, .AddLong { a: p, b: q, factor: 1 })
+    let less = t.step(b, .AddLong { a: both_of, b: p, factor: 0xffffffffffffffff })
+    let found = areas(t)
+    assert found[p_n] == [.Setting(0x140)] && found[n_p] == [.Setting(0x140)] && found[n].is_empty()
+    assert found[twice] == [.Unclear] && found[both_of] == [.Unclear] && found[less] == [.Unclear]
+}
+
+test "a typed program that was changed by hand is only as good as what it says" {
+    // Other packages can write to the regions and types. Each value has one step, with the type that this step gives.
+    let t = counting()
+    check_typed(t)?
+    let bad: Vec<Typed> = []
+    // A word that is a whole address, a value without a step, the same step twice, a parameter of two blocks.
+    let x = t.clone()
+    x.regions[0].steps[0].act = .LongSetting(0x140)
+    bad.push(x)
+    let x = t.clone()
+    x.regions[0].steps = x.regions[0].steps.slice(1, 3)
+    bad.push(x)
+    let x = t.clone()
+    let again = x.regions[0].steps[0].clone()
+    x.regions[0].steps.push(again)
+    bad.push(x)
+    let x = t.clone()
+    x.regions[2].params = [x.regions[1].params[0]]
+    bad.push(x)
+    // A load of four words where there was one, a number that no value has, and one type more.
+    let x = t.clone()
+    x.regions[0].steps[0].act = .Load { at: x.regions[0].steps[1].first, words: 4, as: .Word, when: .None }
+    bad.push(x)
+    let x = t.clone()
+    x.regions[1].params[1] = 999
+    bad.push(x)
+    let x = t.clone()
+    x.types.push(.Word)
+    bad.push(x)
+    for x in bad { assert (try check_typed(x)).is_err() }
+}
+
+// A part of a program, and what the code around it does. Parameters: two addresses and a word. The part stores the
+// word by way of the second address and loads by way of the first, where nobody writes.
+
+priv fn part_with_two_addresses() -> Typed {
+    let t = Typed.new()
+    let before = t.block("before", [.Long, .Long, .Word])
+    let body = t.block("body", [])
+    let after = t.block("after", [.Word])
+    t.never_written(.Param(t.param(before, 0)))
+    t.finish(before, .Go(.Next { block: body, args: [] }))
+    let _ = t.step(body, .Store { at: t.param(before, 1), values: [t.param(before, 2)] })
+    let x = t.step(body, .Load { at: t.param(before, 0), words: 1, as: .Word, when: .None })
+    t.finish(body, .Go(.Next { block: after, args: [x] }))
+    t.finish(after, .Outside)
+    t
+}
+
+priv fn around(front: str, behind: str) -> str fails { Refused } {
+    let places: Vec<Place> = [
+        Place { at: .None, homes: [.Two { low: 2, high: 3 }, .Two { low: 4, high: 5 }, .Reg(6)] },
+        Place { at: .Some(1), homes: [] },
+        Place { at: .Some(2), homes: [.Reg(7)] },
+    ]
+    code_answer([front.clone(), "LD.E R7, [R2]; ST.E [R4], R6", behind.clone()], part_with_two_addresses(), places)?
+}
+
+test "code around a part that stores where the part says nobody does, or hands over one address twice" {
+    assert around(THREE_VALUES, "ST.E [R4], R7; EXIT")? == "proven"
+    let one_address = "MOV R2, c[0x0][0x140]; MOV R3, c[0x0][0x144]; MOV R6, c[0x0][0x150]"
+    let handed = "Why.MayBeWritten { block: 0, at: 0 }"
+    // Both addresses are the same, the second one is a bit further on, or both are one that was loaded.
+    assert around("$one_address; MOV R4, R2; MOV R5, R3", "EXIT")? == handed
+    assert around("$one_address; IADD32I R4.CC, R2, 0x10; IADD.X R5, R3, RZ", "EXIT")? == handed
+    assert around("$one_address; LDG.E.64.P R2, [R2]; TEXDEPBAR 0x0; MOV R4, R2; MOV R5, R3", "EXIT")? == handed
+    // The word is made from the first address.
+    assert around(THREE_VALUES.replace("MOV R6, c[0x0][0x150]", "IADD R6, R2, R4"), "EXIT")? == handed
+    // The code in front stores there, or the code behind.
+    assert around("$THREE_VALUES; ST.E [R2], R6", "EXIT")? == "Why.MayBeWritten { block: 0, at: 5 }"
+    assert around(THREE_VALUES, "MOV R8, c[0x0][0x140]; MOV R9, c[0x0][0x144]; ST.E [R8+0x80], R7; EXIT")? == "Why.MayBeWritten { block: 0, at: 9 }"
+    // Two addresses that were loaded one after the other may be the same, and nothing here sees that.
+    assert around("$THREE_VALUES; LDG.E.64.P R8, [R4]; LDG.E.64.P R2, [R2]; TEXDEPBAR 0x0; MOV R4, R8; MOV R5, R9", "EXIT")? == "proven"
+}
+
+test "code behind a part that comes back into the middle of it" {
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let body = t.block("body", [])
+    let after = t.block("after", [])
+    let y = t.step(start, .LongSetting(0x148))
+    let n = t.step(start, .Setting(0x150))
+    t.finish(start, .Go(.Next { block: body, args: [] }))
+    let _ = t.step(body, .Store { at: y, values: [n] })
+    t.finish(body, .Go(.Next { block: after, args: [] }))
+    t.finish(after, .Outside)
+    let set = "$Y_AND_VALUE; ISETP.EQ.U32.AND P0, PT, R6, RZ, PT"
+    // The second time the body stores another word.
+    assert code_answer([set.clone(), "ST.E [R4], R6", "IADD32I R6, R6, 0x1; ISETP.LT.U32.AND P0, PT, R6, 0x4, PT; @P0 BRA 0x1", "EXIT"], t, in_order(3, []))? == "Why.OtherShape { 0: 0 }"
+    assert code_answer([set, "ST.E [R4], R6", "IADD32I R6, R6, 0x1; ISETP.LT.U32.AND P0, PT, R6, 0x4, PT; @P0 BRA 0x2", "EXIT"], t, in_order(3, []))? == "proven"
+}
+
+// More of T1a to T2: predicates that are false for every lane, wherever the load stands.
+
+/// `front` is the code of two blocks before a part that has no load.
+priv fn guarded_front(first: str, second: str) -> str fails { Refused } {
+    let t = Typed.new()
+    let before = t.block("before", [.Long, .Word])
+    let body = t.block("body", [])
+    let after = t.block("after", [])
+    t.finish(before, .Go(.Next { block: body, args: [] }))
+    let _ = t.step(body, .Store { at: t.param(before, 0), values: [t.param(before, 1)] })
+    t.finish(body, .Go(.Next { block: after, args: [] }))
+    t.finish(after, .Outside)
+    let places: Vec<Place> = [Place { at: .None, homes: [.Two { low: 4, high: 5 }, .Reg(6)] }, Place { at: .Some(2), homes: [] }, Place { at: .Some(3), homes: [] }]
+    code_answer(["$TWO_ADDRESSES; MOV R6, RZ; S2R R0, SR_TID.X; $first", second.clone(), "ST.E [R4], R6", "EXIT"], t, places)?
+}
+
+test "no lane ever does this load, and the code in front knows" {
+    let loads = "LDG.E.P R6, [R2]; @P1 LDG.E.P RZ, [R2]; TEXDEPBAR 0x1"
+    let is_zero = "ISETP.EQ.U32.AND P1, PT, R0, RZ, PT"
+    assert guarded_front(is_zero, loads)? == "proven"
+    // Set one block earlier, on both ways, below the smallest number with and without a sign, above the largest, and
+    // three conditions of which the first and the last deny each other.
+    for never in [
+        "PSETP.AND.AND P1, PT, !PT, PT, PT",
+        "PSETP.AND.AND P1, PT, !PT, PT, PT; ISETP.EQ.U32.AND P0, PT, R0, RZ, PT; @P0 BRA 0x1",
+        "ISETP.LT.U32.AND P1, PT, R0, RZ, PT",
+        "IADD32I R8, RZ, -0x80000000; ISETP.GT.AND P1, PT, R8, R0, PT",
+        "IADD32I R8, RZ, -0x1; ISETP.GT.U32.AND P1, PT, R0, R8, PT",
+        "$is_zero; ISETP.EQ.U32.AND P2, PT, R4, RZ, P1; ISETP.NE.U32.AND P1, PT, R0, RZ, P2",
+    ] { assert guarded_front(never, loads)?.starts_with("Why.Unmodelled") }
+    // Only lanes for which it is false come here, and only lanes for which it is true.
+    assert guarded_front("$is_zero; @P1 BRA 0x2", loads)? == "Why.Unmodelled { 0: 9 }"
+    assert guarded_front("$is_zero; @!P1 BRA 0x2", loads)? == "proven"
+    assert guarded_front("$is_zero; @P1 EXIT", loads)? == "Why.Unmodelled { 0: 9 }"
+    // False the first time round and not known after that.
+    assert guarded_front("PSETP.AND.AND P1, PT, !PT, PT, PT; MOV R8, RZ", "$loads; $is_zero; IADD32I R8, R8, 0x1; ISETP.LT.U32.AND P0, PT, R8, 0x4, PT; @P0 BRA 0x1")? == "proven"
+    // Without a typed program at all.
+    assert verdict(["$TWO_ADDRESSES; PSETP.AND.AND P1, PT, !PT, PT, PT", "$loads; EXIT"])? == .Some(.Unmodelled(6))
+}
+
+test "no lane ever does this load, and only the comparison knows" {
+    // Two loads from where nobody writes find the same word. The walk through the code doesn't know that nobody does.
+    let code = "$TWO_ADDRESSES; LDG.E.P R6, [R2]; LDG.E.P R7, [R2]; TEXDEPBAR 0x0; ISETP.NE.U32.AND P1, PT, R6, R7, PT; @P1 LDG.E.P RZ, [R2]; TEXDEPBAR 0x0; ST.E [R4], R6; EXIT"
+    assert code_answer([code.clone()], copied(1, .Some(false)), in_order(1, []))? == "Why.Unmodelled { 0: 8 }"
+    assert code_answer([code.clone()], copied(1, .None), in_order(1, []))? == "Why.OtherLoad { block: 0, at: 8 }"
+    check_never(walk(read_code([code])?))?
+}

@@ -1,0 +1,192 @@
+namespace sm37
+
+// Expected words are copied from evidence/sm37/dequant.sass, in issue order without the
+// three control words. EXIT and the padding after it carry no operands.
+const DEQUANT_WORDS: [u64; 15] = [
+    0x64c03c00089c0006, 0x86400000109c001e, 0x74000000021fc022, 0x60840000281c1c0a,
+    0x60804000289ffc0e, 0x60c408002a1c1c12, 0xc1800000001c0808, 0x921020002a9c1c16,
+    0xc4800000001c1010, 0x60c408002b1c1c1a, 0x921020002b9c1c1e, 0xe5c00000011c9802,
+    0x63400000291c0002, 0xe3400000021c0002, 0xe4800000001c1800,
+]
+
+priv fn kernel_of(input: ByteInput, last: Step) -> Program {
+    Program { symbol: "kernel", input, steps: [.ScaleF32, last] }
+}
+
+priv fn operand(i: Inst, field: u64) -> Operand {
+    if field == 0 { i.d } else if field == 1 { i.a } else if field == 2 { i.b } else { i.c }
+}
+
+priv fn with_operand(i: Inst, field: u64, o: Operand) -> Inst {
+    if field == 0 { Inst { d: o, ..i } } else if field == 1 { Inst { a: o, ..i } } else if field == 2 { Inst { b: o, ..i } } else { Inst { c: o, ..i } }
+}
+
+priv fn role_refused(i: Inst) -> bool {
+    check_roles(i) catch { Unsupported { .. } => return true }
+    false
+}
+
+priv fn pack_refused(i: Inst) -> bool {
+    let _ = pack(i) catch { Unsupported { .. } => return true }
+    false
+}
+
+priv fn graph_refused(g: Vec<Inst>, p: Program) -> bool {
+    let _ = assemble(g.view_of(), p) catch { Unsupported { .. } => return true }
+    false
+}
+
+test "operand roles" {
+    let g = lower(kernel_of(.Signed, .MulF32))?
+    assert g.len() == 15
+    for i in 0..15 {
+        check_roles(g[i])?
+        assert pack(g[i])? == DEQUANT_WORDS[i]
+    }
+
+    let bad: Vec<Operand> = [
+        .Reg(9), .Reg(255), .Reg(256), .Reg(0xffffffffffffffff),
+        .Const(0x40), .Const(0x142), .Const(0x160), .Const(0x10144),
+        .Imm(4), .Imm(8), .Absent,
+    ]
+    let tried: u64 = 0
+    for i in 0..15 {
+        for field in 0..4 {
+            for o in bad {
+                if operand(g[i], field) == o { continue }
+                let changed = with_operand(g[i], field, o)
+                assert role_refused(changed)
+                let whole = g.clone()
+                whole[i] = changed
+                assert graph_refused(whole, kernel_of(.Signed, .MulF32))
+                tried += 1
+            }
+        }
+    }
+    // 15 × 4 × 11 less 21 absent operands, one RZ source and one literal four.
+    assert tried == 637
+
+    // R0 to R8 are the general registers. Every destination takes any of them at this layer.
+    for i in 0..15 {
+        for n in 0..9 { assert !role_refused(with_operand(g[i], 0, .Reg(n))) }
+    }
+    // Values that do not fit their field never reach a neighboring bit.
+    assert pack_refused(with_operand(g[0], 0, .Reg(256)))
+    assert pack_refused(with_operand(g[3], 1, .Reg(256)))
+    assert pack_refused(with_operand(g[13], 2, .Reg(256)))
+    assert pack_refused(with_operand(g[3], 2, .Const(0x142)))
+    assert pack_refused(with_operand(g[3], 2, .Const(0x10000)))
+    assert pack_refused(with_operand(g[2], 2, .Imm(0x100000000)))
+}
+
+test "imad carry register" {
+    let g = lower(kernel_of(.Signed, .MulF32))?
+    for at in [7u64, 10] {
+        assert g[at].c == Operand.Reg(8)
+        let original = pack(g[at])?
+        assert original == DEQUANT_WORDS[at]
+        assert (original >> 42) & 0xff == 8
+        let nine = with_operand(g[at], 3, .Reg(9))
+        assert (pack(nine)? ^ original) == (8 ^ 9) << 42
+        assert role_refused(nine)
+        assert pack_refused(with_operand(g[at], 3, .Reg(256)))
+        // R7 is a legal register, so only the schedule can refuse it.
+        let seven = with_operand(g[at], 3, .Reg(7))
+        assert !role_refused(seven)
+        let whole = g.clone()
+        whole[at] = seven
+        assert graph_refused(whole, kernel_of(.Signed, .MulF32))
+    }
+}
+
+test "fixed schedule" {
+    let p = kernel_of(.Signed, .MulF32)
+    let g = lower(p)?
+    assert !graph_refused(g, p)
+    assert !graph_refused(lower(kernel_of(.Unsigned, .AddF32))?, kernel_of(.Unsigned, .AddF32))
+
+    // Every other legal register in every register operand.
+    let tried: u64 = 0
+    for i in 0..15 {
+        for field in 0..4 {
+            let .Reg(was) = operand(g[i], field) else { continue }
+            if was == 255 { continue }
+            for n in 0..9 {
+                if n == was { continue }
+                let whole = g.clone()
+                whole[i] = with_operand(g[i], field, .Reg(n))
+                assert !role_refused(whole[i])
+                assert graph_refused(whole, p)
+                tried += 1
+            }
+        }
+    }
+    // 29 general register operands with eight other choices each.
+    assert tried == 232
+
+    // Neighbors exchanged, one dropped, one repeated, nothing at all.
+    for i in 0..14 {
+        let whole = g.clone()
+        whole[i] = g[i + 1]
+        whole[i + 1] = g[i]
+        assert graph_refused(whole, p)
+    }
+    for skip in 0..15 {
+        let shorter: Vec<Inst> = []
+        let longer: Vec<Inst> = []
+        for i in 0..15 {
+            if i != skip { shorter.push(g[i]) }
+            longer.push(g[i])
+            if i == skip { longer.push(g[i]) }
+        }
+        assert graph_refused(shorter, p)
+        assert graph_refused(longer, p)
+    }
+    assert graph_refused([], p)
+
+    // The x and out pointers exchanged. Both offsets are legal for the operation.
+    let crossed = g.clone()
+    crossed[5] = with_operand(g[5], 2, .Const(0x158))
+    crossed[7] = with_operand(g[7], 2, .Const(0x15c))
+    crossed[9] = with_operand(g[9], 2, .Const(0x150))
+    crossed[10] = with_operand(g[10], 2, .Const(0x154))
+    for i in 0..15 { assert !role_refused(crossed[i]) }
+    assert graph_refused(crossed, p)
+
+    // A valid graph for a different operation, and a graph with half of the sign change.
+    assert graph_refused(g, kernel_of(.Unsigned, .MulF32))
+    assert graph_refused(g, kernel_of(.Signed, .AddF32))
+    let half = g.clone()
+    half[6] = lower(kernel_of(.Unsigned, .MulF32))?[6]
+    assert graph_refused(half, p)
+    assert graph_refused(half, kernel_of(.Unsigned, .MulF32))
+}
+
+test "imad field starts empty" {
+    // The register must come from the operand alone, with no bit left in the form.
+    let g = lower(kernel_of(.Signed, .MulF32))?
+    for at in [7u64, 10] {
+        for n in 0..9 { assert (pack(with_operand(g[at], 3, .Reg(n)))? >> 42) & 0xff == n }
+    }
+}
+
+test "reference code section" {
+    // All 24 words of evidence/sm37/dequant.sass, control words and padding included.
+    let want: [u64; 24] = [
+        0x08b010a0b0a010c0, 0x64c03c00089c0006, 0x86400000109c001e, 0x74000000021fc022,
+        0x60840000281c1c0a, 0x60804000289ffc0e, 0x60c408002a1c1c12, 0xc1800000001c0808,
+        0x08a0b0a0fcb010a0, 0x921020002a9c1c16, 0xc4800000001c1010, 0x60c408002b1c1c1a,
+        0x921020002b9c1c1e, 0xe5c00000011c9802, 0x63400000291c0002, 0xe3400000021c0002,
+        0x080000000000bc10, 0xe4800000001c1800, 0x18000000001c003c, 0x12007ffffc1c003c,
+        0x85800000001c3c02, 0x85800000001c3c02, 0x85800000001c3c02, 0x85800000001c3c02,
+    ]
+    let p = kernel_of(.Signed, .MulF32)
+    let code = assemble(lower(p)?.view_of(), p)?
+    assert code.len() == 192
+    let b = code.view_of()
+    for i in 0..24 {
+        let word: u64 = 0
+        for j in 0..8 { word |= b[8 * i + j].to_u64() << (8 * j) }
+        assert word == want[i]
+    }
+}

@@ -1,0 +1,171 @@
+namespace gpuc
+
+// Random typed kernels, evaluated straight from the source and again by the judge from the
+// final words. Two blocks of 64 lanes.
+
+/// Indexes a kernel may use without leaving a 128-element buffer, and its values by type.
+priv struct Pool { small: Vec<u64>, full: Vec<u64>, signed: Vec<u64>, words: Vec<u64>, floats: Vec<u64> }
+
+priv fn choose(from: Vec<u64>, mut state: u64) -> u64 { from[next_random(mut state) % from.len()] }
+
+priv fn random_kernel(mut state: u64) -> Kernel {
+    let k = Kernel {
+        params: [.Buffer(if next_random(mut state) % 2 == 0 { .S8 } else { .U8 }), .Scalar, .Buffer(.F32), .Buffer(.U32), .Buffer(.F32), .Buffer(.U32)],
+        lanes: 64,
+        shared_words: 64,
+        nodes: [.LaneX, .BlockX, .MulAdd { of: 1, by: 64, plus: 0 }, .AsSigned(2), .XorImm { of: 0, imm: 32 }, .XorImm { of: 2, imm: 32 }, .Scalar(1)],
+    }
+    let p = Pool { small: [0, 4], full: [2, 5, 0, 4], signed: [3], words: [0, 2, 4], floats: [] }
+    let stored = false
+    let synced = false
+    k.nodes.push(.Load { buffer: 2, index: choose(p.full, mut state) })
+    p.floats.push(7)
+    for _ in 0..6 + next_random(mut state) % 14 {
+        let at = k.nodes.len()
+        let index = if next_random(mut state) % 3 == 0 { 3 } else { choose(p.full, mut state) }
+        match next_random(mut state) % 10 {
+            0 => {
+                k.nodes.push(.Load { buffer: 0, index: choose(p.full, mut state) })
+                k.nodes.push(.ToF32(at))
+                p.floats.push(at + 1)
+            }
+            1 => {
+                k.nodes.push(.Load { buffer: 2, index })
+                p.floats.push(at)
+            }
+            2 => {
+                k.nodes.push(.Load { buffer: 3, index })
+                p.words.push(at)
+            }
+            3 => {
+                k.nodes.push(.Mul(choose(p.floats, mut state), 6))
+                p.floats.push(at)
+            }
+            4 => {
+                k.nodes.push(.Mul(choose(p.floats, mut state), choose(p.floats, mut state)))
+                p.floats.push(at)
+            }
+            5 => {
+                k.nodes.push(.Add(choose(p.floats, mut state), choose(p.floats, mut state)))
+                p.floats.push(at)
+            }
+            6 => {
+                k.nodes.push(.ShuffleXor1(choose(p.floats, mut state)))
+                p.floats.push(at)
+            }
+            7 => {
+                k.nodes.push(.ShuffleXor1(choose(p.words, mut state)))
+                p.words.push(at)
+            }
+            _ => if !stored {
+                k.nodes.push(.SharedStore { index: choose(p.small, mut state), value: choose(p.words, mut state) })
+                stored = true
+            } else {
+                if !synced { k.nodes.push(.Barrier) }
+                synced = true
+                k.nodes.push(.SharedLoad(choose(p.small, mut state)))
+                p.words.push(k.nodes.len() - 1)
+            },
+        }
+    }
+    k.nodes.push(.Store { buffer: 4, index: 3, value: p.floats[p.floats.len() - 1] })
+    k.nodes.push(.Store { buffer: 5, index: 2, value: p.words[p.words.len() - 1] })
+    k
+}
+
+priv fn random_machine(k: Kernel) -> Machine {
+    let m = machine(64, 2)
+    let at = bank_offsets(k.params)
+    bind_buffer(mut m, at[0], 0x1fffffff0, 1, [(i * 37 + 120) & 255 for i in 0..128])
+    m.bank[at[1] / 4] = bits_of(SCALE)
+    bind_buffer(mut m, at[2], 0x2ffffff80, 4, [bits_of(i.to_f32() * 0.125 - 7.0) for i in 0..128])
+    bind_buffer(mut m, at[3], 0x3ffffff00, 4, [0xa5000000 + 7919 * i for i in 0..128])
+    bind_buffer(mut m, at[4], 0x4fffffe80, 4, Vec.filled(128, EMPTY))
+    bind_buffer(mut m, at[5], 0x5fffffe80, 4, Vec.filled(128, EMPTY))
+    m
+}
+
+/// Run the source itself, one node at a time for every lane.
+priv fn evaluate(k: Kernel, mut m: Machine) {
+    let buffers: [u64; 6] = [0, 9, 1, 2, 3, 4]
+    let v: Vec<Vec<u64>> = []
+    let shared = Vec.filled(128, EMPTY)
+    for n in k.nodes {
+        let out: Vec<u64> = []
+        for t in 0..128 {
+            out.push(match n {
+                .LaneX => t % 64,
+                .BlockX => t / 64,
+                .AsSigned(a) => v[a][t],
+                .XorImm { of, imm } => v[of][t] ^ imm,
+                .MulAdd { of, by, plus } => v[of][t] * by + v[plus][t],
+                .Load { buffer, index } => {
+                    let x = m.regions[buffers[buffer]].cells[v[index][t]]
+                    if k.params[buffer] == .Buffer(.S8) && x > 127 { x + 0xffffff00 } else { x }
+                }
+                .Store { buffer, index, value } => {
+                    m.regions[buffers[buffer]].cells[v[index][t]] = v[value][t]
+                    0
+                }
+                .SharedStore { index, value } => {
+                    shared[t / 64 * 64 + v[index][t]] = v[value][t]
+                    0
+                }
+                .SharedLoad(index) => shared[t / 64 * 64 + v[index][t]],
+                .Barrier | .LoadPlus { .. } | .LeaveFrom { .. } => 0,
+                .ShuffleXor1(a) => v[a][t ^ 1],
+                .Scalar(_) => bits_of(SCALE),
+                .ToF32(a) => {
+                    let x = v[a][t]
+                    bits_of(if x > 255 { -((0x100000000 - x).to_f32()) } else { x.to_f32() })
+                }
+                .Mul(a, b) => bits_of(real(v[a][t]) * real(v[b][t])),
+                .Add(a, b) => bits_of(real(v[a][t]) + real(v[b][t])),
+            })
+        }
+        v.push(move out)
+    }
+}
+
+@derive(Copy, Eq, std.Show)
+priv struct Runs { kernels: u64 = 0, instructions: u64 = 0, tight: u64 = 0, above_live: u64 = 0, gave_up: u64 = 0, reordered: u64 = 0 }
+
+test "random kernels" {
+    let state: u64 = 2026
+    let runs = Runs {}
+    for _ in 0..200 {
+        let k = random_kernel(mut state)
+        let want = random_machine(k)
+        evaluate(k, mut want)
+        let code = lower(k)?
+        runs.kernels += 1
+        runs.instructions += code.insts.len()
+        let n = fewest(code, [1], 200000) catch { Refused { .. } => 0 }
+        if n == 0 { runs.gave_up += 1 } else {
+            runs.tight += 1
+            runs.above_live += n - most_live(code)?
+        }
+        let order = random_legal(edges_before(code), carry_chains(code), code.insts.len(), mut state)
+        let versions: Vec<Code> = [code.clone()]
+        let moved = reorder(code, order)?
+        if order != [i for i in 0..order.len()] { runs.reordered += 1 }
+        versions.push(move moved)
+        for i in 0..versions.len() {
+            let file = limits(if i == 0 && n > 0 { n } else { 60 })
+            let regs = allocate(versions[i], file, 200000)?
+            replay_allocation(versions[i], regs, file)?
+            let slots = place(versions[i], regs)?
+            // The recogniser finds the same order and registers again from the words alone.
+            let words = words_of(slots)?
+            let again = recognise(code, slots_of(words)?)?
+            assert words_of(place(again.code, again.regs)?)? == words
+            for last_first in [false, true] {
+                let m = random_machine(k)
+                run_words(words, mut m, last_first)
+                assert !m.fault
+                for r in 3..5 { assert m.regions[r].cells == want.regions[r].cells }
+            }
+        }
+    }
+    assert runs == Runs { kernels: 200, instructions: 8280, tight: 200, above_live: 24, gave_up: 0, reordered: 200 }
+}

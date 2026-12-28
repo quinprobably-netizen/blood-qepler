@@ -1,0 +1,404 @@
+namespace submission
+
+/// From nothing to the doorbell.
+priv fn launched(mut r: Rehearsal, owner: Owner, wanted: Request) -> Ticket fails { Denied } {
+    let t = r.admit(owner, wanted)?
+    r.fill(t, 7)?
+    r.arm(t)?
+    r.ring(t)?
+    t
+}
+
+priv fn in_flight(mut r: Rehearsal, owner: Owner, blocks: u64) -> Ticket fails { Denied } {
+    launched(mut r, owner, apart(wanted("dequant", 2), blocks))?
+}
+
+/// On to the fence.
+priv fn completed(mut r: Rehearsal, owner: Owner, wanted: Request) -> Ticket fails { Denied } {
+    let t = launched(mut r, owner, wanted)?
+    r.settle()
+    assert r.poll(t)?
+    t
+}
+
+/// The same launch at the same addresses, but in other allocations.
+priv fn apart(r: Request, by: u64) -> Request {
+    let c = r.clone()
+    for (role, b) in r.blocks.all() { c.blocks = with_block(c.blocks, role, Block { backing: b.backing + 100 * by, ..b }) }
+    c
+}
+
+/// In other allocations and at other addresses too.
+priv fn clear_of(r: Request, by: u64) -> Request {
+    let c = apart(r, by)
+    for (role, b) in c.blocks.all() { c.blocks = with_block(c.blocks, role, Block { at: b.at + 0x10000000 * by, ..b }) }
+    c
+}
+
+test "partial fill" {
+    for count in 0u64..9 {
+        let r = Rehearsal.new(Card {})
+        let owner = r.attach(0, 1)?
+        let t = r.admit(owner, wanted("dequant", 2))?
+        assert (try r.host.launch(t)) is .Err(Denied.TooEarly(Phase.Filling))
+        r.fill(t, count)?
+        // There are only seven. Asking for more fills those.
+        if count >= 7 {
+            r.arm(t)?
+            // What was read back stays as it is.
+            assert (try r.fill(t, 7)) is .Err(Denied.TooEarly(Phase.Armed))
+        } else {
+            let missing = r.host.plan_of(t)?.writes[count].role
+            assert (try r.arm(t)).err() == .Some(.NotWritten(missing))
+            // Nothing was handed over, so nothing is lost.
+            r.release(t)?
+            let _ = r.admit(owner, wanted("dequant", 2))?
+        }
+    }
+}
+
+test "read back from elsewhere" {
+    let r = Rehearsal.new(Card {})
+    let owner = r.attach(0, 1)?
+    let t = r.admit(owner, wanted("dequant", 2))?
+    r.fill(t, 7)?
+    let good = r.host.plan_of(t)?.writes.clone()
+    for wrong in 0u64..4 {
+        let asked: u64 = 0
+        let answer = try r.host.arm(t, { b =>
+            let s = b.source(owner)
+            // Only the last block is wrong. The bytes are right every time.
+            if asked == 6 {
+                if wrong == 0 { s.owner = Owner { generation: 2, ..owner } }
+                if wrong == 1 { s.at += 4 }
+                if wrong == 2 { s.backing += 100 }
+            }
+            asked += 1
+            Echo { source: s, bytes: good[asked - 1].bytes.clone() }
+        })
+        // Every block is asked for once, and nothing else.
+        assert asked == 7
+        assert if wrong == 3 { answer is .Ok(_) } else { answer is .Err(Denied.WrongSource) }
+        assert r.host.phase(t)? == (if wrong == 3 { .Armed } else { .Filling })
+    }
+}
+
+test "doorbell replies" {
+    let (r, t) = armed(Card {}, wanted("dequant", 2))?
+    let _ = r.host.launch(t)?
+    // Between the words and the answer the card may already be running.
+    assert (try r.host.launch(t)) is .Err(Denied.TooEarly(Phase.Ringing))
+    assert (try r.poll(t)) is .Err(Denied.TooEarly(Phase.Ringing))
+    assert (try r.release(t)) is .Err(Denied.TooEarly(Phase.Ringing))
+    r.host.rang(t, .NotCalled)?
+    assert r.host.phase(t)? == .Armed
+    let bell = r.host.launch(t)?
+    assert bell.owner == t.owner && bell.at == 0xe100000000 && bell.words == 102
+    r.deliver(bell)
+    r.host.rang(t, .Unknown)?
+    r.settle()
+    // It did run. Nobody may use that.
+    assert r.seen(t)?.word == t.submission
+    let lost = Phase.Quarantined(.DoorbellUnknown)
+    assert (try r.poll(t)).err() == .Some(.TooEarly(lost))
+    assert (try r.release(t)).err() == .Some(.TooEarly(lost))
+    assert (try r.admit(t.owner, apart(wanted("dequant", 2), 1))) is .Err(Denied.Busy)
+}
+
+// A context goes away while its submission is filled or armed, and comes back. The card never heard of the old one, and never will.
+test "lost before the doorbell" {
+    for ready in [false, true] {
+        let r = Rehearsal.new(Card {})
+        let first = r.attach(0, 1)?
+        let t = r.admit(first, wanted("dequant", 2))?
+        r.fill(t, 7)?
+        if ready { r.arm(t)? }
+        let before = r.host.phase(t)?
+        r.host.detach(first)?
+        let second = r.attach(0, 1)?
+        // Not alone, not beside its successor, and not after it.
+        for round in 0u64..3 {
+            assert (try r.arm(t)).err() == .Some(if ready { .TooEarly(.Armed) } else { .Detached })
+            assert (try r.host.launch(t)).err() == .Some(if ready { .Detached } else { .TooEarly(.Filling) })
+            assert (try r.host.rang(t, .Accepted)).err() == .Some(.TooEarly(before))
+            assert (try r.poll(t)).err() == .Some(.TooEarly(before)) && (try r.publish(t)).err() == .Some(.TooEarly(before))
+            assert r.host.phase(t)? == before && quiet(r.engines[0])
+            if round == 0 {
+                // It still holds its memory.
+                assert (try r.admit(second, wanted("dequant", 2))) is .Err(Denied.Held(Role.Code))
+                let _ = in_flight(mut r, second, 1)?
+            }
+            if round == 1 {
+                r.settle()
+                let u = Ticket { owner: second, submission: 2 }
+                assert r.poll(u)? && r.publish(u)?.bytes == expected("dequant", wanted("dequant", 2))
+                r.release(u)?
+            }
+        }
+        // It can be given back, and then belongs to whoever asks.
+        r.release(t)?
+        let v = completed(mut r, second, wanted("unsigned_offset", 2))?
+        assert r.publish(v)?.bytes == expected("unsigned_offset", wanted("unsigned_offset", 2))
+    }
+}
+
+test "late fence" {
+    let r = Rehearsal.new(Card {})
+    let first = r.attach(0, 1)?
+    let t = in_flight(mut r, first, 0)?
+    assert !r.poll(t)?
+    r.host.abandon(t)?
+    r.host.detach(first)?
+    let second = r.attach(0, 1)?
+    // Same die, context and addresses. Only the generation tells them apart.
+    assert second == Owner { generation: 2, ..first }
+    assert (try r.admit(second, wanted("dequant", 2))) is .Err(Denied.Held(Role.Code))
+    let u = in_flight(mut r, second, 1)?
+
+    // Now the first one finishes. Its fence is no use to anybody.
+    while r.engines[0].advance(mut r.memory, r.card, r.known) || r.engines[0].compute(r.memory, r.card) || r.engines[0].settle(mut r.memory) {}
+    let late = r.seen(t)?
+    assert late.word == t.submission && late.source.at == r.seen(u)?.source.at
+    assert (try r.host.poll(u, late)) is .Err(Denied.WrongSource)
+    assert !r.poll(u)? && r.host.phase(u)? == .InFlight
+    assert r.host.phase(t)? == .Quarantined(.Abandoned)
+    assert (try r.poll(t)) is .Err(Denied.TooEarly(_)) && (try r.publish(t)) is .Err(Denied.TooEarly(_))
+    assert (try r.release(t)) is .Err(Denied.TooEarly(_))
+
+    r.settle()
+    assert r.poll(u)?
+    assert r.publish(u)?.bytes == expected("dequant", wanted("dequant", 2))
+    r.release(u)?
+    // The first keeps its memory for good. The second's is free again.
+    assert (try r.admit(second, wanted("dequant", 2))) is .Err(Denied.Held(Role.Code))
+    let _ = r.admit(second, apart(wanted("dequant", 2), 1))?
+}
+
+test "wrong tickets and sources" {
+    let r = Rehearsal.new(Card {})
+    let left = r.attach(0, 1)?
+    let right = r.attach(1, 1)?
+    let a = in_flight(mut r, left, 0)?
+    let b = in_flight(mut r, right, 1)?
+    assert a.submission != b.submission
+    r.settle()
+    let there = r.seen(a)?.source
+    let others = [Owner { die: 1, ..left }, Owner { context: 2, ..left }, Owner { generation: 9, ..left }]
+    for owner in others { assert (try r.host.poll(Ticket { owner, ..a }, r.seen(a)?)) is .Err(Denied.Unknown) }
+    for source in [
+        Source { owner: others[0], ..there }, Source { owner: others[1], ..there }, Source { owner: others[2], ..there },
+        Source { at: there.at + 4, ..there }, Source { backing: there.backing + 1, ..there },
+    ] { assert (try r.host.poll(a, Seen { source, word: a.submission })) is .Err(Denied.WrongSource) }
+    assert (try r.host.poll(Ticket { submission: b.submission, ..a }, r.seen(a)?)) is .Err(Denied.Unknown)
+    // The other die's fence lies at the same address and has arrived too.
+    assert (try r.host.poll(a, r.seen(b)?)) is .Err(Denied.WrongSource)
+    assert r.host.phase(a)? == .InFlight
+    assert r.poll(a)? && r.poll(b)?
+    assert (try r.poll(a)) is .Err(Denied.TooEarly(Phase.Complete))
+
+    let out = r.host.plan_of(a)?.blocks.out
+    let good = r.memory.read(out, 8)
+    let here = out.source(left)
+    for (source, health, why) in [
+        (Source { owner: right, ..here }, Health.Clean, Denied.WrongSource), (Source { at: here.at + 4, ..here }, .Clean, .WrongSource),
+        (Source { backing: here.backing + 1, ..here }, .Clean, .WrongSource), (here, .Unknown, .HealthUnknown),
+        // Somebody else's fault is none of ours.
+        (Source { owner: right, ..here }, .Faulted, .WrongSource),
+    ] { assert (try r.host.publish(a, { _ => Reading { source, bytes: good.clone(), health } })).err() == .Some(why) }
+    for n in [0u64, 4, 7, 9] {
+        assert (try r.host.publish(a, { _ => Reading { source: here, bytes: [0 for _ in 0..n], health: .Clean } })) is .Err(Denied.ShortRead)
+    }
+    assert (try r.release(a)) is .Err(Denied.TooEarly(Phase.Complete))
+    assert r.publish(a)?.ticket == a
+    assert (try r.publish(a)) is .Err(Denied.TooEarly(Phase.Published))
+}
+
+/// What `publish` says when the reading comes from another context, with a fault, and the phase after it.
+priv fn fault_of(other: Owner) -> (Option<Denied>, Phase) fails { Denied } {
+    let r = Rehearsal.new(Card {})
+    let owner = r.attach(0, 1)?
+    let t = completed(mut r, owner, wanted("dequant", 2))?
+    let answer = try r.host.publish(t, { b => Reading { source: b.source(other), bytes: [0 for _ in 0..8], health: .Faulted } })
+    (answer.err(), r.host.phase(t)?)
+}
+
+// Three neighbours of die 0, context 1, generation 1. Each differs in one thing, and its fault is none of ours.
+test "fault of another die" {
+    assert fault_of(Owner { die: 1, context: 1, generation: 1 })? == (.Some(.WrongSource), .Complete)
+}
+
+test "fault of another context" {
+    assert fault_of(Owner { die: 0, context: 2, generation: 1 })? == (.Some(.WrongSource), .Complete)
+}
+
+test "fault of another generation" {
+    assert fault_of(Owner { die: 0, context: 1, generation: 2 })? == (.Some(.WrongSource), .Complete)
+}
+
+// Whatever else is wrong with the reading, a fault of our context ends it. No second try with better news.
+test "fault behind a bad reading" {
+    let zero: u64 = 0
+    for (bytes, at, backing) in [(zero, zero, zero), (4, 0, 0), (8, 0, 0), (9, 0, 0), (8, 4, 0), (8, 0, 1), (0, 4, 1)] {
+        let (r, t) = armed(Card { trap: true }, wanted("dequant", 2))?
+        r.ring(t)?
+        r.settle()
+        assert r.poll(t)?
+        assert (try r.host.publish(t, { b =>
+            let s = b.source(t.owner)
+            Reading { source: Source { at: s.at + at, backing: s.backing + backing, ..s }, bytes: [0 for _ in 0..bytes], health: .Faulted }
+        })) is .Err(Denied.Faulted)
+        let kept = Phase.Quarantined(.Faulted)
+        assert r.host.phase(t)? == kept
+        let retry = try r.host.publish(t, { b => Reading { source: b.source(t.owner), bytes: [0 for _ in 0..8], health: .Clean } })
+        assert retry.err() == .Some(.TooEarly(kept)) && (try r.release(t)).err() == .Some(.TooEarly(kept))
+    }
+}
+
+test "foreign number in the fence" {
+    let (r, t) = armed(Card {}, wanted("dequant", 2))?
+    r.ring(t)?
+    let fence = r.host.plan_of(t)?.blocks.fence.backing
+    r.memory.write(fence, 0, [9, 0, 0, 0])
+    assert (try r.poll(t)) is .Err(Denied.Foreign(9))
+    // Even if ours arrives afterwards.
+    r.settle()
+    assert r.seen(t)?.word == t.submission
+    assert (try r.poll(t)) is .Err(Denied.TooEarly(Phase.Quarantined(Why.ForeignFence(9))))
+}
+
+test "memory of others" {
+    let r = Rehearsal.new(Card {})
+    let left = r.attach(0, 1)?
+    let right = r.attach(1, 1)?
+    let a = in_flight(mut r, left, 0)?
+    // One allocation of the running submission, seen from the other die at another address and in another role.
+    let sly = apart(wanted("dequant", 2), 1)
+    sly.blocks.q = Block { at: 0x4000000000, backing: r.host.plan_of(a)?.blocks.out.backing, ..sly.blocks.q }
+    assert (try r.admit(right, sly)) is .Err(Denied.Held(Role.Q))
+    // The same addresses on another die are other memory.
+    let _ = r.admit(right, apart(wanted("dequant", 2), 1))?
+    assert (try r.admit(left, apart(wanted("dequant", 2), 2))) is .Err(Denied.Busy)
+    r.settle()
+    assert r.poll(a)?
+    let _ = r.publish(a)?
+    // Published is not released. The addresses are still mapped to it.
+    assert (try r.admit(left, apart(wanted("dequant", 2), 2))) is .Err(Denied.Held(Role.Code))
+    r.release(a)?
+    let _ = r.admit(left, wanted("dequant", 2))?
+}
+
+// Two contexts on one die and one on the other, all at the same addresses. Losing one is nothing to the others.
+test "contexts side by side" {
+    let r = Rehearsal.new(Card {})
+    let tickets: Vec<Ticket> = []
+    for (die, context) in [(0u64, 1u64), (0, 2), (1, 1)] {
+        let owner = r.attach(die, context)?
+        tickets.push(in_flight(mut r, owner, tickets.len())?)
+    }
+    r.host.detach(tickets[0].owner)?
+    r.settle()
+    assert r.host.phase(tickets[0])? == .Quarantined(.Detached)
+    for i in 1u64..3 {
+        assert r.poll(tickets[i])? && r.publish(tickets[i])?.bytes == expected("dequant", wanted("dequant", 2))
+        r.release(tickets[i])?
+    }
+}
+
+// One is published and keeps its memory, the next runs beside it.
+test "published and not released" {
+    let r = Rehearsal.new(Card {})
+    let owner = r.attach(0, 1)?
+    let first = wanted("dequant", 2)
+    let t = completed(mut r, owner, first)?
+    assert (try r.admit(owner, clear_of(first, 1))) is .Err(Denied.Busy)
+    let _ = r.publish(t)?
+    let second = clear_of(wanted("unsigned_offset", 2), 1)
+    let u = launched(mut r, owner, second)?
+    // Busy comes first, whatever memory is asked for.
+    assert (try r.admit(owner, first)) is .Err(Denied.Busy) && (try r.admit(owner, second)) is .Err(Denied.Busy)
+    assert (try r.admit(owner, clear_of(first, 2))) is .Err(Denied.Busy)
+    r.release(t)?
+    assert (try r.admit(owner, first)) is .Err(Denied.Busy) && r.host.phase(u)? == .InFlight
+    r.settle()
+    assert r.poll(u)? && r.publish(u)?.bytes == expected("unsigned_offset", second)
+}
+
+// The caller still has the old mapping, at the same address of the same context, and reads output that was right once.
+test "bytes of the allocation before" {
+    let r = Rehearsal.new(Card {})
+    let owner = r.attach(0, 1)?
+    let t = completed(mut r, owner, wanted("dequant", 2))?
+    let old = r.host.plan_of(t)?.blocks.out
+    let stale = r.publish(t)?.bytes
+    r.release(t)?
+    let u = completed(mut r, owner, apart(wanted("unsigned_offset", 2), 1))?
+    assert r.host.plan_of(u)?.blocks.out.at == old.at
+    assert (try r.host.publish(u, { _ => Reading { source: old.source(owner), bytes: stale.clone(), health: .Clean } })) is .Err(Denied.WrongSource)
+    assert r.publish(u)?.bytes == expected("unsigned_offset", wanted("unsigned_offset", 2))
+}
+
+test "contexts and numbers" {
+    let h = Host.new()
+    let a = h.attach(0, 1)?
+    assert (try h.attach(0, 1)) is .Err(Denied.Attached)
+    let b = h.attach(1, 1)?
+    h.detach(a)?
+    assert (try h.detach(a)) is .Err(Denied.Detached)
+    assert (try h.admit(a, wanted("dequant", 2))) is .Err(Denied.Detached)
+    assert h.attach(0, 1)?.generation == 3 && b.generation == 2
+    let bad = wanted("dequant", 2)
+    bad.units = 0
+    assert (try h.admit(b, bad)) is .Err(Denied.Plan(BadPlan.Units))
+    // The last number is used, then no more. None of them comes back.
+    h.submission = std.u32.MAX - 1
+    let t = h.admit(b, wanted("dequant", 2))?
+    assert t.submission == std.u32.MAX && h.plan_of(t)?.writes.len() == 7
+    h.release(t)?
+    // The copies of the inputs are gone, the answers are not.
+    assert h.plan_of(t)?.writes.is_empty() && h.phase(t)? == .Released && (try h.release(t)) is .Err(Denied.TooEarly(Phase.Released))
+    assert (try h.admit(b, wanted("dequant", 2))) is .Err(Denied.Exhausted)
+}
+
+/// A submission brought up to one phase, by the shortest way.
+priv fn brought(to: Phase) -> (Rehearsal, Ticket) fails { Denied } {
+    let r = Rehearsal.new(Card {})
+    let owner = r.attach(0, 1)?
+    let t = r.admit(owner, wanted("dequant", 2))?
+    if to is .Filling { return (r, t) }
+    r.fill(t, 7)?
+    r.arm(t)?
+    if to is .Armed { return (r, t) }
+    if to is .Ringing {
+        r.deliver(r.host.launch(t)?)
+        return (r, t)
+    }
+    r.ring(t)?
+    if to is .InFlight { return (r, t) }
+    r.settle()
+    assert r.poll(t)?
+    if to is .Complete { return (r, t) }
+    let _ = r.publish(t)?
+    (r, t)
+}
+
+// An interruption or a lost context in every phase. Memory the card may know of never becomes free.
+test "giving up" {
+    for (phase, known) in [
+        (Phase.Filling, false), (.Armed, false), (.Ringing, true), (.InFlight, true), (.Complete, true), (.Published, false),
+    ] {
+        for detach in [false, true] {
+            let (r, t) = brought(phase)?
+            assert r.host.phase(t)? == phase
+            if detach { r.host.detach(t.owner)? } else { r.host.abandon(t)? }
+            let why = if detach { Why.Detached } else { Why.Abandoned }
+            assert r.host.phase(t)? == (if known { .Quarantined(why) } else { phase })
+            assert (try r.release(t)).is_ok() == !known
+            // Not even a perfect fence helps now.
+            r.settle()
+            assert (try r.poll(t)).is_err() && (try r.publish(t)).is_err()
+            // A second doubt changes nothing.
+            r.host.abandon(t)?
+            assert r.host.phase(t)? == (if known { .Quarantined(why) } else { .Released })
+        }
+    }
+}

@@ -1,0 +1,45 @@
+namespace swap_launch
+
+// The launch contract of an exchange image, for the process that owns the driver session.
+// It shares no code with the emitter.
+
+/// Part of a known allocation. The caller supplies its actual size and checks who owns it.
+@derive(Copy)
+pub struct Span {
+    pub base: u64
+    pub bytes: u64
+}
+
+/// The arguments are the two base addresses, input first, 8 bytes each at offsets 0 and 8.
+pub struct Launch {
+    pub block: [u64; 3]
+    pub grid: [u64; 3]
+    pub input: Span
+    pub output: Span
+}
+
+pub struct InvalidLaunch { pub why: str }
+
+const LANES: u64 = 64
+/// The element index is a signed 32-bit number in the code, and 2^25 blocks of 64 reach its end.
+const MAX_BLOCKS: u64 = 0x2000000
+
+priv fn check_span(s: Span, needed: u64) fails { InvalidLaunch } {
+    if s.base == 0 || s.base % 4 != 0 { fail InvalidLaunch { why: "invalid address" } }
+    if s.bytes < needed || s.bytes > std.u64.MAX - s.base { fail InvalidLaunch { why: "invalid extent" } }
+}
+
+/// Accept only whole blocks of 64 lanes. With fewer, some lanes read shared cells nobody wrote.
+/// The device's own grid and shared memory limits are not checked here.
+pub fn check_launch(l: Launch) fails { InvalidLaunch } {
+    if l.block[0] != LANES || l.block[1] != 1 || l.block[2] != 1 { fail InvalidLaunch { why: "expected 64 lanes" } }
+    if l.grid[0] == 0 || l.grid[0] > MAX_BLOCKS || l.grid[1] != 1 || l.grid[2] != 1 {
+        fail InvalidLaunch { why: "invalid block count" }
+    }
+    check_span(l.input, 4 * LANES * l.grid[0])?
+    check_span(l.output, 4 * LANES * l.grid[0])?
+    // Neither sum overflows after check_span.
+    if l.input.base < l.output.base + l.output.bytes && l.output.base < l.input.base + l.input.bytes {
+        fail InvalidLaunch { why: "expected separate buffers" }
+    }
+}

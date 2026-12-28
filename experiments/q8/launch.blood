@@ -1,0 +1,79 @@
+namespace q8
+
+// Launch arithmetic and checks only. No driver, and no claim that an address is mapped or owned.
+
+/// What the session reported about its device.
+@derive(Copy)
+pub struct Device {
+    pub session: u64
+    pub major: u32
+    pub minor: u32
+    pub block_limit: u32 // threads in one block
+    pub grid_limit: u32  // blocks in x
+}
+
+/// One allocation, as recorded by the session that made it.
+@derive(Copy)
+pub struct Span {
+    pub base: u64
+    pub bytes: u64
+    pub session: u64
+}
+
+/// Everything a launcher needs for one reduction. `symbol` exists only in the image for the same shape, so a launch
+/// cannot meet the other image, or any image with another parameter block.
+pub struct Launch {
+    pub session: u64
+    pub symbol: str
+    pub grid: [u32; 3]
+    pub block: [u32; 3]
+    pub args: [u64; 2]    // panels, result
+    pub offsets: [u32; 2] // of each argument in the 16-byte parameter block
+    pub tail: u32         // vectors the last block writes
+}
+
+pub struct InvalidLaunch { pub why: str }
+
+priv fn refuse(why: str) fails { InvalidLaunch } { fail InvalidLaunch { why: why.clone() } }
+
+/// The two shapes with an image. Any other matrix or batch size is refused, also when its sizes happen to divide.
+priv fn requested(m: u64, n: u64, k: u64) -> Shape fails { InvalidLaunch } {
+    let count: u32 = if m == 2048 && n == 13 && k == 2048 { 2 } else if m == 260 && n == 13 && k == 8192 { 8 } else { 0 }
+    shape(count) catch { Unsupported { .. } => fail InvalidLaunch { why: "no image for this shape" } }
+}
+
+priv fn check_span(span: Span, session: u64, needed: u64) fails { InvalidLaunch } {
+    if span.session != session { refuse("buffer of another session")? }
+    // The code loads and stores 16 bytes at a time.
+    if span.base == 0 || span.base % 16 != 0 { refuse("buffer is null or not aligned to 16 bytes")? }
+    if span.bytes > std.u64.MAX - span.base { refuse("buffer runs past the address space")? }
+    if span.bytes < needed { refuse("buffer is too small")? }
+}
+
+/// Check one request: `part` holds all panels, `out` takes m × n floats.
+pub fn plan(device: Device, m: u64, n: u64, k: u64, part: Span, out: Span) -> Launch fails { InvalidLaunch } {
+    check_session(device)?
+    let s = requested(m, n, k)?
+    launch_of(device, s, symbol(s), part, out)?
+}
+
+priv fn check_session(device: Device) fails { InvalidLaunch } {
+    if device.session == 0 || device.major != 3 || device.minor != 7 { refuse("expected an active sm_37 session")? }
+}
+
+/// The one launch that fits a shape and its image, once limits and buffers have been checked.
+priv fn launch_of(device: Device, s: Shape, symbol: str, part: Span, out: Span) -> Launch fails { InvalidLaunch } {
+    if device.block_limit < BLOCK || device.grid_limit < blocks(s) { refuse("device limits are too small")? }
+    check_span(part, device.session, s.count.to_u64() * stride(s).to_u64())?
+    check_span(out, device.session, stride(s).to_u64())?
+    if part.base < out.base + out.bytes && out.base < part.base + part.bytes { refuse("buffers overlap")? }
+    Launch {
+        session: device.session
+        symbol: symbol.clone()
+        grid: [blocks(s), 1, 1]
+        block: [BLOCK, 1, 1]
+        args: [part.base, out.base]
+        offsets: [0, OUT - PART]
+        tail: tail(s)
+    }
+}

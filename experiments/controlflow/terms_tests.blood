@@ -1,0 +1,260 @@
+namespace flow
+
+// Every rule in terms.blood against plain arithmetic. Each name gets a made-up value, and a term has to
+// be worth what the operation gives on the values of its operands.
+
+@overflow(wrap)
+priv fn made_up(seed: u64, kind_of: u64, xs: Vec<u64>) -> u64 {
+    let h = stir(seed + 1000 * kind_of)
+    for x in xs { h = stir(h ^ x) }
+    h
+}
+
+priv fn long_sign(x: u64) -> u64 { if x >> 31 == 1 { x | (LOW << 32) } else { x } }
+
+priv fn worth(p: Pool, t: u64, seed: u64) -> u64 {
+    let n = p.nodes[t].clone()
+    let x: Vec<u64> = [worth(p, a, seed) for a in n.args]
+    match n.tag {
+        .Number => n.nums[0],
+        .True => 1,
+        .Not => 1 - x[0],
+        .Both => x[0] & x[1],
+        .Less => if holds(.Lt, n.nums[0] == 1, x[0], x[1]) { 1 } else { 0 },
+        .Equal => if x[0] == x[1] { 1 } else { 0 },
+        .Pick => if x[0] == 1 { x[1] } else { x[2] },
+        .Bank => made_up(seed, 1, n.nums) & LOW,
+        .BankLong => (made_up(seed, 1, n.nums) & LOW) | ((made_up(seed, 1, [n.nums[0], n.nums[1] + 4]) & LOW) << 32),
+        .GivenLong => made_up(seed, 2, n.nums),
+        .DataLong => made_up(seed, 6, n.nums),
+        .Low => x[0] & LOW,
+        .High => x[0] >> 32,
+        .Unsigned => x[0],
+        .Signed => long_sign(x[0]),
+        .Sum | .Long => {
+            let all = n.nums[0]
+            for k in 0..x.len() { all = add_wrap(all, mul_wrap(x[k], n.nums[k + 1])) }
+            if n.tag == .Sum { all & LOW } else { all }
+        }
+        .Product => mul_wrap(x[0], x[1]) & LOW,
+        .Carry => (x[0] + x[1]) >> 32,
+        .Field => (x[0] >> n.nums[0]) & ((1 << n.nums[1]) - 1),
+        .Insert => placed_over(x[0], n.nums[0], n.nums[1], x[1]),
+        .ShiftBy => if x[1] < 32 { x[0] >> x[1] } else { 0 },
+        // Which of two equal-minded operands comes first must not matter.
+        .Fp => made_up(seed, 3, [n.nums[0], add_wrap(x[0], x[1 % x.len()]), x[0] ^ x[1 % x.len()], if x.len() > 2 { x[2] } else { 0 }]) & LOW,
+        .Load => made_up(seed, 4, x) & LOW,
+        .LoadByte => made_up(seed, 7, x) & LOW,
+        .LoadHalf => made_up(seed, 8, x) & LOW,
+        .Given | .Unknown | .Special | .Seen | .Lookup | .Above | .Other => made_up(seed, 5, [n.nums.get_cloned(0) ?? 0, n.nums.get_cloned(1) ?? 0]) & LOW,
+    }
+}
+
+priv fn placed_over(from: u64, at: u64, size: u64, over: u64) -> u64 {
+    let mask = ((1 << size) - 1) << at
+    ((from << at) & mask) | (over & (mask ^ LOW))
+}
+
+/// Terms made so far with what they are worth.
+priv struct Known { words: Vec<(u64, u64)>, longs: Vec<(u64, u64)>, flags: Vec<(u64, u64)> }
+
+priv fn some_of(xs: Vec<(u64, u64)>, mut state: u64) -> (u64, u64) { xs[next_random(mut state) % xs.len()] }
+
+const ALL_RELATIONS: [Relation; 6] = [.Lt, .Eq, .Le, .Gt, .Ne, .Ge]
+const FP_TWO: [Fp; 4] = [.Add, .AddFlush, .Mul, .MulFlush]
+
+/// The third of the rules that may give nothing gives something about 40 times in a run. In 48,000 runs it was once down to 20.
+const OFTEN: u64 = 10
+
+test "every rule gives what the arithmetic gives" (seed: u64) {
+    let (joined, split, cut) = every_rule(seed)
+    // The three that may give nothing did give something, often.
+    assert joined > 1000 && split > 1000 && cut > OFTEN
+}
+
+test "a run in which one rule gives little still counts" {
+    let (_, _, cut) = every_rule(1045832)
+    assert cut > OFTEN
+}
+
+test "a made-up float operation doesn't depend on the order of its operands" { for seed in [1000003u64, 1000074] { let _ = every_rule(seed) } }
+
+/// How often three rules that may give nothing gave something.
+priv fn every_rule(seed: u64) -> (u64, u64, u64) {
+    let state = seed
+    let joined: u64 = 0
+    let split: u64 = 0
+    let cut: u64 = 0
+    for _ in 0..30 {
+        let p = Pool.new()
+        let world = next_random(mut state)
+        let k = Known { words: [], longs: [], flags: [] }
+        for v in 0..4 {
+            let w = given(mut p, 0, v)
+            k.words.push((w, worth(p, w, world)))
+            let b = bank(mut p, 0, 0x140 + 4 * v)
+            k.words.push((b, worth(p, b, world)))
+            let l = given_long(mut p, 0, 10 + v)
+            k.longs.push((l, worth(p, l, world)))
+        }
+        for x in [0u64, 1, 16, 31, LOW, 0x80000000, 0x7fffffff] { k.words.push((number(mut p, x), x)) }
+        let table = bank_long(mut p, 0, 0x140)
+        k.longs.push((table, k.words[1].1 | (k.words[3].1 << 32)))
+        let codebook = data_long(mut p, 0)
+        k.longs.push((codebook, worth(p, codebook, world)))
+        for x in [true, false] { k.flags.push((truth(mut p, x), if x { 1 } else { 0 })) }
+        for _ in 0..60 {
+            let (a, x) = some_of(k.words, mut state)
+            let (b, y) = some_of(k.words, mut state)
+            let (f, i) = some_of(k.flags, mut state)
+            let (g, j) = some_of(k.flags, mut state)
+            let (l, u) = some_of(k.longs, mut state)
+            let (m, v) = some_of(k.longs, mut state)
+            let by = next_random(mut state)
+            let at = by % 32
+            let size = 1 + (by >> 8) % (32 - at)
+            let word: Option<(u64, u64)> = match (by >> 16) % 18 {
+                0 => .Some((add(mut p, a, b), (x + y) & LOW)),
+                1 => .Some((add_times(mut p, a, b, LOW), add_wrap(x, mul_wrap(y, LOW)) & LOW)),
+                2 => .Some((add_times(mut p, a, b, by & 255), (x + y * (by & 255)) & LOW)),
+                3 => .Some((product(mut p, a, b), mul_wrap(x, y) & LOW)),
+                4 => .Some((field(mut p, a, at, size), (x >> at) & ((1 << size) - 1))),
+                5 => .Some((insert(mut p, a, at, size, b), placed_over(x, at, size, y))),
+                6 => .Some((shift_by(mut p, a, b), if y < 32 { x >> y } else { 0 })),
+                7 => .Some((low_half(mut p, l), u & LOW)),
+                8 => .Some((high_half(mut p, l), u >> 32)),
+                9 | 10 => .Some((pick(mut p, f, a, b), if i == 1 { x } else { y })),
+                // PRMT, with any four digits below 8 and now and then a higher one.
+                11 | 12 => {
+                    let which = (by >> 24) & (if by >> 41 & 7 == 0 { 0xffff } else { 0x7777 })
+                    let want: u64 = 0
+                    for d in 0..4 {
+                        let digit = (which >> (4 * d)) & 15
+                        want = want | (((if digit < 4 { x } else { y }) >> (8 * (digit % 4))) & 255) << (8 * d)
+                    }
+                    let got = bytes_of(mut p, a, b, which)
+                    assert got.is_some() == (which & 0x8888 == 0)
+                    if got is .Some(t) { .Some((t, want)) } else { .None }
+                }
+                // LOP.AND, where it is known.
+                13 | 14 => {
+                    let ones = number(mut p, LOW)
+                    let nothing = number(mut p, 0)
+                    let mask = pick(mut p, f, ones, nothing)
+                    let t = masked(mut p, a, mask)
+                    assert t.is_some()
+                    if masked(mut p, a, b) is .Some(other_way) {
+                        assert worth(p, other_way, world) == x & y
+                        cut += 1
+                    }
+                    if t is .Some(some) { .Some((some, if i == 1 { x } else { 0 })) } else { .None }
+                }
+                15 => .Some((given_that(p, f, a), if i == 1 { x } else { worth(p, given_that(p, f, a), world) })),
+                _ => {
+                    let op = FP_TWO[by % 4]
+                    let one = float(mut p, op, [a, b])
+                    assert one == float(mut p, op, [b, a])
+                    .Some((one, worth(p, one, world)))
+                }
+            }
+            if word is .Some(w) {
+                assert worth(p, w.0, world) == w.1
+                k.words.push(w)
+            }
+            // A 64-bit value from two words, only where they belong together.
+            let halves = [(a, x, b, y), (low_half(mut p, l), u & LOW, high_half(mut p, l), u >> 32)]
+            for (low, low_worth, high, high_worth) in halves { if whole(mut p, low, high) is .Some(all) {
+                assert worth(p, all, world) == low_worth | (high_worth << 32)
+                k.longs.push((all, low_worth | (high_worth << 32)))
+                joined += 1
+            } }
+            let signed = by % 2 == 0
+            k.longs.push((widen(mut p, a, signed), if signed { long_sign(x) } else { x }))
+            let sum = add_long(mut p, l, m, by & 0xffff)
+            assert worth(p, sum, world) == add_wrap(u, mul_wrap(v, by & 0xffff))
+            k.longs.push((sum, add_wrap(u, mul_wrap(v, by & 0xffff))))
+            // The upper word of a sum from the upper words and the carry of the lower ones.
+            let low = low_half(mut p, l)
+            let low_2 = low_half(mut p, m)
+            let carry = carry_of(mut p, low, low_2)
+            assert worth(p, carry, world) == ((u & LOW) + (v & LOW)) >> 32
+            for (h, w) in [(high_half(mut p, l), u >> 32), (a, x)] {
+                let high = high_half(mut p, m)
+                if finish_long(mut p, .None, h, high, carry) is .Some(t) {
+                    assert worth(p, t, world) == (w + (v >> 32) + (((u & LOW) + (v & LOW)) >> 32)) & LOW
+                    split += 1
+                }
+            }
+            let rel = ALL_RELATIONS[(by >> 24) % 6]
+            let flag: (u64, u64) = match (by >> 32) % 6 {
+                0 => (not(mut p, f), 1 - i),
+                1 => (both(mut p, f, g), i & j),
+                2 => (either(mut p, f, g), i | j),
+                3 => {
+                    let h = compare(mut p, .Lt, false, a, b)
+                    (pick(mut p, h, f, g), if x < y { i } else { j })
+                }
+                _ => (compare(mut p, rel, signed, a, b), if holds(rel, signed, x, y) { 1 } else { 0 }),
+            }
+            assert worth(p, flag.0, world) == flag.1
+            k.flags.push(flag)
+        }
+    }
+    (joined, split, cut)
+}
+
+test "what can never hold is false, and nothing else is" {
+    let p = Pool.new()
+    let x = given(mut p, 0, 0)
+    let never = truth(mut p, false)
+    let always = truth(mut p, true)
+    // Below the smallest number and above the largest, without a sign and with one. The next number is not the end.
+    for (signed, smallest, largest) in [(false, 0u64, LOW), (true, 0x80000000, 0x7fffffff)] {
+        let low = number(mut p, smallest)
+        let high = number(mut p, largest)
+        assert compare(mut p, .Lt, signed, x, low) == never && compare(mut p, .Gt, signed, x, high) == never
+        assert compare(mut p, .Ge, signed, x, low) == always && compare(mut p, .Le, signed, x, high) == always
+        for t in [compare(mut p, .Lt, signed, x, high), compare(mut p, .Gt, signed, x, low), compare(mut p, .Le, signed, x, low), compare(mut p, .Ge, signed, x, high)] { assert as_truth(p, t).is_none() }
+        assert as_truth(p, compare(mut p, .Lt, !signed, x, low)).is_none()
+    }
+    // a and not a, at any depth and in any order, and a, b and not (a and b).
+    let a = given(mut p, 0, 1)
+    let b = given(mut p, 0, 2)
+    let c = given(mut p, 0, 3)
+    let not_a = not(mut p, a)
+    let a_b = both(mut p, a, b)
+    let b_c = both(mut p, b, c)
+    let not_both = not(mut p, a_b)
+    assert both(mut p, a, not_a) == never && either(mut p, a, not_a) == always
+    let deep = both(mut p, b_c, not_a)
+    assert both(mut p, a_b, deep) == never && both(mut p, deep, a_b) == never
+    let a_c = both(mut p, a, c)
+    let rest = both(mut p, a_c, not_both)
+    assert both(mut p, rest, b) == never
+    for t in [rest, deep, both(mut p, not_both, a), both(mut p, not_both, not_a), both(mut p, a_b, c)] { assert as_truth(p, t).is_none() }
+}
+
+test "a term dies with the block it was made in, and not with another" {
+    let p = Pool.new()
+    let x = given(mut p, 3, 0)
+    let one = number(mut p, 1)
+    let sum = add(mut p, x, one)
+    let read = seen(mut p, 5, [2], sum)
+    assert rests_on(p, sum, 3) && !rests_on(p, sum, 5)
+    assert rests_on(p, read, 3) && rests_on(p, read, 5) && !rests_on(p, one, 3)
+    // The same place read after another store is another value.
+    assert read != seen(mut p, 5, [3], sum) && read == seen(mut p, 5, [2], sum)
+}
+
+test "a shuffle is not simplified by what only this lane knows" {
+    let p = Pool.new()
+    let x = given(mut p, 0, 0)
+    let y = given(mut p, 0, 1)
+    let index = given(mut p, 0, 2)
+    let zero = number(mut p, 0)
+    let on = compare(mut p, .Eq, false, index, zero)
+    let mixed = pick(mut p, on, x, y)
+    let seen = lookup(mut p, mixed, index)
+    let kept = pick(mut p, on, seen, zero)
+    assert given_that(p, on, kept) == seen && seen != lookup(mut p, x, index)
+}

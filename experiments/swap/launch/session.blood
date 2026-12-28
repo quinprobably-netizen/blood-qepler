@@ -1,0 +1,162 @@
+namespace swap_launch
+
+// Who owns what in one context, and the one launch that can follow. Nothing here calls a driver. The
+// process that does hands over each successful reply, and asks for the next step.
+
+/// Every allocation is this many guard bytes, the data, then as many again.
+pub const GUARD: u64 = 256
+
+/// Answers of `cuDeviceGetAttribute` for the die the context is on, with the numbers cuda.h gives them.
+@derive(Copy)
+pub struct Device {
+    pub die: u32
+    pub major: i32             // 75
+    pub minor: i32             // 76
+    pub threads_per_block: i32 // 1
+    pub block_x: i32           // 2
+    pub grid_x: i32            // 5
+    /// Most shared memory a block may have, static and dynamic together.
+    pub shared_per_block: i32  // 8
+    /// The shuffle names its partner inside a warp of 32.
+    pub warp: i32              // 10
+}
+
+/// What the driver answered about the checked image, and nothing the caller made up. `cuModuleLoadData` got
+/// `Image.bytes`, and `cuModuleGetFunction` got that module and `Image.entry`. The rest are answers of
+/// `cuFuncGetAttribute` for the function, with the numbers cuda.h gives them.
+@derive(Copy)
+pub struct Loaded {
+    pub module: u64
+    pub function: u64
+    pub threads_per_block: i32 // 0
+    /// Static shared memory only.
+    pub shared_bytes: i32      // 1
+    /// Ten times the major version plus the minor.
+    pub binary_version: i32    // 6
+}
+
+/// An allocation of one context. Two dies can return equal handles and equal addresses, so it carries both. A driver
+/// also returns an address again after its release, and a context handle after its end, so it carries a number that no
+/// other buffer of this process has. A copy that outlives its allocation therefore equals nothing in `Session.live`.
+/// Only `Session.adopt` makes one.
+@derive(Copy, Eq)
+pub struct Buffer {
+    priv die: u32
+    priv context: u64
+    priv base: u64
+    priv bytes: u64
+    priv serial: u64
+}
+
+/// Arguments for one `cuLaunchKernel`. `kernelParams` gets the addresses of the two cells in order, `extra`
+/// and the stream stay null. Only `Session.plan` makes one. It is a copy of numbers and keeps nothing alive, so
+/// launch it before the next release, unload or close, and plan again after one.
+@derive(Copy)
+pub struct Call {
+    priv function: u64
+    priv grid: [u32; 3]
+    priv block: [u32; 3]
+    /// `sharedMemBytes`. The image has its own 256 bytes already.
+    priv dynamic_shared: u32
+    priv cells: [u64; 2]
+}
+
+pub struct Session {
+    priv device: Device
+    priv context: u64
+    /// Both zero until an image is loaded, and after it is unloaded.
+    priv module: u64 = 0
+    priv function: u64 = 0
+    priv live: Vec<Buffer> = []
+    /// Set by `close` and by any reply that cannot be right. Nothing is planned afterwards.
+    priv closed: bool = false
+}
+
+/// The data between the guards.
+pub fn Buffer.data(b: Buffer) -> Span { Span { base: b.base + GUARD, bytes: b.bytes - 2 * GUARD } }
+
+/// Bytes to allocate for the words of this many blocks.
+pub fn buffer_bytes(blocks: u64) -> u64 fails { InvalidLaunch } {
+    if blocks == 0 || blocks > MAX_BLOCKS { fail refuse("invalid block count") }
+    4 * LANES * blocks + 2 * GUARD
+}
+
+/// Start with the context `cuCtxCreate_v2` returned.
+pub fn Session.open(device: Device, context: u64) -> Session fails { InvalidLaunch } {
+    if context == 0 { fail refuse("null context") }
+    if device.major != 3 || device.minor != 7 { fail refuse("expected compute capability 3.7") }
+    let lanes = LANES.to_i32()
+    if device.warp != 32 { fail refuse("expected warps of 32 lanes") }
+    if device.threads_per_block < lanes || device.block_x < lanes { fail refuse("the device has no blocks of 64 lanes") }
+    if device.grid_x <= 0 { fail refuse("the device has no blocks") }
+    if device.shared_per_block < (STATIC_SHARED + DYNAMIC_SHARED).to_i32() { fail refuse("not enough shared memory") }
+    Session { device, context }
+}
+
+/// The checked image is loaded. Its function has to be the kernel the image describes, as far as a driver tells.
+/// After a refusal the session plans nothing more, but the caller still has to unload the module.
+pub fn Session.load(mut s: Session, _image: Image, got: Loaded) fails { InvalidLaunch } {
+    let why = if s.closed || s.module != 0 { "expected one module in an open session" }
+        else if got.module == 0 || got.function == 0 { "null module or function" }
+        else if got.binary_version != 37 { "the driver loaded code for another device" }
+        else if got.shared_bytes != STATIC_SHARED.to_i32() { "the driver sees another shared size" }
+        else if got.threads_per_block < LANES.to_i32() { "the function has no blocks of 64 lanes" }
+        else { "" }
+    if why != "" {
+        s.closed = true
+        fail refuse(why)
+    }
+    s.module = got.module
+    s.function = got.function
+}
+
+/// Give up the module, before `cuModuleUnload` is asked to unload the one returned here. Closes the session.
+/// Buffers can still be released.
+pub fn Session.unload(mut s: Session) -> u64 fails { InvalidLaunch } {
+    s.closed = true
+    let module = s.module
+    if module == 0 { fail refuse("no module to unload") }
+    s.module = 0
+    s.function = 0
+    module
+}
+
+/// Take over what `cuMemAlloc_v2` returned for `bytes`. The kernel moves 32-bit words, so an address off a word
+/// cannot be right either. After a refusal the session plans nothing more, but the caller still has to free the address.
+pub fn Session.adopt(mut s: Session, base: u64, bytes: u64) -> Buffer fails { InvalidLaunch } {
+    let bad = s.closed || base == 0 || base % 4 != 0 || bytes <= 2 * GUARD || bytes > std.u64.MAX - base
+    // The first test keeps the sums below from overflowing.
+    if bad || s.live.view_of().any({ o => base < o.base + o.bytes && o.base < base + bytes }) {
+        s.closed = true
+        fail refuse("not a new allocation")
+    }
+    let b = Buffer { die: s.device.die, context: s.context, base, bytes, serial: std.sync.next_unique_id() }
+    s.live.push(b)
+    b
+}
+
+/// Give up a buffer, before `cuMemFree_v2` is asked to free the address returned here.
+pub fn Session.release(mut s: Session, b: Buffer) -> u64 fails { InvalidLaunch } {
+    let at = s.live.find_index({ o => o == b }) ?? s.live.len()
+    let gone = s.live.swap_remove(at) catch { std.NotFound { .. } => fail refuse("not a live buffer of this context") }
+    gone.base
+}
+
+/// Before unwinding. Buffers can still be released.
+pub fn Session.close(mut s: Session) { s.closed = true }
+
+/// The launch of `blocks` whole blocks from `input` to `output`, or why there is none.
+pub fn Session.plan(s: Session, input: Buffer, output: Buffer, blocks: u64) -> Call fails { InvalidLaunch } {
+    if s.closed || s.module == 0 { fail refuse("expected one module in an open session") }
+    if !s.live.contains(input) || !s.live.contains(output) { fail refuse("not a live buffer of this context") }
+    let l = Launch { block: [LANES, 1, 1], grid: [blocks, 1, 1], input: input.data(), output: output.data() }
+    check_launch(l)?
+    if blocks > s.device.grid_x.to_u64() { fail refuse("too many blocks for this device") }
+    Call {
+        function: s.function
+        grid: [blocks.to_u32(), 1, 1]
+        block: [LANES.to_u32(), 1, 1]
+        dynamic_shared: DYNAMIC_SHARED.to_u32()
+        cells: [l.input.base, l.output.base]
+    }
+}

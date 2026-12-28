@@ -1,0 +1,14 @@
+namespace q8worker
+
+priv extern service Lock {
+    fn fake() -> i32 = "k80_fake_driver"
+}
+
+/// One slice on one die of the fake library: `q8worker ORDINAL COUNT FROM FOURS`. ../PROTOCOL.md has the rest.
+/// Exit status 5 if the library isn't the fake.
+pub fn main() -> u8 {
+    provide { std.sys.Host, cuda.Api, q8bind.Api, Lock } {
+        if Lock.fake() != 1 { return 5 }
+        q8bind.serve(std.os.args().view_of())
+    }
+}

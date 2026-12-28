@@ -1,0 +1,33 @@
+namespace swap_launch
+
+priv extern service Native {
+    fn launch(
+        function: u64, grid_x: u32, grid_y: u32, grid_z: u32, block_x: u32, block_y: u32, block_z: u32
+        shared_bytes: u32, input: u64, output: u64
+    ) -> i32 = "k80_launch_swap"
+    fn recorded(i: u32) -> u64 = "recorded"
+    fn answer_with(code: i32) = "answer_with"
+}
+
+priv fn send(c: Call) -> i32 needs { Native } {
+    Native.launch(
+        c.function, c.grid[0], c.grid[1], c.grid[2], c.block[0], c.block[1], c.block[2]
+        c.dynamic_shared, c.cells[0], c.cells[1]
+    )
+}
+
+test "swap recorder sees one planned call" {
+    let (s, input, output) = ready(1, CONTEXT)?
+    let c = s.plan(input, output, 2)?
+    provide { Native } {
+        assert send(c) == 0
+        // Function, grid, block, dynamic shared bytes, stream, extra, both cells, the step between them, calls so far.
+        let want: [u64; 14] = [HANDLE, 2, 1, 1, 64, 1, 1, 0, 0, 0, 0x200000100, 0x200010100, 8, 1]
+        for i in 0..14 { assert Native.recorded(i.to_u32()) == want[i] }
+        // Every argument has its own place, and the driver's answer comes back.
+        Native.answer_with(701)
+        assert Native.launch(0x8877665544332211, 3, 4, 5, 6, 7, 8, 9, 0xfedcba9876543210, 0x0123456789abcdef) == 701
+        let other: [u64; 14] = [0x8877665544332211, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0xfedcba9876543210, 0x0123456789abcdef, 8, 2]
+        for i in 0..14 { assert Native.recorded(i.to_u32()) == other[i] }
+    }
+}

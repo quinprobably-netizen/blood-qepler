@@ -1,0 +1,62 @@
+namespace q8
+
+// The way in for code from another compiler. Only its words come in. What the container says about
+// them is read from the words, and three things have to hold before there is an image:
+//   every word is an instruction this package can write,
+//   `prove` finds that they store the slice's sums and nothing else, and
+//   the instructions and their control words are the ones ptxas wrote for this slice.
+// Neither `lower` nor its register plan takes part.
+
+/// The panels, vectors and bound of a slice that has an image.
+pub fn shape_of(s: Slice) -> Shape fails { Unsupported } { slice_shape(s)? }
+
+/// The cubin for a slice around its code section, which starts with the first control word and ends
+/// with the padding after EXIT.
+pub fn image_of_section(s: Slice, section: [u64]) -> std.bytes.Bytes fails { Unsupported } {
+    let at = slice_shape(s)?
+    let g: Vec<Inst> = []
+    for i in 0..section.len() {
+        if i % 8 == 0 { continue } // control word
+        let .Some(x) = unpack(section[i]) else { fail Unsupported {} }
+        g.push(x)
+        if x.op == .Exit { break }
+    }
+    // Written again from the instructions, with the control words frozen for them.
+    let code = place(g.view_of(), at, slice_schedule(at)?)?
+    let given = std.bytes.Bytes.with_capacity(8 * section.len())
+    for w in section { given.push_u64_le(w) }
+    if given.view_of() != code.bytes.view_of() { fail Unsupported {} }
+    link(slice_symbol(s)?, code)
+}
+
+/// `count` bits of a word from bit `from` on.
+priv fn bits(w: u64, from: u64, count: u64) -> u32 { ((w >> from) & ((1u64 << count) - 1)).to_u32() }
+
+/// The one instruction that `pack` turns into this word.
+priv fn unpack(w: u64) -> Option<Inst> {
+    let d: Operand = .Reg(bits(w, 2, 8))
+    let a: Operand = .Reg(bits(w, 10, 8))
+    let c: Operand = .Reg(bits(w, 42, 8))
+    let bank: Operand = .Const(4 * bits(w, 23, 14))
+    // Numbers are as wide as their form allows.
+    let forms: [Inst; 13] = [
+        Inst { op: .LoadStack, d, b: bank },
+        Inst { op: .BlockX, d },
+        Inst { op: .ThreadX, d },
+        Inst { op: .MovImm, d, b: .Imm(bits(w, 23, 32)) },
+        Inst { op: .Index, d, a, b: .Imm(bits(w, 23, 18)), c },
+        Inst { op: .PastEnd, a, b: .Imm(bits(w, 23, 18)) },
+        Inst { op: .ExitPast },
+        Inst { op: .AddressLow, d, a, b: bank },
+        Inst { op: .AddressHigh, d, a, b: bank, c },
+        Inst { op: .Load4, d, a, b: .Imm(bits(w, 23, 23)) },
+        Inst { op: .Add, d, a, b: .Reg(bits(w, 23, 8)) },
+        Inst { op: .Store4, d, a },
+        Inst { op: .Exit },
+    ]
+    for i in forms {
+        let got = pack(i) catch { Unsupported { .. } => continue }
+        if got == w { return .Some(i) }
+    }
+    .None
+}

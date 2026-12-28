@@ -1,0 +1,350 @@
+namespace submission
+
+// Every order of up to two submissions, a lost context, a card that works at its own pace and a CPU
+// that may stop at any point. The moves call the real `Host`, there is no second model of it.
+//
+// Bounds: two lanes, one die, two submissions, two generations of one context, one bad fill. The front
+// end stops after the launch, after the wait and at the end. The first submission is always request 0:
+// with another one first, only names and kernels would change places. The states are all that these allow.
+
+@derive(Copy, Eq, Show)
+priv enum Move {
+    /// One of the four requests of `small`.
+    Admit(u64)
+    /// These name a ticket, so an old one can try anything beside its successor.
+    Fill(u64, u64)
+    Arm(u64)
+    /// Hand out the words. Does the card hear of them?
+    Launch(u64, bool)
+    Rang(u64, Rang)
+    Poll(u64)
+    Publish(u64)
+    Release(u64)
+    Abandon(u64)
+    /// The context is lost and comes back. Its old engine keeps running, which is the worst case.
+    Reattach
+    Front(u64)
+    Kernel(u64)
+    Settle(u64)
+}
+
+@derive(Eq, Hash)
+priv struct World {
+    r: Rehearsal
+    owner: Owner
+    tickets: Vec<Ticket>
+    /// Which request each ticket made, and whether the card ever heard of it.
+    made: Vec<u64>
+    heard: Vec<bool>
+    /// Whether its output was handed out.
+    read: Vec<bool>
+}
+
+/// 0 and 1 use the same memory for other kernels and inputs. 2 has the addresses of 0 in other allocations,
+/// 3 has nothing in common with any.
+priv fn small(i: u64) -> Request {
+    let kernel = if i == 1 { "unsigned_offset" } else { "dequant" }
+    let r = wanted(kernel, 2)
+    let code: Vec<u8> = [0 for _ in 0..448]
+    for j in 0..192 { code[j] = r.code[r.entry + j] }
+    r.code = code
+    r.entry = 0
+    r.blocks.code = Block { bytes: 448, ..r.blocks.code }
+    r.q = [(200 + i).to_u8(), (3 + i).to_u8()]
+    if i == 2 { apart(r, 1) } else if i == 3 { clear_of(r, 2) } else { r }
+}
+
+/// The straight road leaves out everything that goes wrong on the CPU's side.
+priv fn moves(w: World, straight: bool) -> Vec<Move> {
+    let all: Vec<Move> = []
+    if w.tickets.len() == 0 { all.push(.Admit(0)) }
+    if w.tickets.len() == 1 { for i in 1..(if straight { 2u64 } else { 4 }) { all.push(.Admit(i)) } }
+    for t in 0..w.tickets.len() {
+        for m in [Move.Fill(t, 7), .Arm(t), .Launch(t, true), .Rang(t, .Accepted), .Poll(t), .Publish(t), .Release(t)] { all.push(m) }
+        if straight { continue }
+        for m in [Move.Fill(t, 3), .Launch(t, false), .Rang(t, .NotCalled), .Rang(t, .Unknown), .Abandon(t)] { all.push(m) }
+    }
+    if !straight && w.owner.generation == 1 { all.push(.Reattach) }
+    for e in 0..w.r.engines.len() { for m in [Move.Front(e), .Kernel(e), .Settle(e)] { all.push(m) } }
+    all
+}
+
+/// What a move published, if anything. Fails if the host refuses it.
+priv fn World.apply(mut w: World, m: Move) -> Option<Output> fails { Denied } {
+    match m {
+        .Admit(i) => {
+            w.tickets.push(w.r.admit(w.owner, small(i))?)
+            w.made.push(i)
+            w.heard.push(false)
+            w.read.push(false)
+        }
+        .Fill(t, count) => w.r.fill(w.tickets[t], count)?,
+        .Arm(t) => w.r.arm(w.tickets[t])?,
+        .Launch(t, heard) => {
+            let bell = w.r.host.launch(w.tickets[t])?
+            if heard {
+                w.r.deliver(bell)
+                w.heard[t] = true
+            }
+        }
+        // A doorbell call that says so did not reach the card. `Unknown` and `Accepted` may be wrong either way.
+        .Rang(t, reply) => if !(reply is .NotCalled && w.heard[t]) { w.r.host.rang(w.tickets[t], reply)? },
+        .Poll(t) => { let _ = w.r.poll(w.tickets[t])? }
+        .Publish(t) => {
+            let out = w.r.publish(w.tickets[t])?
+            w.read[t] = true
+            return .Some(out)
+        }
+        .Release(t) => w.r.release(w.tickets[t])?,
+        .Abandon(t) => w.r.host.abandon(w.tickets[t])?,
+        .Reattach => {
+            w.r.host.detach(w.owner)?
+            w.owner = w.r.attach(0, 1)?
+        }
+        .Front(e) => while w.r.engines[e].advance(mut w.r.memory, w.r.card, w.r.known) {
+            if w.r.engines[e].end - w.r.engines[e].at <= 28 { break }
+        },
+        .Kernel(e) => { let _ = w.r.engines[e].compute(w.r.memory, w.r.card) }
+        .Settle(e) => { let _ = w.r.engines[e].settle(mut w.r.memory) }
+    }
+    .None
+}
+
+/// Whether an engine has nothing left to read or write.
+priv fn quiet(e: Engine) -> bool { !(e.front is .Busy) && e.work.is_none() && e.pending.len() == 0 }
+
+const EARLY: str = "complete, but the card is still at it"
+const LOOSE: str = "the card runs in memory that nobody keeps for it"
+const LOST: str = "a lost context has a submission at the card"
+const TWICE: str = "two submissions of one context are at the card"
+const DOUBLE: str = "two submissions hold one allocation"
+const UNREAD: str = "memory given back before its output was read"
+const SKIPPED: str = "released straight from complete"
+const OTHER: str = "published under another ticket"
+const WRONG: str = "published something that no submission computed"
+const ENDLESS: str = "far more states than there should be"
+const OLD: str = "published the output of the submission before"
+
+/// The rules that hold after every single step. Which of them are broken?
+priv fn World.broken(w: World) -> Vec<str> {
+    let found: Vec<str> = []
+    let jobs: [Job] = w.r.host.jobs.view_of()
+    for e in w.r.engines {
+        if quiet(e) { continue }
+        // Whoever still runs belongs to a submission that nobody has given back.
+        let kept = false
+        for j in jobs {
+            if j.plan.owner == e.owner && e.end == j.plan.blocks.commands.at + 408 && (at_card(j.phase) || j.phase is .Quarantined(_)) { kept = true }
+        }
+        // A successor at the same addresses may have other memory, so each write has to find its own allocation held.
+        for p in e.pending { if !holds(jobs, e.owner, p.backing) { kept = false } }
+        if !kept { note(mut found, LOOSE) }
+    }
+    for i in 0..jobs.len() {
+        // The engine may be long done, so `LOOSE` does not see this one. `heard` and `read` are not the host's word.
+        if jobs[i].phase is .Released && w.heard[i] && !w.read[i] { note(mut found, UNREAD) }
+        if jobs[i].phase is .Complete { for e in w.r.engines { if e.owner == jobs[i].plan.owner && !quiet(e) { note(mut found, EARLY) } } }
+        if at_card(jobs[i].phase) && !w.r.host.attached.contains(jobs[i].plan.owner) { note(mut found, LOST) }
+        for j in 0..i {
+            // One die and one context here, so any two are of the same.
+            if at_card(jobs[i].phase) && at_card(jobs[j].phase) { note(mut found, TWICE) }
+            if jobs[i].phase is .Released || jobs[j].phase is .Released { continue }
+            for (_, a) in jobs[i].plan.blocks.all() {
+                for (_, b) in jobs[j].plan.blocks.all() { if a.backing == b.backing { note(mut found, DOUBLE) } }
+            }
+        }
+    }
+    found
+}
+
+/// Does an unreleased submission of this context hold the allocation?
+priv fn holds(jobs: [Job], owner: Owner, backing: u64) -> bool {
+    for j in jobs {
+        if j.plan.owner != owner || j.phase is .Released { continue }
+        for (_, b) in j.plan.blocks.all() { if b.backing == backing { return true } }
+    }
+    false
+}
+
+/// Which rule does it break to hand this out for ticket `t`? `want` has the right bytes for each request.
+priv fn World.misread(w: World, t: u64, out: Output, want: [Vec<u8>]) -> Option<str> {
+    if out.ticket != w.tickets[t] { return .Some(OTHER) }
+    if out.bytes == want[w.made[t]] { return .None }
+    .Some(if t == 1 && out.bytes == want[w.made[0]] { OLD } else { WRONG })
+}
+
+priv fn note(mut list: Vec<str>, what: str) { if !list.contains(what) { list.push(what.clone()) } }
+
+/// What one exploration came across: broken rules, and ends that have to be reachable so that the rules say something.
+priv struct Found {
+    states: u64
+    wrong: Vec<str>
+    ends: Vec<str>
+}
+
+const ALONE: str = "the first one"
+const REUSED: str = "the second one, in memory that the first one ran in"
+const HANDED_ON: str = "the same, but a lost context lies in between"
+const INHERITED: str = "the second one, in memory of a lost one that never ran"
+const BESIDE: str = "the second one, while the first one keeps its memory"
+const RECOVERED: str = "the second one, while the first one is in quarantine"
+const ELSEWHERE: str = "the second one, in other memory"
+const UNUSED: str = "the second one, in memory that nobody ran in"
+const LATE: str = "a fence that arrived in quarantine"
+const REFUSED: str = "a doorbell refused to a lost context"
+const PUBLISHED: [str; 8] = [ALONE, REUSED, HANDED_ON, INHERITED, BESIDE, RECOVERED, ELSEWHERE, UNUSED]
+
+/// Which end is it to publish ticket `i` here?
+priv fn World.end(w: World, i: u64) -> str fails { Denied } {
+    if i == 0 { return ALONE }
+    let first = w.r.host.phase(w.tickets[0])?
+    if first is .Quarantined(_) { return RECOVERED }
+    if first is .Published { return BESIDE }
+    if w.made[1] != 1 { return ELSEWHERE }
+    if !w.heard[0] { return if w.tickets[0].owner != w.tickets[1].owner { INHERITED } else { UNUSED } }
+    if w.tickets[0].owner == w.tickets[1].owner { REUSED } else { HANDED_ON }
+}
+
+/// What each request of `small` has to give.
+priv fn right_bytes() -> Vec<Vec<u8>> { [expected(if i == 1 { "unsigned_offset" } else { "dequant" }, small(i)) for i in 0u64..4] }
+
+/// The straight road goes on after a broken rule, to see where that leads.
+priv fn explore(card: Card, straight: bool) -> Found fails { Denied } {
+    let r = Rehearsal.new(card)
+    let owner = r.attach(0, 1)?
+    let want = right_bytes()
+    let start = World { r, owner, tickets: [], made: [], heard: [], read: [] }
+    let known: Set<World> = Set.new()
+    let _ = known.insert(start.clone())
+    let open: Vec<World> = []
+    open.push(move start)
+    let f = Found { states: 0, wrong: [], ends: [] }
+    while (try open.pop()).ok() is .Some(w) {
+        f.states += 1
+        // With a broken host the card can run again and again, and no two of those states are the same.
+        if f.states > (if straight { 1000 } else { 20000 }) {
+            note(mut f.wrong, ENDLESS)
+            return f
+        }
+        for t in w.tickets {
+            if w.r.host.phase(t)? is .Quarantined(_) && w.r.seen(t)?.word == t.submission { note(mut f.ends, LATE) }
+        }
+        for m in moves(w, straight) {
+            let next = w.clone()
+            let result = try next.apply(m)
+            // A refusal changes nothing. The two reports that quarantine need a foreign fence or a fault.
+            if result is .Err(why) {
+                if next != w && !(why is .Faulted | .Foreign(_)) { note(mut f.wrong, "$m was refused and still changed something") }
+                if m is .Launch(_, _) && why is .Detached { note(mut f.ends, REFUSED) }
+            }
+            // Judged by the ticket that was asked for, not by the one that came back.
+            if m is .Publish(t) && result is .Ok(.Some(out)) {
+                if next.misread(t, out, want) is .Some(why) { note(mut f.wrong, why) } else { note(mut f.ends, w.end(t)?) }
+            }
+            for t in w.tickets { if w.r.host.phase(t)? is .Complete && next.r.host.phase(t)? is .Released { note(mut f.wrong, SKIPPED) } }
+            for why in next.broken() { note(mut f.wrong, why) }
+            if f.wrong.len() > 0 && !straight { return f }
+            if !known.contains(next) {
+                let _ = known.insert(next.clone())
+                open.push(move next)
+            }
+        }
+    }
+    f
+}
+
+// Complete and at rest, which no other rule minds. Only what happens to the memory makes the difference.
+test "early release" {
+    let r = Rehearsal.new(Card {})
+    let owner = r.attach(0, 1)?
+    let w = World { r, owner, tickets: [], made: [], heard: [], read: [] }
+    for m in [Move.Admit(0), .Fill(0, 7), .Arm(0), .Launch(0, true), .Rang(0, .Accepted)] { let _ = w.apply(m)? }
+    w.r.settle()
+    let _ = w.apply(.Poll(0))?
+    assert w.r.host.phase(w.tickets[0])? == .Complete && w.broken() == []
+    let early = w.clone()
+    early.r.host.jobs[0].phase = .Released
+    assert early.broken() == [UNREAD]
+    for m in [Move.Publish(0), .Release(0)] {
+        let _ = w.apply(m)?
+        assert w.broken() == []
+    }
+    assert w.r.host.phase(w.tickets[0])? == .Released
+}
+
+// The first output is late and its submission gone. The second one has the same addresses, but other memory.
+test "write after the release" {
+    let r = Rehearsal.new(Card { ordered: false })
+    let owner = r.attach(0, 1)?
+    let w = World { r, owner, tickets: [], made: [], heard: [], read: [] }
+    for m in [
+        Move.Admit(0), .Fill(0, 7), .Arm(0), .Launch(0, true), .Rang(0, .Accepted), .Front(0), .Kernel(0), .Kernel(0), .Front(0), .Front(0)
+        .Poll(0), .Publish(0), .Release(0), .Admit(2), .Fill(1, 7), .Arm(1), .Launch(1, true),
+    ] { let _ = w.apply(m)? }
+    assert w.r.engines[0].pending.len() == 2 && w.r.engines[0].pending[0].backing == 6
+    assert w.r.host.plan_of(w.tickets[1])?.blocks.out.backing == 106
+    assert w.broken() == [LOOSE]
+    for _ in 0..2 { let _ = w.apply(.Settle(0))? }
+    assert w.broken() == []
+}
+
+// The answers are made up, the real host gives none of the wrong ones.
+test "published under another ticket" {
+    let r = Rehearsal.new(Card {})
+    let owner = r.attach(0, 1)?
+    let w = World { r, owner, tickets: [], made: [], heard: [], read: [] }
+    for m in [Move.Admit(0), .Release(0), .Admit(1)] { let _ = w.apply(m)? }
+    let want = right_bytes()
+    let (first, second) = (w.tickets[0], w.tickets[1])
+    assert w.misread(1, Output { ticket: second, bytes: want[1].clone() }, want) is .None
+    assert w.misread(1, Output { ticket: second, bytes: want[0].clone() }, want) == .Some(OLD)
+    assert w.misread(1, Output { ticket: second, bytes: [0xde, 0xad] }, want) == .Some(WRONG)
+    // The right output of the other one, its own under the other's name, and one that nobody has.
+    assert w.misread(1, Output { ticket: first, bytes: want[0].clone() }, want) == .Some(OTHER)
+    assert w.misread(1, Output { ticket: first, bytes: want[1].clone() }, want) == .Some(OTHER)
+    assert w.misread(1, Output { ticket: Ticket { submission: 99, ..second }, bytes: want[1].clone() }, want) == .Some(OTHER)
+}
+
+test "interleavings" {
+    let f = explore(Card {}, false)?
+    assert !f.wrong.contains(UNREAD)
+    assert !f.wrong.contains(SKIPPED)
+    assert !f.wrong.contains(LOOSE)
+    assert !f.wrong.contains(OTHER)
+    assert f.wrong == []
+    // None of that is vacuous: the good ends are in there, and so are the bad ones.
+    for end in PUBLISHED { assert f.ends.contains(end) }
+    assert f.ends.contains(LATE) && f.ends.contains(REFUSED)
+    // The count is pinned: an exploration that lost a move would still keep every rule.
+    assert f.states == 7294
+}
+
+test "interleavings with a trap" {
+    let f = explore(Card { trap: true }, false)?
+    assert !f.wrong.contains(UNREAD)
+    assert !f.wrong.contains(SKIPPED)
+    assert !f.wrong.contains(LOOSE)
+    assert !f.wrong.contains(OTHER)
+    assert f.wrong == []
+    // Nothing that ran gets published, and nothing that it ran in is used again.
+    for end in PUBLISHED { assert !f.ends.contains(end) }
+    assert f.ends.contains(LATE) && f.ends.contains(REFUSED)
+    assert f.states == 3603
+}
+
+test "straight road" {
+    let f = explore(Card {}, true)?
+    assert f.wrong == [] && f.ends.contains(ALONE) && f.ends.contains(REUSED)
+    assert f.states == 93
+}
+
+// The assumption everything rests on. On a card without it the same host goes the same road to every one of these ends:
+// it takes the output for complete, publishes what was in the memory before, or what the submission before computed,
+// and gives memory away that the card still writes to.
+test "straight road without order" {
+    let f = explore(Card { ordered: false }, true)?
+    for why in [EARLY, LOOSE, WRONG, OLD] { assert f.wrong.contains(why) }
+    // The rules of the CPU's side hold even so.
+    for why in [LOST, TWICE, DOUBLE, UNREAD, SKIPPED, OTHER] { assert !f.wrong.contains(why) }
+    assert f.wrong.len() == 4 && f.states == 163
+}

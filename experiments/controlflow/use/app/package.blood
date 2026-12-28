@@ -1,0 +1,1 @@
+Package { name: "app", deps: [Dep { name: "flow", source: .Path { path: "../flow" } }] }

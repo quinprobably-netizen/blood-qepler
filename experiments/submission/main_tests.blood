@@ -1,0 +1,45 @@
+namespace submission
+
+// The answers of the program that release.sh compares only by digest, or that nothing else asks for.
+
+priv fn told(move what: str, move kernel: str, move lanes: str) -> Vec<u8> fails { Denied } {
+    let .Some(b) = answer([what, kernel, lanes])? else { return [] }
+    b.into_vec()
+}
+
+test "answers with inputs" {
+    let q = told("q", "offset", "257")?
+    assert q.len() == 257 && q.view_of()[0..3].to_vec() == [3, 10, 17] && q[36] == 255 && q[37] == 6
+    let x = told("x", "offset", "33")?
+    assert x.len() == 132
+    // -2, -1.75, and after 17 of them -2 again.
+    assert x.view_of()[0..8].to_vec() == [0, 0, 0, 0xc0, 0, 0, 0xe0, 0xbf] && x.view_of()[68..72].to_vec() == [0, 0, 0, 0xc0]
+    let code = told("code", "offset", "1")?
+    assert code.len() == 4096
+    let kernels = kernels()
+    for i in 0..4 { assert code.view_of()[0x80 + 0x100 * i..0x140 + 0x100 * i].to_vec() == kernels[i].code }
+    for i in 0..128 { assert code[i] == 0 }
+    for i in 0x440..4096 { assert code[i] == 0 }
+}
+
+test "answers with blocks" {
+    let text = std.text.from_utf8(told("blocks", "dequant", "33")?)?
+    assert text == "block\taddress\tbytes\tplace\tcard
+Role.Code\t0x1240000000\t4096\tPlace.System\treads
+Role.Bank\t0x3456789a00\t512\tPlace.System\treads
+Role.Descriptor\t0x56789abc00\t256\tPlace.System\treads
+Role.Q\t0x7800000101\t33\tPlace.System\treads
+Role.X\t0x9a00001004\t132\tPlace.System\treads
+Role.Out\t0xbcfffffe00\t132\tPlace.System\twrites
+Role.Stack\t0xde00020000\t1703936\tPlace.Video\twrites
+Role.Commands\t0xe100000000\t408\tPlace.System\treads
+Role.Fence\t0xe200000040\t16\tPlace.System\twrites
+"
+}
+
+test "answers with nothing" {
+    for args in [
+        ["fence", "dequant", "1"], ["stack", "dequant", "1"], ["out", "dequant", "1"], ["code", "swap", "1"], ["q", "dequant", "0"], ["x", "dequant", "1025"],
+    ] { assert answer(args)? is .None }
+    assert answer(["blocks"])? is .None && answer([])? is .None
+}

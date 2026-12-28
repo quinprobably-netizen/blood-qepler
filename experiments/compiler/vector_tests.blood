@@ -1,0 +1,789 @@
+namespace gpuc
+
+// The Q8 panel sums, with their loads and stores of four registers and the test that ends a lane.
+// NVIDIA's nine listings, a judge that reads the new words by its own masks, and searches that
+// simply try everything.
+
+/// One of NVIDIA's listings, by the SHA-256 of its 64-bit words and of its text without BRA and
+/// NOP, one per line. The listings are in evidence/q8.
+priv struct Panels { name: str, count: u64, fours: u64, section: str, text: str }
+
+priv fn panel_listings() -> Vec<Panels> { [
+    Panels { name: "q8_panels2", count: 2, fours: 6656, section: "a03ef8a171defb1d90ab4fb49ba98b47f05fec40946cc4fee2af53d5ea28ddb2", text: "6163cfe9387ba5b5d969b6fd3b0f927b0d9a90e7f99df17656806dd140788dad" },
+    Panels { name: "q8_slice2_3251", count: 2, fours: 3251, section: "445f251940d4a589732848dc9648155cd178dc690a80fff530faa73d35f84bfe", text: "cf740e189fc643d02681023a00a98dca19dd78bc7fbfc10167df37fe5f93eaa3" },
+    Panels { name: "q8_slice2_3328", count: 2, fours: 3328, section: "1a597cb793d7edf3f6e13995c7178ed36574cf0d2e7cc4b9ae41bde4798a103b", text: "5942fcbf83ee0760d9c3699b20e92d4cf51cc29b9f194058537b55cf7d230089" },
+    Panels { name: "q8_slice2_3405", count: 2, fours: 3405, section: "ba0a13425dc619e1016a09f6cef4355f143cdad7cf2f219d0f43021f158ebae5", text: "8846068b6c26ce6957cab383eda7c3b00ea870a9340b9fb5c8e2158f232357c9" },
+    Panels { name: "q8_panels8", count: 8, fours: 845, section: "826d671155b4e5abeba39e171d219a5681f191cc7bd497aa445f572b640ebdb9", text: "8149f81a0102a9e3ce91de9f264b97a9be979b51055d4fc683bb576026c231ca" },
+    Panels { name: "q8_slice8_333", count: 8, fours: 333, section: "e336817b623c3138d9dd5383299395166c790dafe06b8e2da413fb1cdbf31922", text: "f7953ac0842d83c19dcfc5a1b5ecaafe9f5c2ca2db1e83b74b8ddb4f6bc6fb2e" },
+    Panels { name: "q8_slice8_422", count: 8, fours: 422, section: "2de72fa0e31c11566c74b69513ff101286f0c1792c06212854b89993e175d6ab", text: "bbb4d0e83c6177cc344dc82d51aab034831c6741fb4b9d5087fe763ba8b52372" },
+    Panels { name: "q8_slice8_423", count: 8, fours: 423, section: "2170c8609b5c2ff3e3ebbbdddbe7c1b13c3896c865d3d2059b440fc497d122d4", text: "052244fb42f063d43dacaf07ad3d13d89169333f667f4901e8e42281b13f7158" },
+    Panels { name: "q8_slice8_512", count: 8, fours: 512, section: "f6c4643a1f91b57af44bf89a9274dfd0cccf6d12ade8c400dc96419ea3296a1c", text: "33950c924251be76461e4984d66d536df86fbaba28267f2cb335a698337aaff7" },
+] }
+
+priv fn Panels.kernel(p: Panels) -> Kernel { panel_sum(p.count, p.fours, p.fours != 6656) }
+
+priv fn q8_panels2() -> Kernel { panel_sum(2, 6656, false) }
+
+/// What the frozen machine has no place for.
+priv struct Lanes { at_least: Vec<u64>, ended: Vec<bool> }
+
+/// The first of four cells behind the pointer in registers a and a + 1. The address has to be a
+/// multiple of 16, and all four cells belong to one buffer.
+priv fn vector_cell(mut m: Machine, lane: u64, a: u64, offset: u64) -> (u64, u64) {
+    let (lo, hi) = (get(m, lane, a), get(m, lane, a + 1))
+    if a % 2 == 0 && a < 254 && lo != EMPTY && hi != EMPTY && offset < 0x800000 {
+        let at = (lo | (hi << 32)) + offset
+        for i in 0..m.regions.len() {
+            let base = m.regions[i].base
+            if at % 16 == 0 && m.regions[i].width == 4 && at >= base && at + 16 <= base + 4 * m.regions[i].cells.len() { return (i, (at - base) / 4) }
+        }
+    }
+    m.fault = true
+    (0, 0)
+}
+
+/// `step` for the forms lanes_tests.blood does not know, for one lane that has not ended.
+priv fn vector_step(mut m: Machine, mut lanes: Lanes, w: u64, t: u64) {
+    let d = (w >> 2) & 255
+    let a = (w >> 10) & 255
+    let da: u64 = 0x3fc00 | 0x3fc
+    let slot = (w >> 23) & 0x3fff
+    if w & ~(da | (0x3fffu64 << 23)) == 0x60c41000001c0002 {
+        if slot >= m.bank.len() || m.bank[slot] == EMPTY {
+            m.fault = true
+            return
+        }
+        let x = get(m, t, a)
+        let sum = if x == EMPTY { EMPTY } else { low(x << 4) + m.bank[slot] }
+        put(mut m, t, d, if sum == EMPTY { EMPTY } else { low(sum) })
+        m.carry[t] = if sum == EMPTY { EMPTY } else { sum >> 32 }
+        return
+    }
+    if w & ~(0x3fc00 | (0x7ffffu64 << 23)) == 0xb3601c00001c001d {
+        // ISETP.GE.U32.AND P0, PT, a, immediate, PT. The top bit of the field is a sign.
+        let limit = (w >> 23) & 0x7ffff
+        let x = get(m, t, a)
+        if limit >= 0x40000 || x == EMPTY { m.fault = true }
+        lanes.at_least[t] = if x >= limit { 1 } else { 0 }
+        return
+    }
+    if w == 0x180000000000003c {
+        if lanes.at_least[t] == EMPTY { m.fault = true }
+        lanes.ended[t] = lanes.at_least[t] == 1
+        return
+    }
+    let loads = w & ~(da | (0xffffffu64 << 23)) == 0xc6800000001c0000
+    if !loads && w & ~da != 0xe6800000001c0000 { return step(mut m, w, t, t + 1) }
+    if d % 4 != 0 || d == 252 {
+        m.fault = true
+        return
+    }
+    let (r, i) = vector_cell(mut m, t, a, if loads { (w >> 23) & 0xffffff } else { 0 })
+    if m.fault { return }
+    for j in 0..4 { if loads { put(mut m, t, d + j, m.regions[r].cells[i + j]) } else { m.regions[r].cells[i + j] = get(m, t, d + j) } }
+}
+
+/// Whole warps, first or last one first. There are no barriers here.
+priv fn run_vectors(words: Vec<u64>, mut m: Machine, last_first: bool) {
+    let total = m.lanes * m.blocks
+    m.regs = Vec.filled(total * 256, EMPTY)
+    m.carry = Vec.filled(total, EMPTY)
+    let lanes = Lanes { at_least: Vec.filled(total, EMPTY), ended: Vec.filled(total, false) }
+    for n in 0..total / 32 {
+        let from = 32 * (if last_first { total / 32 - 1 - n } else { n })
+        for at in 0..words.len() - 1 { for t in from..from + 32 {
+            if !lanes.ended[t] { vector_step(mut m, mut lanes, words[at], t) }
+            if m.fault { return }
+        } }
+    }
+    m.fault = words[words.len() - 1] != 0x18000000001c003c
+}
+
+/// Numbers that need rounding when they are added.
+priv fn uneven(count: u64, seed: u64) -> Vec<u64> { [bits_of(((i * 7919 + seed) % 100003).to_f32() * 0.1 - 3000.0) for i in 0..count] }
+
+/// The whole launch and `more` blocks. The panels and the result lie across a 4 GiB line and end with
+/// their last vector, so any other access faults.
+priv fn panels_machine(p: Panels, more: u64 = 0) -> Machine {
+    let m = machine(256, (p.fours + 255) / 256 + more)
+    bind_buffer(mut m, 0x140, 0x300000000 - 16 * (p.fours / 2), 4, uneven(4 * p.count * p.fours, 1))
+    bind_buffer(mut m, 0x148, 0x500000000 - 16 * 100, 4, Vec.filled(4 * p.fours, EMPTY))
+    m
+}
+
+priv fn sums_panels(p: Panels, words: Vec<u64>) -> bool {
+    let start = panels_machine(p)
+    // One more block does nothing if lanes past the end leave, also where the last one was full.
+    // Without the bound its first vector is outside.
+    for (more, last_first) in [(0u64, false), (0, true), (1, false), (1, true)] {
+        let m = panels_machine(p, more)
+        run_vectors(words, mut m, last_first)
+        if more > 0 && p.fours == 6656 {
+            if !m.fault { return false }
+            continue
+        }
+        if m.fault || m.regions[0].cells != start.regions[0].cells { return false }
+        for i in 0u64..4 * p.fours {
+            let sum = real(start.regions[0].cells[i])
+            for k in 1..p.count { sum += real(start.regions[0].cells[4 * k * p.fours + i]) }
+            if m.regions[1].cells[i] != bits_of(sum) { return false }
+        }
+        for t in 0..m.lanes * m.blocks { if get(m, t, 1) != 0x2000 { return false } }
+    }
+    true
+}
+
+priv fn digest(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text).view_of())) }
+
+test "vector listings" {
+    let all = panel_listings()
+    for i in 0..9 {
+        let p = all[i].clone()
+        assert NAMES[5 + i] == p.name
+        // The words that `gpuc section` prints, and the instructions of `gpuc listing`.
+        assert digest(answer(["section", p.name.clone()])?) == p.section
+        let b = compile(p.kernel())?
+        let text: str = ""
+        for x in b.slots { text.push("${render(x)}\n") }
+        assert digest(text) == p.text
+        // From the containers. Two pointers, no shared words, and EXIT in the last place.
+        assert b.registers == (if p.count == 2 { 16 } else { 37 }) && b.argument_bytes == 16 && b.shared_bytes == 0 && b.lanes == 256
+        assert b.exit_at == (if i == 0 { 0x98 } else if p.count == 2 { 0xa8 } else { 0x1b8 })
+        assert b.exits == (if i == 0 { [0x98u64] } else if p.count == 2 { [0x30u64, 0xa8] } else { [0x30u64, 0x1b8] })
+        assert b.block_reads == [0x10u64] && b.least_lanes == 256 && b.launch is .None
+        assert sums_panels(p, words_of(b.slots)?)
+    }
+    // Counted by hand from the listing.
+    assert compile(all[0].kernel())?.live == [1, 2, 3, 4, 3, 4, 5, 9, 10, 12, 11, 10, 9, 8, 7, 1, 0]
+}
+
+test "vector launch is exact" {
+    for p in panel_listings() {
+        for lanes in [1u64, 64, 255, 257, 512, 1024] { assert refusal(try { compile(Kernel { lanes, ..p.kernel() })?.registers }) == .Some(.TimingUnproven) }
+        assert refusal(try { compile(Kernel { shared_words: 1, ..p.kernel() })?.registers }) == .Some(.TimingUnproven)
+        // Without the bound, or with one where the listing has none.
+        assert refusal(try { compile(panel_sum(p.count, p.fours, p.fours == 6656))?.registers }) is .Some(_)
+        for (count, fours) in [(p.count + 1, p.fours), (p.count - 1, p.fours), (p.count, p.fours + 2)] {
+            let why = refusal(try { compile(panel_sum(count, fours, true))?.registers })
+            assert why == .Some(.TimingUnproven) || why is .Some(.Unsupported(_))
+        }
+    }
+    let k = q8_panels2()
+    let changes: Vec<(u64, Node)> = [
+        (2, .MulAdd { of: 1, by: 64, plus: 0 }),
+        (3, .LoadPlus { buffer: 0, index: 2, plus: 6656 }),
+        (4, .Load { buffer: 0, index: 2 }),
+        (4, .LoadPlus { buffer: 1, index: 2, plus: 6656 }),
+        // Equal except for which NaN comes out, and never seen.
+        (5, .Add(4, 3)),
+        (5, .Mul(3, 4)),
+        (6, .Store { buffer: 0, index: 2, value: 5 }),
+        (6, .Store { buffer: 1, index: 2, value: 3 }),
+        (6, .Store { buffer: 1, index: 0, value: 5 }),
+    ]
+    for (at, node) in changes {
+        let nodes = k.nodes.clone()
+        nodes[at] = node
+        let other = Kernel { nodes, ..q8_panels2() }
+        let _ = words_of(draft(other, 24)?)?
+        assert refusal(try { compile(other)?.registers }) == .Some(.TimingUnproven)
+    }
+}
+
+test "vector damaged references" {
+    // Every bit of the three shapes.
+    let all = panel_listings()
+    for i in [0u64, 1, 4] {
+        let k = all[i].kernel()
+        let code = lower(k)?
+        let words = words_of(compile(k)?.slots)?
+        for i in 0..words.len() { for bit in 0..64 {
+            let bad = words.clone()
+            bad[i] = bad[i] ^ (1u64 << bit)
+            assert !(refusal(try { recognise(code, slots_of(bad)?)?.regs.len() }) is .None)
+        } }
+    }
+}
+
+test "vector drafts" {
+    // Fewer registers than the 16 and 37 of the references, and still the same sums. No delays
+    // for them.
+    let all = panel_listings()
+    for (i, least) in [(0u64, 12u64), (1, 12), (4, 36)] {
+        let p = all[i].clone()
+        assert fewest(lower(p.kernel())?, [1], 20000)? == least
+        for n in [least, least + 1, least + 4, 40] {
+            let slots = draft(p.kernel(), n)?
+            assert sums_panels(p, words_of(slots)?)
+            assert refusal(try { seal(slots)?.len() }) == .Some(.TimingUnproven)
+        }
+    }
+    // The source order needs 11 at once, the reference 12. The groups cost the source one more.
+    let code = lower(q8_panels2())?
+    let seen = recognise(code, slots_of(words_of(compile(q8_panels2())?.slots)?)?)?.code
+    assert (fewest(code, [1], 100000)?, most_live(code)?) == (12, 11) && (fewest(seen, [1], 100000)?, most_live(seen)?) == (12, 12)
+    assert !any_groups(code, ranges(code)?, declared(code), 11, mut Vec.filled(code.classes.len(), UNPLACED), 0)
+    assert refusal(try { draft(q8_panels2(), 11)?.len() }) == .Some(.NoCapacity { registers: 11, live: 11 })
+}
+
+/// Arguments 0 and 3 are only read, 1 is read and written, 2 and 4 are results. Vectors first.
+priv fn vector_kernel(mut state: u64) -> Kernel {
+    let k = Kernel {
+        params: [.Buffer(.F32x4), .Buffer(.F32x4), .Buffer(.F32x4), .Buffer(.F32), .Buffer(.F32)],
+        lanes: 64,
+        nodes: [.LaneX, .BlockX, .MulAdd { of: 1, by: 64, plus: 0 }, .AsSigned(2), .Load { buffer: 0, index: 2 }, .Load { buffer: 3, index: 2 }],
+    }
+    let fours: Vec<u64> = [4]
+    let floats: Vec<u64> = [5]
+    let rounds = 5 + next_random(mut state) % 10
+    // In two of three kernels some lanes end, before or after the first stores.
+    let leave = next_random(mut state) % (rounds + rounds / 2)
+    for round in 0..rounds {
+        let at = k.nodes.len()
+        if round == leave {
+            k.nodes.push(.LeaveFrom { index: next_random(mut state) % 3, limit: 1 + next_random(mut state) % 130 })
+            continue
+        }
+        let index = 2 + next_random(mut state) % 2
+        let pick = next_random(mut state) % 9
+        if pick < 3 { k.nodes.push(if pick == 0 { .Load { buffer: 0, index } } else if pick == 1 { .Load { buffer: 1, index } } else { .LoadPlus { buffer: 0, index, plus: 6656 } }) }
+        else if pick == 3 {
+            k.nodes.push(.Store { buffer: 1, index, value: choose(fours, mut state) })
+            continue
+        } else if pick < 7 {
+            let (x, y) = (choose(fours, mut state), choose(fours, mut state))
+            k.nodes.push(if pick == 4 { .Mul(x, y) } else { .Add(x, y) })
+        } else {
+            let (x, y) = (choose(floats, mut state), choose(floats, mut state))
+            k.nodes.push(if pick == 7 { .Load { buffer: 3, index } } else { .Add(x, y) })
+            floats.push(at)
+            continue
+        }
+        fours.push(at)
+    }
+    k.nodes.push(.Store { buffer: 2, index: 2, value: fours[fours.len() - 1] })
+    k.nodes.push(.Store { buffer: 4, index: 3, value: floats[floats.len() - 1] })
+    k
+}
+
+/// `k` for blocks that start far away. The bound looks at the lane alone, because every other number
+/// is past what a bound can hold. Each buffer keeps to one way of reading the index, which matters
+/// once it is negative.
+priv fn far_kernel(k: Kernel, signed: Vec<bool>) -> Kernel {
+    let by = [if s { 3u64 } else { 2 } for s in signed]
+    Kernel { nodes: [match n {
+        .LeaveFrom { limit, .. } => .LeaveFrom { index: 0, limit },
+        .Load { buffer, .. } => .Load { buffer, index: by[buffer] },
+        .LoadPlus { buffer, plus, .. } => .LoadPlus { buffer, index: by[buffer], plus },
+        .Store { buffer, value, .. } => .Store { buffer, index: by[buffer], value },
+        _ => n,
+    } for n in k.nodes], ..k.clone() }
+}
+
+/// The arguments and the numbers in the buffers stay the same. The buffers sit where the lanes of
+/// block `first` and the next should look.
+priv fn vector_machine_from(first: u64, signed: Vec<bool>) -> Machine {
+    let m = vector_machine()
+    m.first_block = first
+    if first == 0 { return m }
+    let index = low(64 * first)
+    for r in 0..5 {
+        let size: u64 = if r < 3 { 16 } else { 4 }
+        // Room below the pointers for a negative offset, and the floats away from the vectors.
+        let up: u64 = if r < 3 { 16 } else { 48 }
+        m.bank[0x144 / 4 + 2 * r] += up
+        m.regions[r].base += up << 32
+        if signed[r] && index >= 0x80000000 { m.regions[r].base -= size * (0x100000000 - index) } else { m.regions[r].base += size * index }
+    }
+    m
+}
+
+priv fn vector_machine() -> Machine {
+    let m = machine(64, 2)
+    bind_buffer(mut m, 0x140, 0x1fffffc00, 4, uneven(4 * (6656 + 128), 5))
+    bind_buffer(mut m, 0x148, 0x2fffff900, 4, uneven(4 * 128, 77))
+    bind_buffer(mut m, 0x150, 0x3fffffe80, 4, Vec.filled(4 * 128, EMPTY))
+    bind_buffer(mut m, 0x158, 0x4ffffff80, 4, uneven(128, 9))
+    bind_buffer(mut m, 0x160, 0x5fffffe80, 4, Vec.filled(128, EMPTY))
+    m
+}
+
+/// The cell of the source's element `plus` places after number `index`, by the pointer that the
+/// kernel gets. Outside the buffer this traps.
+priv fn source_cell(m: Machine, k: Kernel, buffer: u64, index: u64, number: u64, plus: u64) -> u64 {
+    let at = 0x140 / 4 + 2 * buffer
+    let pointer = m.bank[at] | (m.bank[at + 1] << 32)
+    let size: u64 = if k.params[buffer] == .Buffer(.F32x4) { 16 } else { 4 }
+    let start = if k.nodes[index] is .AsSigned(_) && number >= 0x80000000 { pointer - size * (0x100000000 - number) } else { pointer + size * number }
+    (start + size * plus - m.regions[buffer].base) / 4
+}
+
+/// Run the source, one node at a time for every lane. Every value has four parts here.
+priv fn evaluate_vectors(k: Kernel, mut m: Machine) {
+    let v: Vec<Vec<u64>> = []
+    let ended = Vec.filled(128, false)
+    for n in k.nodes {
+        let out: Vec<u64> = []
+        if n is .LeaveFrom { index, limit } { for t in 0..128 { ended[t] = ended[t] || v[index][4 * t] >= limit } }
+        for t in 0..128 { for j in 0..4 {
+            if ended[t] {
+                out.push(EMPTY)
+                continue
+            }
+            out.push(match n {
+                .LaneX => t % 64,
+                .BlockX => m.first_block + t / 64,
+                .MulAdd { of, by, plus } => low(v[of][4 * t] * by + v[plus][4 * t]),
+                .AsSigned(a) => v[a][4 * t],
+                .Load { buffer, index } => m.regions[buffer].cells[source_cell(m, k, buffer, index, v[index][4 * t], 0) + (if buffer == 3 { 0 } else { j })],
+                .LoadPlus { buffer, index, plus } => m.regions[buffer].cells[source_cell(m, k, buffer, index, v[index][4 * t], plus) + j],
+                .Store { buffer, index, value } => {
+                    let at = source_cell(m, k, buffer, index, v[index][4 * t], 0) + (if buffer == 4 { 0 } else { j })
+                    m.regions[buffer].cells[at] = v[value][4 * t + j]
+                    0
+                }
+                .Mul(a, b) => bits_of(real(v[a][4 * t + j]) * real(v[b][4 * t + j])),
+                .Add(a, b) => bits_of(real(v[a][4 * t + j]) + real(v[b][4 * t + j])),
+                _ => EMPTY,
+            })
+        } }
+        v.push(move out)
+    }
+}
+
+@derive(Copy, Eq, std.Show)
+priv struct Vectors { kernels: u64 = 0, instructions: u64 = 0, bounded: u64 = 0, tight: u64 = 0, above_live: u64 = 0, most_registers: u64 = 0 }
+
+/// From source to the result of the judge, twice per kernel, in blocks from `first` on.
+priv fn vector_runs(seed: u64, kernels: u64, first: u64 = 0) -> Vectors fails { Refused } {
+    let state = seed
+    let seen = Vectors {}
+    for _ in 0..kernels {
+        let k = vector_kernel(mut state)
+        let signed = Vec.filled(5, false)
+        if first > 0 {
+            for r in 0..5 { signed[r] = next_random(mut state) % 2 == 0 }
+            k = far_kernel(k, signed)
+        }
+        let want = vector_machine_from(first, signed)
+        evaluate_vectors(k, mut want)
+        let code = lower(k)?
+        seen.kernels += 1
+        seen.instructions += code.insts.len()
+        if code.insts.find_index({ i => i.op == .ExitIf }) is .Some(_) { seen.bounded += 1 }
+        for c in [code.clone(), reorder(code, random_legal(edges_before(code), carry_chains(code), code.insts.len(), mut state))?] {
+            let n = fewest(c, [1], 20000) catch { Refused { .. } => 0 }
+            if n > 0 {
+                seen.tight += 1
+                seen.above_live += n - most_live(c)?
+                seen.most_registers = std.num.max(seen.most_registers, n)
+            }
+            let file = limits(if n > 0 { n } else { 120 })
+            let regs = allocate(c, file, 200000)?
+            replay_allocation(c, regs, file)?
+            let words = words_of(place(c, regs)?)?
+            let again = recognise(code, slots_of(words)?)?
+            assert words_of(place(again.code, again.regs)?)? == words
+            for last_first in [false, true] {
+                let m = vector_machine_from(first, signed)
+                run_vectors(words, mut m, last_first)
+                assert !m.fault
+                for r in [1u64, 2, 4] { assert m.regions[r].cells == want.regions[r].cells }
+            }
+        }
+    }
+    seen
+}
+
+test "vector random kernels" {
+    // The search for the fewest registers gave up on the other 46 versions, which got 120.
+    assert vector_runs(128, 60)? == Vectors { kernels: 60, instructions: 2706, bounded: 35, tight: 74, above_live: 3, most_registers: 32 }
+}
+
+test "vector random kernels far away" {
+    // From block 2^24 on, the high half of the product matters. From 2^25 on, the index as a signed
+    // number is negative.
+    assert vector_runs(7, 20, 0x1000000)? == Vectors { kernels: 20, instructions: 790, bounded: 16, tight: 24, above_live: 0, most_registers: 25 }
+    assert vector_runs(19, 20, 0x2800000)? == Vectors { kernels: 20, instructions: 875, bounded: 10, tight: 22, above_live: 0, most_registers: 33 }
+}
+
+/// One or two loads of four words, up to four sums of any two words, stores, and sometimes a place
+/// where lanes leave. Few enough instructions to try every order.
+/// With `carries`, the address and sometimes a second one are computed, so that the lanes may leave
+/// between the two halves.
+priv fn small_vectors(mut state: u64, carries: bool) -> Code {
+    let c = Code {
+        insts: [Inst { op: .StackTop, d: .Val(0), b: .Bank(0x44) }, one_word(.LaneX, 1), one_word(.LaneX, 2)],
+        classes: [.Word, .Word, .Word],
+        pairs: [(1, 2)],
+        pins: [(0, 1)],
+        live_out: [0],
+    }
+    if carries {
+        c.pairs.clear()
+        for _ in 0..1 + next_random(mut state) % 2 {
+            let lo = c.classes.len()
+            c.insts.push(Inst { op: .ScaleAddLow16, d: .Val(lo), a: .Val(1), b: .Bank(0x140), carry: .Some(lo + 2) })
+            c.insts.push(Inst { op: .MulHighU32, d: .Val(lo + 1), a: .Val(1), b: .Bank(0x144), c: .Val(2), carry: .Some(lo + 2) })
+            c.classes.append_copy([.Word, .Word, .Carry])
+            c.pairs.push((lo, lo + 1))
+        }
+    }
+    let (lo, hi) = c.pairs[c.pairs.len() - 1]
+    let address: Arg = .Pair(lo, hi)
+    let given = c.classes.len()
+    for _ in 0..1 + next_random(mut state) % 2 {
+        let first = c.classes.len()
+        c.insts.push(Inst { op: .Load128, d: .Four(first), a: address, b: .Imm(if next_random(mut state) % 3 == 0 { 0x1a000 } else { 0 }) })
+        c.classes.append_copy([.Word, .Word, .Word, .Word])
+        c.fours.push(first)
+    }
+    let words: Vec<u64> = [v for v in given..c.classes.len()]
+    let first = c.classes.len()
+    let sums = if next_random(mut state) % 2 == 0 { 4 } else { next_random(mut state) % 4 }
+    for i in 0..sums {
+        c.insts.push(Inst { op: .AddF32, d: .Val(first + i), a: .Val(choose(words, mut state)), b: .Val(choose(words, mut state)) })
+        c.classes.push(.Word)
+    }
+    if sums == 4 { c.fours.push(first) }
+    for _ in 0..next_random(mut state) % 3 { c.insts.push(Inst { op: .Store128, d: .Four(choose(c.fours, mut state)), a: address }) }
+    if next_random(mut state) % 2 == 0 {
+        let flag = c.classes.len()
+        c.classes.push(.Pred)
+        // Instruction 4 is the second half of the first address.
+        let at = if carries && next_random(mut state) % 2 == 0 { 4 } else { 2 + next_random(mut state) % (c.insts.len() - 1) }
+        let rest = c.insts.slice(at, c.insts.len())
+        c.insts.truncate(at)
+        c.insts.push(Inst { op: .TestAtLeast, a: .Val(1), b: .Imm(7), pred: .Some(flag) })
+        c.insts.push(Inst { op: .ExitIf, pred: .Some(flag) })
+        c.insts.append_copy(rest)
+    }
+    c.insts.push(Inst { op: .Exit })
+    // Lanes that leave take the lasting values with them, so those are written before.
+    let gone = c.insts.find_index({ i => i.op == .ExitIf }) ?? c.insts.len()
+    let early: Vec<u64> = []
+    for at in 0..gone { early.append_copy(c.insts[at].effects().writes) }
+    for v in 1..c.classes.len() {
+        if c.classes[v] != .Word { continue }
+        if next_random(mut state) % 12 == 0 && early.contains(v) { c.live_out.push(v) }
+        if next_random(mut state) % 24 == 0 { c.pins.push((v, 2 + next_random(mut state) % 14)) }
+    }
+    c
+}
+
+/// Every value that takes registers, in the groups that `Code` declares, and then the others.
+priv fn declared(code: Code) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for v in code.fours { out.push([v, v + 1, v + 2, v + 3]) }
+    for (lo, hi) in code.pairs { out.push([lo, hi]) }
+    for v in 0..code.classes.len() { if code.classes[v] == .Word && out.find_index({ g => g.contains(v) }) is .None { out.push([v]) } }
+    out
+}
+
+/// Random registers below 16 that pass the checker, if a few tries find any.
+priv fn vector_registers(code: Code, mut state: u64) -> Option<Vec<u64>> {
+    let groups = declared(code)
+    for _ in 0..300 {
+        let regs = [flag_of(c) for c in code.classes]
+        for g in groups {
+            let r = next_random(mut state) % (16 / g.len()) * g.len()
+            for i in 0..g.len() { regs[g[i]] = if g[0] == 0 { 1 } else { r + i } }
+        }
+        if passes(try { check_allocation(code, regs, limits(16))?; 0u64 }) { return .Some(regs) }
+    }
+    .None
+}
+
+/// Ask about random small codes, and about four damaged versions of each.
+priv fn vector_matches(seed: u64, codes: u64, carries: bool = false) -> Matched fails { Refused } {
+    let state = seed
+    let seen = Matched {}
+    for _ in 0..codes {
+        let code = small_vectors(mut state, carries)
+        let moved = reorder(code, random_legal(edges_before(code), carry_chains(code), code.insts.len(), mut state))?
+        let .Some(regs) = vector_registers(moved, mut state) else { continue }
+        let slots = place(moved, regs)?
+        let found = recognise(code, slots)?
+        assert place(found.code, found.regs)? == slots
+        seen.found += 1
+        for _ in 0..4 {
+            let bad = damaged(slots, 16, mut state)
+            if bad == slots { continue }
+            let why = refusal(try { recognise(code, bad)?.regs.len() })
+            assert (why is .None) == any_match(code, bad, mut []) && why != .Some(.SearchLimit)
+            if why is .None { seen.damaged_found += 1 } else { seen.damaged_refused += 1 }
+        }
+    }
+    seen
+}
+
+test "vector match against every order" {
+    assert vector_matches(416, 500)? == Matched { found: 381, damaged_found: 111, damaged_refused: 884 }
+}
+
+test "vector match with carries and exits" {
+    assert vector_matches(77, 150, true)? == Matched { found: 88, damaged_found: 17, damaged_refused: 203 }
+    // In every third code the lanes leave between the two halves of an address.
+    let state: u64 = 78
+    let inside: u64 = 0
+    for _ in 0..150 {
+        let code = small_vectors(mut state, true)
+        let gone = code.insts.find_index({ i => i.op == .ExitIf }) ?? 0
+        if carry_chains(code).find_index({ c => c.0 < gone && gone < c.1 }) is .Some(_) { inside += 1 }
+    }
+    assert inside == 47
+}
+
+/// Is there any assignment at all? One group after the other, with no memory of dead ends.
+priv fn any_groups(code: Code, all: Vec<Range>, groups: Vec<Vec<u64>>, registers: u64, mut regs: Vec<u64>, at: u64) -> bool {
+    if at == groups.len() { return true }
+    let g = groups[at].clone()
+    let r: u64 = 0
+    while r + g.len() <= registers {
+        let ok = true
+        for i in 0..g.len() {
+            let pinned = code.pins.contains((g[i], r + i))
+            if !pinned && (r + i == 1 || code.pins.find_index({ p => p.0 == g[i] }) is .Some(_)) { ok = false }
+            for v in 0..regs.len() { if regs[v] == r + i && all[v].overlaps(all[g[i]]) { ok = false } }
+        }
+        if ok {
+            for i in 0..g.len() { regs[g[i]] = r + i }
+            if any_groups(code, all, groups, registers, mut regs, at + 1) { return true }
+            for v in g { regs[v] = UNPLACED }
+        }
+        r += g.len()
+    }
+    false
+}
+
+/// Loads of four words, single words, pairs and stored sums with lives of every length.
+priv fn mixed_groups(mut state: u64) -> Code {
+    let c = Code {
+        insts: [Inst { op: .StackTop, d: .Val(0), b: .Bank(0x44) }, one_word(.LaneX, 1), one_word(.LaneX, 2)],
+        classes: [.Word, .Word, .Word],
+        pairs: [(1, 2)],
+        pins: [(0, 1)],
+        live_out: [0],
+    }
+    let words: Vec<u64> = [1, 2]
+    let single: Vec<u64> = []
+    for _ in 0..4 + next_random(mut state) % 5 {
+        let v = c.classes.len()
+        let pick = next_random(mut state) % 6
+        let count: u64 = if pick == 0 || pick == 5 { 4 } else { 1 }
+        if pick == 0 { c.insts.push(Inst { op: .Load128, d: .Four(v), a: .Pair(1, 2), b: .Imm(0) }) }
+        else { for i in 0..count { c.insts.push(product(v + i, choose(words, mut state), choose(words, mut state))) } }
+        for i in 0..count {
+            c.classes.push(.Word)
+            words.push(v + i)
+        }
+        if count == 4 { c.fours.push(v) } else { single.push(v) }
+    }
+    if single.len() >= 2 && next_random(mut state) % 2 == 0 {
+        let lo = single.swap_remove(next_random(mut state) % single.len()) catch { NotFound { .. } => return c }
+        c.pairs.push((lo, single[next_random(mut state) % single.len()]))
+    }
+    c.insts.push(Inst { op: .Exit })
+    c
+}
+
+/// Codes and limits that fit, that do not, and that do not although enough registers are free. An allocator that gives up
+/// after its steps has said nothing, so it counts for none of these. Any answer has to be the right one.
+priv fn vector_fits(seed: u64, codes: u64) -> (u64, u64, u64) fails { Refused } {
+    let state = seed
+    let fits: u64 = 0
+    let ruled_out: u64 = 0
+    let beyond_live: u64 = 0
+    for turn in 0..codes {
+        let code = mixed_groups(mut state)
+        // Every other code has values fixed, in places that often do not suit their group.
+        if turn % 2 == 1 {
+            for _ in 0..2 {
+                let v = 1 + next_random(mut state) % (code.classes.len() - 1)
+                if code.pins.find_index({ p => p.0 == v }) is .None { code.pins.push((v, 2 + next_random(mut state) % 8)) }
+            }
+        }
+        let all = ranges(code)?
+        let live = most_live(code)?
+        for n in live..live + 4 {
+            let truth = any_groups(code, all, declared(code), n, mut Vec.filled(all.len(), UNPLACED), 0)
+            let got = refusal(try { allocate(code, limits(n), 200000)?.len() })
+            if got == .Some(.SearchLimit) { continue }
+            assert truth == (got is .None)
+            if truth { fits += 1 } else { ruled_out += 1 }
+            if !truth && n > live { beyond_live += 1 }
+        }
+    }
+    (fits, ruled_out, beyond_live)
+}
+
+test "vector allocator against brute force" {
+    assert vector_fits(88, 300)? == (247, 953, 673)
+    // It gives up once for each of these, on a code with fixed values that has no room.
+    for seed in [1000811u64, 1001952] {
+        let (fits, ruled_out, _) = vector_fits(seed, 20)?
+        assert fits + ruled_out == 79
+    }
+}
+
+test "vector groups stay whole" {
+    let p = recognise(lower(q8_panels2())?, slots_of(words_of(compile(q8_panels2())?.slots)?)?)?
+    let first = p.code.fours[0]
+    let broken: Option<Why> = .Some(.PairBroken { low: first, high: first + 3 })
+    // Far from everything else, so only the rule can refuse it. Aligned for a pair, then not at
+    // all, then with two halves exchanged, then with one word astray.
+    for places in [[18u64, 19, 20, 21], [21, 22, 23, 24], [22, 23, 20, 21], [20, 21, 22, 24]] {
+        let regs = p.regs.clone()
+        for i in 0..4 { regs[first + i] = places[i] }
+        assert why_not(p.code, regs, limits(32)) == (broken, broken)
+    }
+    let regs = p.regs.clone()
+    for i in 0..4 { regs[first + i] = 20 + i }
+    assert why_not(p.code, regs, limits(32)) == (.None, .None)
+    // A pin on any of the four settles all of them. One on a wrong register is refused before any
+    // search, so a single step is enough.
+    for i in 0..4 { for r in 16..28 {
+        let code = p.code.clone()
+        code.pins.push((first + i, r))
+        let got = try { allocate(code, limits(32), if r % 4 == i { 100000 } else { 1 })? }
+        if r % 4 == i { for j in 0..4 { assert got?[first + j] == r - i + j } } else { assert got is .Err(Refused { why: .PairBroken { .. } }) }
+    } }
+}
+
+test "vector malformed code" {
+    let code = lower(q8_panels2())?
+    let slots = compile(q8_panels2())?.slots
+    let load = code.insts.find_index({ i => i.op == .Load128 }) ?? 0
+    let store = code.insts.find_index({ i => i.op == .Store128 }) ?? 0
+    let four = code.fours[0]
+    for d in [Arg.Four(std.u64.MAX), .Four(std.u64.MAX - 2), .Four(code.classes.len()), .Four(four + 1), .Val(four), .Absent] {
+        for at in [load, store] {
+            let bad = code.clone()
+            bad.insts[at].d = d
+            assert refusal(try { check_code(bad)?; 0u64 }) == .Some(.Malformed(at))
+            assert refusal(try { recognise(bad, slots)?.regs.len() }) == .Some(.Malformed(at))
+        }
+    }
+    // Declared as well, so only its size is wrong.
+    for v in [std.u64.MAX, std.u64.MAX - 2, code.classes.len()] {
+        let bad = code.clone()
+        bad.insts[load].d = .Four(v)
+        bad.fours.push(v)
+        assert refusal(try { check_code(bad)?; 0u64 }) == .Some(.Malformed(load))
+    }
+    let end = code.insts.len()
+    for v in [std.u64.MAX, std.u64.MAX - 2, code.classes.len(), code.classes.len() - 2, four, four + 2, code.pairs[0].0] {
+        let bad = code.clone()
+        bad.fours.push(v)
+        assert refusal(try { check_code(bad)?; 0u64 }) == .Some(.Malformed(end))
+        assert refusal(try { allocate(bad, limits(32), 1000)?.len() }) == .Some(.Malformed(end))
+    }
+    // Slots with registers that do not exist are refused before anything is added to them.
+    for r in [ZERO_REG - 3, ZERO_REG, CARRY, std.u64.MAX] {
+        let bad = slots.clone()
+        bad[7].d = .Reg(r)
+        assert refusal(try { recognise(code, bad)?.regs.len() }) == .Some(.Unmatched(7))
+    }
+}
+
+test "vector words" {
+    let slots = compile(q8_panels2())?.slots
+    let (load, store) = (slots[7], slots[15])
+    assert load.op == .Load128 && store.op == .Store128
+    for x in [load, store] {
+        for r in 0..258 {
+            let y = Slot { d: .Reg(r), ..x }
+            if r % 4 == 0 && r < 252 { assert decode(encode(y)?)? == y } else { assert refusal(try { encode(y)? }) == .Some(.NoEncoding(x.op)) }
+        }
+        // The same register number in the word, without the check of `encode`.
+        let odd = encode(x)? + (2u64 << 2)
+        assert refusal(try { decode(odd)? ; 0u64 }) == .Some(.UnknownWord(odd))
+    }
+    for (offset, ok) in [(0u64, true), (0x1a000, true), (16, true), (0x1fff0, true), (4, false), (8, false), (0x1a001, false), (0x20000, false), (0x34000, false), (0x800000, false), (std.u64.MAX, false)] {
+        assert refusal(try { encode(Slot { b: .Imm(offset), ..load })? }) is .None == ok
+    }
+    // Numbers in the literal field land where the listings have them.
+    assert encode(Slot { b: .Imm(0xd4d0), ..load })? - encode(load)? == 0xd4d0u64 << 23
+    let test_index = Slot { op: .TestAtLeast, a: .Reg(0), b: .Imm(0x34d) }
+    assert encode(test_index)? == 0xb3601c01a69c001d && encode(Slot { op: .ExitIf })? == 0x180000000000003c
+    for (limit, ok) in [(0u64, true), (0xfff, true), (0x1000, false), (0x40000, false), (std.u64.MAX, false)] {
+        assert refusal(try { encode(Slot { b: .Imm(limit), ..test_index })? }) is .None == ok
+    }
+}
+
+test "vector addresses are shared only if equal" {
+    let k = q8_panels2()
+    let ops = [i.op for i in lower(k)?.insts]
+    assert [op for op in ops if op == .ScaleAddLow16].len() == 2
+    // The same number read as signed is another address, and so is another buffer.
+    k.nodes[4] = .AsSigned(2)
+    k.nodes[5] = .LoadPlus { buffer: 0, index: 4, plus: 6656 }
+    k.nodes[6] = .Load { buffer: 1, index: 2 }
+    k.nodes.push(.Load { buffer: 0, index: 4 })
+    let more = [i.op for i in lower(k)?.insts]
+    assert [op for op in more if op == .MulHighU32].len() == 2 && [op for op in more if op == .MulHighS32].len() == 1
+}
+
+/// One node once lanes 40 to 63 have ended.
+priv fn after(node: Node) -> Kernel { Kernel { params: [.Buffer(.F32x4)], lanes: 64, shared_words: 64, nodes: [.LaneX, .LeaveFrom { index: 0, limit: 40 }, node] } }
+
+test "vector lanes that end" {
+    let _ = check(after(.SharedStore { index: 0, value: 0 }))?
+    let _ = check(after(.LeaveFrom { index: 0, limit: 7 }))?
+    assert refusal(try { check(after(.Barrier))?.len() }) == .Some(.Unsupported(2))
+    assert refusal(try { check(after(.ShuffleXor1(0)))?.len() }) == .Some(.OutOfBounds(2))
+    for node in [Node.LeaveFrom { index: 1, limit: 7 }, .LeaveFrom { index: 5, limit: 7 }, .LeaveFrom { index: 0, limit: 0x100000000 }] {
+        assert refusal(try { check(after(node))?.len() }) == .Some(.Type(2))
+    }
+    assert refusal(try { lower(after(.LeaveFrom { index: 0, limit: 0x1000 }))?.insts.len() }) == .Some(.Unsupported(2))
+
+    // Nothing crosses the place where lanes leave, whichever way it moves, and an exit reads a test
+    // and not a carry.
+    let code = lower(panel_listings()[1].kernel())?
+    let gone = code.insts.find_index({ i => i.op == .ExitIf }) ?? 0
+    let n = code.insts.len()
+    for from in 0..n { for to in 0..n {
+        if from == to || (from < gone) == (to < gone) && from != gone { continue }
+        let order: Vec<u64> = [k for k in 0..n if k != from]
+        order.insert(to, from)?
+        assert refusal(try { reorder(code, order)?.insts.len() }) is .Some(.Order { .. })
+    } }
+    let low = code.insts.find_index({ i => i.op == .ScaleAddLow16 }) ?? 0
+    for (carry, pred) in [(code.insts[low].carry, code.insts[gone].pred), (code.insts[low].carry, Option.None), (Option.None, code.insts[low].carry)] {
+        let split = code.clone()
+        split.insts[gone].carry = carry
+        split.insts[gone].pred = pred
+        assert refusal(try { check_code(split)?; 0u64 }) is .Some(.Malformed(_)) | .Some(.Undefined { .. })
+    }
+}
+
+test "vector source types" {
+    let good = q8_panels2()
+    let _ = check(good)?
+    let floats: Vec<Param> = [.Buffer(.F32x4), .Buffer(.F32), .Scalar]
+    let _ = check(Kernel { params: floats.clone(), nodes: [.LaneX, .Load { buffer: 0, index: 0 }, .Load { buffer: 1, index: 0 }, .Scalar(2)] })?
+    let bad: Vec<Node> = [
+        .LoadPlus { buffer: 1, index: 0, plus: 1 },           // floats have no such form
+        .LoadPlus { buffer: 2, index: 0, plus: 0 },
+        .LoadPlus { buffer: 3, index: 0, plus: 0 },
+        .LoadPlus { buffer: 0, index: 1, plus: 0 },           // a vector is not an index
+        .LoadPlus { buffer: 0, index: 9, plus: 0 },
+        .LoadPlus { buffer: 0, index: 0, plus: 0x100000000 },
+        .LoadPlus { buffer: 0, index: 0, plus: std.u64.MAX },
+        .Store { buffer: 0, index: 0, value: 2 },             // a float into a buffer of vectors
+        .Store { buffer: 1, index: 0, value: 1 },
+        .Add(1, 2), .Add(2, 1), .Mul(1, 3), .Add(1, 0),       // four floats and one number
+        .Add(0, 0), .Mul(0, 0),                               // two indexes, so equal types and still wrong
+        .ShuffleXor1(1), .ToF32(1), .AsSigned(1),
+    ]
+    for node in bad {
+        let k = Kernel { params: floats.clone(), nodes: [.LaneX, .Load { buffer: 0, index: 0 }, .Load { buffer: 1, index: 0 }, .Scalar(2), node] }
+        assert refusal(try { check(k)?.len() }) == .Some(.Type(4))
+    }
+    // Well typed, and no listing has the offset.
+    for plus in [0x2000u64, 6656 * 2, 0xffffffff] {
+        let nodes = good.nodes.clone()
+        nodes[4] = .LoadPlus { buffer: 0, index: 2, plus }
+        assert refusal(try { lower(Kernel { nodes, ..q8_panels2() })?.insts.len() }) == .Some(.Unsupported(4))
+    }
+}

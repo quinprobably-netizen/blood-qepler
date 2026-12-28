@@ -1,0 +1,140 @@
+namespace gpuc
+
+// The carry flag and P0 are two things, and lanes that leave early take the lasting values along.
+// Carry flag and P0 checks for guarded early exits.
+
+priv fn code_why(code: Code) -> Option<Why> {
+    check_code(code) catch { Refused { why } => return .Some(why) }
+    .None
+}
+
+priv fn guarded_sum(count: u64, fours: u64) -> Code fails { Refused } { lower(PanelSum { count, fours, guarded: true }.kernel()?)? }
+
+priv fn place_of(code: Code, op: Op) -> u64 { code.insts.find_index({ i => i.op == op }) ?? code.insts.len() }
+
+test "flags of a test and its exit" {
+    let code = guarded_sum(8, 845)?
+    let (test_at, exit_at) = (place_of(code, .TestAtLeast), place_of(code, .ExitIf))
+    let past = code.insts[exit_at].pred ?? 0
+    assert test_at + 1 == exit_at && code.insts[test_at].pred == .Some(past) && code.classes[past] == .Pred
+    // Read before it is written.
+    let early = code.clone()
+    early.insts[test_at] = code.insts[exit_at]
+    early.insts[exit_at] = code.insts[test_at]
+    assert code_why(early) == .Some(.Undefined { at: test_at, value: past })
+    // Never read, never named, and named as a carry, a word or an operand.
+    let unread = code.clone()
+    let _ = unread.insts.remove(exit_at)?
+    assert code_why(unread) == .Some(.Malformed(unread.insts.len()))
+    for change in 0..7 {
+        let bad = code.clone()
+        if change == 0 { bad.insts[exit_at].pred = .None }
+        if change == 1 { bad.insts[test_at].pred = .None }
+        if change == 2 { bad.insts[exit_at].carry = .Some(past) }
+        if change == 3 { bad.insts[exit_at].pred = .Some(0) }
+        if change == 4 { bad.insts[test_at].a = .Val(past) }
+        if change == 5 { bad.classes[past] = .Carry }
+        if change == 6 { bad.classes[past] = .Word }
+        assert code_why(bad) == .Some(.Malformed(if change == 1 || change > 3 { test_at } else { exit_at }))
+    }
+    // A second test takes P0 from the first.
+    let lost = code.clone()
+    let other = lost.classes.len()
+    lost.classes.push(.Pred)
+    lost.insts.insert(exit_at, Inst { pred: .Some(other), ..code.insts[test_at] })?
+    assert code_why(lost) == .Some(.Malformed(exit_at))
+    // Two in turn, each with its own exit, are fine. The exit of the first after the second is not.
+    let twice = code.clone()
+    twice.classes.push(.Pred)
+    twice.insts.insert(exit_at + 1, Inst { pred: .Some(other), ..code.insts[test_at] })?
+    twice.insts.insert(exit_at + 2, Inst { pred: .Some(other), ..code.insts[exit_at] })?
+    check_code(twice)?
+    let crossed = twice.clone()
+    crossed.insts[exit_at + 2].pred = .Some(past)
+    assert code_why(crossed) == .Some(.PredicateLost { at: exit_at + 2, value: past })
+    // P0 has no register to give, and may not last.
+    for change in 0..4 {
+        let bad = code.clone()
+        if change == 0 { bad.pins.push((past, 3)) }
+        if change == 1 { bad.live_out.push(past) }
+        if change == 2 { bad.pairs.push((past, 0)) }
+        if change == 3 { bad.pins.push((std.u64.MAX, 3)) }
+        assert code_why(bad) == .Some(.Malformed(code.insts.len()))
+    }
+    let file = Limits { registers: 40, reserved: [1] }
+    let regs = allocate(code, file, 100000)?
+    assert regs[past] == PRED
+    for r in [0u64, 254, CARRY, std.u64.MAX] {
+        let bad = regs.clone()
+        bad[past] = r
+        let whys: Vec<Option<Why>> = [.None, .None]
+        check_allocation(code, bad, file) catch { Refused { why } => { whys[0] = .Some(why) } }
+        replay_allocation(code, bad, file) catch { Refused { why } => { whys[1] = .Some(why) } }
+        assert whys == [.Some(.OutOfRange { value: past, reg: r }), .Some(.OutOfRange { value: past, reg: r })]
+    }
+}
+
+test "flags stand side by side" {
+    // The test sits between the low half of an address, which sets the carry, and the
+    // high half, which reads it.
+    let code = guarded_sum(2, 3405)?
+    let (mov, low, high) = (place_of(code, .MovImm), place_of(code, .ScaleAddLow16), place_of(code, .MulHighU32))
+    let (test_at, exit_at) = (place_of(code, .TestAtLeast), place_of(code, .ExitIf))
+    let middle: Vec<u64> = [mov, low, test_at, high, exit_at]
+    let order: Vec<u64> = [i for i in 0..test_at]
+    order.append_copy(middle)
+    for i in test_at..code.insts.len() { if !middle.contains(i) { order.push(i) } }
+    let mixed = Code { insts: [code.insts[i] for i in order], ..code.clone() }
+    check_code(mixed)?
+    let file = Limits { registers: 32, reserved: [1] }
+    let regs = allocate(mixed, file, 100000)?
+    replay_allocation(mixed, regs, file)?
+    // The matcher tells the flags apart as well, and finds this code in any order that keeps it.
+    let slots = place(mixed, regs)?
+    let again = recognise(mixed, slots)?
+    assert place(again.code, again.regs)? == slots
+    let edges = depends(slots)
+    assert edges.find_index({ e => e.on == CARRY && (e.from == test_at + 2 || e.to == test_at + 2) }) is .None
+    assert edges.contains(Edge { from: test_at + 2, to: test_at + 4, cause: .Data, on: PRED })
+    // The same place is no place for another carry.
+    let split = mixed.clone()
+    let other = split.classes.len()
+    split.classes.append_copy([.Word, .Carry])
+    split.insts.insert(test_at + 2, Inst { op: .ScaleAddLow16, d: .Val(other), a: code.insts[low].a, b: .Bank(0x148), carry: .Some(other + 1) })?
+    assert code_why(split) is .Some(.CarryLost { at, .. }) && at == test_at + 4
+    // From our own order the address may not move up. Nothing passes an exit.
+    let why: Option<Why> = .None
+    let _ = reorder(code, order) catch { Refused { why: x } => {
+        why = .Some(x)
+        code.clone()
+    } }
+    assert why is .Some(.Order { .. })
+}
+
+test "flags exit takes the stack pointer along" {
+    let code = guarded_sum(8, 845)?
+    let exit_at = place_of(code, .ExitIf)
+    let late = code.clone()
+    let stack = late.insts.remove(0)?
+    late.insts.insert(exit_at, stack)?
+    assert late.insts[exit_at - 1].op == .ExitIf && late.insts[exit_at].op == .StackTop
+    let missing = Why.Undefined { at: exit_at - 1, value: 0 }
+    assert code_why(late) == .Some(missing)
+    // Every way to registers asks the same question.
+    let file = Limits { registers: 40, reserved: [1] }
+    let whys: Vec<Why> = []
+    let _ = allocate(late, file, 100000) catch { Refused { why } => {
+        whys.push(why)
+        Vec.new<u64>()
+    } }
+    replay_allocation(late, allocate(code, file, 100000)?, file) catch { Refused { why } => { whys.push(why) } }
+    let _ = recognise(late, place(code, allocate(code, file, 100000)?)?) catch { Refused { why } => {
+        whys.push(why)
+        Placed { code: code.clone(), regs: [], order: [] }
+    } }
+    assert whys == [missing, missing, missing]
+    // Last before the exit is early enough.
+    let last = late.insts.remove(exit_at)?
+    late.insts.insert(exit_at - 1, last)?
+    check_code(late)?
+}

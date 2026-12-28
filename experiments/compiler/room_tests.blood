@@ -1,0 +1,112 @@
+namespace gpuc
+
+// Room for groups of several sorts, against a search that tries every seat for every group.
+
+/// Whether every group from `sort` on, `more` of this sort first, finds a seat. No prices, no places and no memory.
+priv fn any_seating(wanted: Vec<u64>, seats: Vec<Seat>, mut left: Vec<u64>, sort: u64, more: u64) -> bool {
+    if sort == wanted.len() { return true }
+    if more == 0 { return any_seating(wanted, seats, mut left, sort + 1, if sort + 1 < wanted.len() { wanted[sort + 1] } else { 0 }) }
+    for x in seats {
+        if x.sort != sort || x.uses.find_index({ u => left[u] == 0 }) is .Some(_) { continue }
+        for u in x.uses { left[u] -= 1 }
+        let found = any_seating(wanted, seats, mut left, sort, more - 1)
+        for u in x.uses { left[u] += 1 }
+        if found { return true }
+    }
+    false
+}
+
+/// Groups that fill what there is, maybe one less, and maybe one more.
+priv struct Question { wanted: Vec<u64>, seats: Vec<Seat>, supply: Vec<u64> }
+
+/// `pools` pools with two places for pairs and one for fours in each. The first half of every value list is
+/// from the lower forms and the second from the upper ones, so sorts meet in either half.
+priv fn room_question(mut state: u64, sorts: u64, pools: u64, forms: u64, most: u64) -> Question {
+    let supply: Vec<u64> = [roll(mut state, most + 1) for _ in 0..pools * 4 * forms]
+    let seats: Vec<Seat> = []
+    for sort in 0..sorts {
+        let size: u64 = if roll(mut state, 4) == 0 { 4 } else { 2 }
+        let form: Vec<u64> = [roll(mut state, forms) for _ in 0..size]
+        for start in 0..pools * 4 / size { seats.push(Seat { sort, uses: [(start * size + i) * forms + form[i] for i in 0..size] }) }
+    }
+    let wanted = Vec.filled(sorts, 0u64)
+    let left = supply.clone()
+    for _ in 0..4 * seats.len() {
+        let x = seats[roll(mut state, seats.len())].clone()
+        if x.uses.find_index({ u => left[u] == 0 }) is .Some(_) { continue }
+        for u in x.uses { left[u] -= 1 }
+        wanted[x.sort] += 1
+    }
+    let (less, more) = (roll(mut state, sorts), roll(mut state, sorts))
+    if roll(mut state, 2) == 0 { wanted[less] = wanted[less].saturating_sub(1) }
+    if roll(mut state, 2) == 0 { wanted[more] += 1 }
+    Question { wanted, seats, supply }
+}
+
+/// Nobody is left without a seat, and nothing is used up twice.
+priv fn seats_all(q: Question, groups: Vec<u64>) -> bool {
+    let left = q.supply.clone()
+    let got = Vec.filled(q.wanted.len(), 0u64)
+    for at in 0..q.seats.len() {
+        got[q.seats[at].sort] += groups[at]
+        for u in q.seats[at].uses {
+            if left[u] < groups[at] { return false }
+            left[u] -= groups[at]
+        }
+    }
+    for s in 0..got.len() { if got[s] < q.wanted[s] { return false } }
+    true
+}
+
+test "room agrees with trying every seat" {
+    let state: u64 = 0x5bd1e995a7c3f12d
+    let (yes, no): (u64, u64) = (0, 0)
+    for _ in 0..1500 {
+        let q = room_question(mut state, 2 + roll(mut state, 3), 1 + roll(mut state, 2), 2, 2)
+        let looks: u64 = 100000
+        let answer = fit(q.wanted, q.seats, q.supply, mut looks)
+        let known = any_seating(q.wanted, q.seats, mut q.supply.clone(), 0, q.wanted[0])
+        match answer {
+            .Fits(groups) => {
+                assert known && seats_all(q, groups)
+                yes += 1
+            }
+            .Never => {
+                assert !known
+                no += 1
+            }
+            .Unknown => assert false,
+        }
+        // With fewer looks it may give up, and what it says is still right.
+        let used = 100000 - looks
+        for few in [0u64, 1, used / 8, used / 2, used - used / 8, used - 4, used - 1] {
+            let looks = few
+            match fit(q.wanted, q.seats, q.supply, mut looks) {
+                .Fits(groups) => assert known && seats_all(q, groups),
+                .Never => assert !known,
+                .Unknown => assert looks == 0,
+            }
+        }
+    }
+    assert (yes, no) == (879, 621)
+}
+
+/// Three sorts want two of three supplies each, and every place has one of each supply. So a place takes one
+/// group, although half a group of each sort would fit.
+priv fn halves(places: u64, each: u64) -> Question {
+    let seats: Vec<Seat> = []
+    for p in 0..places { for sort in 0..3 { seats.push(Seat { sort, uses: [3 * p + sort, 3 * p + (sort + 1) % 3] }) } }
+    Question { wanted: [each, each, each], seats, supply: Vec.filled(3 * places, 1u64) }
+}
+
+test "room where halves would fit" {
+    for (places, each, yes) in [(1u64, 1u64, false), (3, 1, true), (30, 10, true), (29, 10, false), (60, 20, true), (59, 20, false)] {
+        let q = halves(places, each)
+        let looks: u64 = 20000
+        match fit(q.wanted, q.seats, q.supply, mut looks) {
+            .Fits(groups) => assert yes && seats_all(q, groups),
+            .Never => assert !yes,
+            .Unknown => assert false,
+        }
+    }
+}

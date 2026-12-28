@@ -1,0 +1,102 @@
+namespace flow
+
+priv fn nops(n: u64) -> Vec<Inst> { [Inst { op: .Nop, args: [] } for _ in 0..n] }
+priv fn bra(when: Flag, to: u64) -> Inst { Inst { op: .Branch, when, args: [.To(to)] } }
+priv const P0: Flag = Flag { index: 0 }
+
+/// An entry of `before` instructions, a loop of `size` that ends in a branch back, a branch over `past`
+/// more, and an end.
+priv fn two_ways(before: u64, size: u64, past: u64) -> Program {
+    let first = nops(before)
+    first.push(Inst { op: .SetFlag, args: [.Flag(P0), .Flag(ALWAYS)] })
+    let body = nops(size)
+    body.push(bra(P0, 1))
+    let skipped = nops(past)
+    skipped.push(Inst { op: .MovImm, args: [.Reg(0), .Imm(1)] })
+    Program { blocks: [Block { insts: first }, Block { insts: body }, Block { insts: [bra(Flag { index: 0, not: true }, 4)] }, Block { insts: skipped }, Block { insts: [Inst { op: .Exit, args: [] }] }] }
+}
+
+test "a control word stands before every seven instructions" {
+    let at: Vec<u64> = [address_of(n) for n in 0..16]
+    assert at == [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x48, 0x50, 0x58, 0x60, 0x68, 0x70, 0x78, 0x88, 0x90]
+    assert target_of(0) == 0 && target_of(1) == 0x10 && target_of(7) == 0x40 && target_of(8) == 0x50 && target_of(14) == 0x80
+}
+
+/// Displacements by hand: from the word after the branch to the target, in both directions and over
+/// one, two or no control words.
+test "a branch holds the distance from the next word to its target" {
+    // The loop starts at 0x10 and its branch is at 0x18, so back to 0x10 is 0x10 - 0x20.
+    let near = place(two_ways(0, 1, 0))?
+    assert near[2].at == 0x18 && (near[2].word >> 23) & 0xffffff == 0xfffff0
+    // The next one is at 0x20 and leads over 0x28 to 0x30, which is 8 past the word after it.
+    assert near[3].at == 0x20 && (near[3].word >> 23) & 0xffffff == 8
+    // With 6 in front the loop starts at 0x48, the first of its group. The branch at 0x50 names 0x40.
+    let led = place(two_ways(6, 1, 5))?
+    assert led[8].at == 0x50 && led[8].inst.args[0] == .To(0x40) && (led[8].word >> 23) & 0xffffff == 0xffffe8
+    // The forward one is at 0x58, over six more instructions and one control word to 0x98.
+    assert led[9].at == 0x58 && led[9].inst.args[0] == .To(0x98) && (led[9].word >> 23) & 0xffffff == 0x38
+}
+
+test "any program comes back from its words" (seed: u64) {
+    let rows = table()
+    let state = seed
+    for _ in 0..20 {
+        let p = two_ways(next_random(mut state) % 9, 1 + next_random(mut state) % 40, next_random(mut state) % 40)
+        let code = place(p)?
+        for x in code {
+            assert x.at % 64 != 0 && x.at == address_of((x.at / 64) * 7 + (x.at % 64) / 8 - 1)
+            if x.inst.op == .Branch && x.inst.args[0] is .To(t) {
+                // Never the instruction itself when it leads a group.
+                assert t % 64 != 8 && decode_at(rows, x.word, x.at)? == x.inst
+            }
+        }
+        let control: Vec<u64> = [(2 << 58) | (4 * k) for k in 0..(code.len() + 6) / 7]
+        let words = section(p, control)?
+        assert words.len() % 8 == 0
+        let again = read_section(rows, words)?
+        assert again.program == p && again.control == control
+    }
+}
+
+priv fn why_section(rows: Vec<Row>, words: Vec<u64>) -> Option<Why> {
+    let _ = read_section(rows, words) catch { Refused { why } => return .Some(why) }
+    .None
+}
+
+test "a section with a wrong end, control word or target is refused" {
+    let rows = table()
+    let p = two_ways(2, 3, 4)
+    let count = place(p)?.len()
+    let words = section(p, [2 << 58 for _ in 0..(count + 6) / 7])?
+    assert why_section(rows, words) == .None
+    let no_end = words.clone()
+    for k in 0..no_end.len() { if no_end[k] == SELF_BRANCH { no_end[k] = NOP_WORD } }
+    assert why_section(rows, no_end) != .None
+    let no_control = words.clone()
+    no_control[8] = NOP_WORD
+    assert why_section(rows, no_control) == .Some(.UnknownWord(NOP_WORD))
+    assert why_section(rows, words.slice(0, words.len() - 1)) == .Some(.WrongSize)
+    // One word further is still an instruction, but 0x48 leads its group and is not named that way.
+    let astray = nops(5)
+    astray.push(bra(P0, 1))
+    let q = Program { blocks: [Block { insts: astray }, Block { insts: nops(1) }, Block { insts: [Inst { op: .Exit, args: [] }] }] }
+    let shifted = section(q, [2 << 58, 2 << 58])?
+    assert shifted[6] >> 23 & 0xffffff == 0
+    shifted[6] = shifted[6] + (0x10 << 23)
+    assert why_section(rows, shifted) == .Some(.Target(5))
+    assert (try section(p, [2 << 58])).is_err() && (try section(p, [NOP_WORD for _ in 0..(count + 6) / 7])).is_err()
+}
+
+test "a program that runs off its end or branches in the middle is refused" {
+    let exit = Inst { op: .Exit, args: [] }
+    let bad: Vec<Program> = [
+        Program { blocks: [] },
+        Program { blocks: [Block { insts: [] }] },
+        Program { blocks: [Block { insts: nops(1) }] },
+        Program { blocks: [Block { insts: [bra(P0, 0)] }] },
+        Program { blocks: [Block { insts: [Inst { op: .Exit, when: P0, args: [] }] }] },
+        Program { blocks: [Block { insts: [bra(ALWAYS, 0), exit] }] },
+        Program { blocks: [Block { insts: [bra(ALWAYS, 1)] }] },
+    ]
+    for p in bad { assert (try check_shape(p)).is_err() && (try place(p)).is_err() }
+}

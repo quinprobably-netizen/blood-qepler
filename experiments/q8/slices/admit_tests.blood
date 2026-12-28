@@ -1,0 +1,131 @@
+namespace q8
+
+// Written before the code they test.
+
+priv const DEVICE: Device = Device { session: 7, major: 3, minor: 7, block_limit: 1024, grid_limit: 65535 }
+priv const A: u64 = 0x700000000
+priv const B: u64 = 0x900000000
+
+priv fn packed(s: Slice) -> (Span, Span) {
+    let step = 16 * s.fours.to_u64()
+    (Span { base: A, bytes: s.count.to_u64() * step, session: 7 }, Span { base: B, bytes: step, session: 7 })
+}
+
+priv fn sent(symbol: str, x: u32) -> Call {
+    Call {
+        session: 7
+        symbol: symbol.clone()
+        grid: [x, 1, 1]
+        block: [256, 1, 1]
+        cells: [Cell { bytes: 8, value: A }, Cell { bytes: 8, value: B }]
+    }
+}
+
+priv fn answer(device: Device, s: Slice, spans: (Span, Span), call: Call) -> str {
+    admit(device, s, spans.0, spans.1, call) catch { InvalidLaunch { why } => return why }
+    "accepted"
+}
+
+/// Every slice, then both whole reductions: (slice, blocks, entry).
+priv fn launches() -> Vec<(Slice, u32, str)> {
+    let all: Vec<(Slice, u32, str)> = []
+    for (count, from, fours, grid, _, _) in known() { all.push((Slice { count, from, fours }, grid, "q8_slice${count}_${fours}")) }
+    all.push((Slice { count: 2, from: 0, fours: 6656 }, 26, "q8_panels2"))
+    all.push((Slice { count: 8, from: 0, fours: 845 }, 4, "q8_panels8"))
+    all
+}
+
+test "admit grid and block" {
+    for (s, grid, entry) in launches() {
+        let spans = packed(s)
+        assert answer(DEVICE, s, spans, sent(entry, grid)) == "accepted"
+        // q8_panels2 has no bound of its own, so 27 blocks would write past the result.
+        for x in 0u32..32 { if x != grid { assert answer(DEVICE, s, spans, sent(entry, x)) == "wrong grid" } }
+        for x in [0x100u32 + grid, 0xffffffff] { assert answer(DEVICE, s, spans, sent(entry, x)) == "wrong grid" }
+        for n in [0u32, 2] {
+            assert answer(DEVICE, s, spans, Call { grid: [grid, n, 1], ..sent(entry, grid) }) == "wrong grid"
+            assert answer(DEVICE, s, spans, Call { grid: [grid, 1, n], ..sent(entry, grid) }) == "wrong grid"
+            assert answer(DEVICE, s, spans, Call { block: [256, n, 1], ..sent(entry, grid) }) == "wrong block"
+            assert answer(DEVICE, s, spans, Call { block: [256, 1, n], ..sent(entry, grid) }) == "wrong block"
+        }
+        for x in [0u32, 1, 64, 77, 128, 255, 257, 512, 1024] {
+            assert answer(DEVICE, s, spans, Call { block: [x, 1, 1], ..sent(entry, grid) }) == "wrong block"
+        }
+    }
+}
+
+test "admit arguments" {
+    let part = Cell { bytes: 8, value: A }
+    let out = Cell { bytes: 8, value: B }
+    let word = Cell { bytes: 4, value: 0 }
+    for (s, grid, entry) in launches() {
+        let spans = packed(s)
+        let fours = Cell { bytes: 4, value: s.fours.to_u64() }
+        let counts: Vec<Vec<Cell>> = [
+            [], [part], [Cell { bytes: 16, value: A }], [part, out, fours],
+            // What the panel sum takes: the vectors double as the distance between panels.
+            [part, out, fours, Cell { bytes: 4, value: s.count.to_u64() }],
+        ]
+        for cells in counts {
+            assert answer(DEVICE, s, spans, Call { cells: cells.clone(), ..sent(entry, grid) }) == "expected two arguments"
+        }
+        let sizes: Vec<Vec<Cell>> = [[word, out], [part, word], [Cell { bytes: 16, value: A }, out], [part, Cell { bytes: 0, value: B }]]
+        for cells in sizes {
+            assert answer(DEVICE, s, spans, Call { cells: cells.clone(), ..sent(entry, grid) }) == "arguments are 8-byte addresses"
+        }
+        let step = 16 * s.fours.to_u64()
+        for (a, b) in [(B, A), (A, A), (B, B), (0, B), (A, 0), (A + 16, B), (A, B + 16), (A - 256, B), (A + step, B), (A & 0xffffffff, B)] {
+            let cells: Vec<Cell> = [Cell { bytes: 8, value: a }, Cell { bytes: 8, value: b }]
+            assert answer(DEVICE, s, spans, Call { cells, ..sent(entry, grid) }) == "wrong address"
+        }
+    }
+}
+
+test "admit entry and session" {
+    for (s, grid, entry) in launches() {
+        let spans = packed(s)
+        for (_, _, other) in launches() { if other != entry { assert answer(DEVICE, s, spans, sent(other, grid)) == "wrong entry" } }
+        for other in ["", "q8_slice", "q8_slice8_", "${entry} ", "Q8_SLICE8_512", "invalid_slice_name"] {
+            assert answer(DEVICE, s, spans, sent(other, grid)) == "wrong entry"
+        }
+        for session in [0u64, 8] { assert answer(DEVICE, s, spans, Call { session, ..sent(entry, grid) }) == "call of another session" }
+    }
+}
+
+test "admit buffers" {
+    for (s, grid, entry) in launches() {
+        let (part, out) = packed(s)
+        let call = sent(entry, grid)
+        let whole: u64 = 16 * if s.count == 2 { 6656 } else { 845 }
+        // The panels still at their distance in the whole buffer, one vector short, one more, and only one panel.
+        let step = 16 * s.fours.to_u64()
+        for bytes in [s.count.to_u64() * whole, part.bytes - 16, part.bytes + 16, step, part.bytes + 512, 0] {
+            if bytes != part.bytes { assert answer(DEVICE, s, (Span { bytes, ..part }, out), call) == "buffer is not exactly this slice" }
+        }
+        for bytes in [2 * whole, out.bytes - 16, out.bytes + 16, 0] {
+            assert answer(DEVICE, s, (part, Span { bytes, ..out }), call) == "buffer is not exactly this slice"
+        }
+        assert answer(DEVICE, s, (Span { session: 8, ..part }, out), call) == "buffer of another session"
+        assert answer(DEVICE, s, (part, Span { session: 8, ..out }), call) == "buffer of another session"
+        assert answer(DEVICE, s, (Span { base: A + 8, ..part }, out), call) == "buffer is null or not aligned to 16 bytes"
+        assert answer(DEVICE, s, (part, Span { base: 0, ..out }), call) == "buffer is null or not aligned to 16 bytes"
+        assert answer(DEVICE, s, (part, Span { base: std.u64.MAX - 15, ..out }), call) == "buffer runs past the address space"
+        assert answer(DEVICE, s, (part, Span { base: A + part.bytes - 16, ..out }), call) == "buffers overlap"
+        assert answer(Device { minor: 5, ..DEVICE }, s, (part, out), call) == "expected an active sm_37 session"
+        assert answer(Device { session: 0, ..DEVICE }, s, (part, out), call) == "expected an active sm_37 session"
+        assert answer(Device { block_limit: 255, ..DEVICE }, s, (part, out), call) == "device limits are too small"
+        assert answer(Device { grid_limit: grid - 1, ..DEVICE }, s, (part, out), call) == "device limits are too small"
+        assert answer(Device { grid_limit: grid, block_limit: 256, ..DEVICE }, s, (part, out), call) == "accepted"
+    }
+}
+
+test "admit only known slices" {
+    for (count, from, fours) in [
+        (8u32, 0u32, 333u32), (8, 333, 512), (8, 512, 512), (8, 511, 333), (8, 423, 333), (8, 0, 0), (8, 0, 844), (8, 1, 845),
+        (2, 0, 3251), (2, 3405, 3405), (2, 1, 6656), (4, 0, 512), (0, 0, 0), (8, 0xffffffff, 512),
+    ] {
+        let s = Slice { count, from, fours }
+        let grid = if fours == 0 { 1u32 } else { (fours + 255) / 256 }
+        assert answer(DEVICE, s, packed(s), sent("q8_slice${count}_${fours}", grid)) == "no image for this slice"
+    }
+}

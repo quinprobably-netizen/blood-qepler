@@ -1,0 +1,74 @@
+namespace sm37
+
+// `emit` is the whole command except argument collection and host wiring.
+
+priv fn refused_requests() -> Vec<Vec<str>> {
+    let all: Vec<Vec<str>> = [
+        [],
+        ["dequant", "offset"],
+        ["dequant", "signed"],
+        ["emit", "dequant", "signed", "mul"],
+        ["dequant", "signed", "mul", "extra"],
+        ["signed", "mul", "dequant"],
+        ["dequant", "mul", "signed"],
+    ]
+    for one in ["unsupported", "DEQUANT", "dequan", "dequant ", "", "checker_name", "--help"] {
+        all.push([one.clone()])
+    }
+    for sign in ["", "Signed", "SIGNED", "signed ", "sign", "s8", "1", "true"] {
+        all.push(["dequant", sign.clone(), "mul"])
+    }
+    for op in ["", "Mul", "ADD", "mul ", "sub", "fma", "0", "false"] {
+        all.push(["dequant", "signed", op.clone()])
+    }
+    for name in ["", "_", "_param", "Dequant", "a1", "a-b", "a.b", "a b", "é"] {
+        all.push([name.clone(), "signed", "mul"])
+    }
+    all
+}
+
+priv fn accepted_requests() -> Vec<Vec<str>> {
+    [
+        ["dequant"], ["offset"], ["unsigned_weight"], ["unsigned_offset"],
+        ["checker_name", "signed", "mul"], ["checker_name", "signed", "add"],
+        ["checker_name", "unsigned", "mul"], ["checker_name", "unsigned", "add"],
+        // The name never selects the operation, even when it is one of the four.
+        ["dequant", "unsigned", "add"],
+    ]
+}
+
+test "emit statuses" {
+    assert refused_requests().len() == 39
+    assert accepted_requests().len() == 9
+    // Every write fails here and returns 1, so 2 means nothing tried to write.
+    provide { std.sys.Stdio.Full } {
+        for args in refused_requests() { assert emit(args.view_of()) == 2 }
+        for args in accepted_requests() { assert emit(args.view_of()) == 1 }
+    }
+    provide { std.sys.Stdio.Null } {
+        for args in accepted_requests() { assert emit(args.view_of()) == 0 }
+    }
+}
+
+// Captured stdout needs the native engine.
+test "emit bytes" {
+    let want: Vec<std.bytes.Bytes> = [
+        image("dequant", true, false), image("offset", true, true),
+        image("unsigned_weight", false, false), image("unsigned_offset", false, true),
+        image("checker_name", true, false), image("checker_name", true, true),
+        image("checker_name", false, false), image("checker_name", false, true),
+        image("dequant", false, true),
+    ]
+    let accepted = accepted_requests()
+    provide { std.sys.Stdio.Capture } {
+        for args in refused_requests() {
+            assert emit(args.view_of()) == 2
+            assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
+        }
+        for i in 0..accepted.len() {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert emit(accepted[i].view_of()) == 0
+            assert std.sys.Stdio.Capture.stdout_bytes().view_of() == want[i].view_of()
+        }
+    }
+}

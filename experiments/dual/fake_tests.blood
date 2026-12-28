@@ -1,0 +1,459 @@
+/// Two dies in memory, for tests only. Files named *_tests.blood never reach a build, so this driver
+/// cannot be shipped by accident, and it is the only one in this package.
+///
+/// Each die runs the kernels as the K80 would: from its own memory, by address, over grid x block
+/// threads. By default both dies hand out the same addresses. `Lab.apart` makes them differ, and then
+/// every address that reaches the wrong die is caught. Handles always differ, as in one process. A closed
+/// context's memory keeps its contents, and the next one starts at the same address again.
+namespace dual
+
+const NEVER: u64 = std.u64.MAX
+
+/// What a quarantined layer answers, as in runtime/session.blood.
+const NOT_CALLED: i32 = -1
+
+/// Codes from CUDA 11.4's `CUresult`.
+const INVALID_VALUE: i32 = 1
+const INVALID_CONTEXT: i32 = 201
+const ILLEGAL_ADDRESS: i32 = 700
+
+struct Block {
+    base: u64
+    bytes: Vec<u8>
+    /// How often it was read so far. An output is read once before the kernel starts and twice after it ended.
+    reads: u64 = 0
+}
+
+struct Die {
+    traits: Traits
+    context: Context
+    module: Module
+    first: u64
+    next: u64
+    /// Looks at a running kernel before it is done.
+    looks: u64
+    open: bool = false
+    kernel: Kernel = Kernel.Swap
+    memory: Vec<Block> = []
+    /// What earlier requests left behind, oldest first.
+    old: Vec<Block> = []
+    running: Option<Launch> = .None
+    left: u64 = 0
+}
+
+/// One call the driver received.
+@derive(Copy)
+struct Event {
+    die: u32
+    step: Step
+    /// The address or handle. For `Wait`, 1 once the kernel is done.
+    value: u64
+    ok: bool
+}
+
+/// Flips one byte of a die's memory while its kernel runs.
+@derive(Copy)
+struct Stray {
+    die: u32
+    buffer: u64
+    offset: u64
+}
+
+/// Leaves bytes `from..to` of one buffer unread, and reports success. `when` says in which of its first three reads.
+@derive(Copy)
+struct Short {
+    die: u32
+    buffer: u64
+    from: u64
+    to: u64
+    when: [bool; 3] = [true, true, true]
+}
+
+/// Leaves bytes `from..to` of one buffer as they were when it is written, and reports success.
+@derive(Copy)
+struct Lost {
+    die: u32
+    buffer: u64
+    from: u64
+    to: u64
+}
+
+/// Leaves bytes `from..to` of a die's output as they were, as a launch that is too small would.
+@derive(Copy)
+struct Skip {
+    die: u32
+    from: u64
+    to: u64
+}
+
+struct Lab {
+    dies: Vec<Die>
+    log: Vec<Event> = []
+    /// Calls that no correct caller makes.
+    misuse: Vec<str> = []
+    /// Numbers of the calls that fail, counted over both dies.
+    refuse: Vec<u64> = []
+    /// What a failing call answers.
+    code: i32 = ILLEGAL_ADDRESS
+    /// A refused launch starts its kernel all the same.
+    ghost: bool = false
+    /// After a kernel faults, every later call on its die fails too, as CUDA documents.
+    sticky: bool = false
+    sick: Vec<bool>
+    latched: bool = false
+    /// How many calls came before the latch.
+    latched_at: u64 = NEVER
+    stop_at: u64 = NEVER
+    clock: u64 = 0
+    /// Call number `slow_call` takes `slow_by` nanoseconds. The others take none.
+    slow_call: u64 = NEVER
+    slow_by: u64 = 0
+    stray: Option<Stray> = .None
+    skip: Option<Skip> = .None
+    short: Option<Short> = .None
+    lost: Option<Lost> = .None
+    /// Reads of this die return what the last request left at the address, if anything.
+    echo: Option<u32> = .None
+    /// Replaces the handle or address that call number `odd_call` would return. The call then made nothing,
+    /// unless the address is one a real allocation could have.
+    odd_call: u64 = NEVER
+    odd_value: u64 = 0
+}
+
+priv fn die(bus: u64, offset: u64) -> Die {
+    Die {
+        traits: Traits { bus, major: 3, minor: 7, max_block: 1024, max_grid: 65535 }
+        context: Context { id: 0x70 + bus }
+        module: Module { id: 0x80 + bus }
+        first: 0x100000 + 0x10000000 * offset
+        next: 0x100000 + 0x10000000 * offset
+        looks: 0
+    }
+}
+
+fn Lab.new() -> Lab { Lab { dies: [die(5, 0), die(6, 0)], sick: [false, false] } }
+
+fn Lab.apart() -> Lab { Lab { dies: [die(5, 0), die(6, 1)], sick: [false, false] } }
+
+priv fn note(mut lab: Lab, die: u32, step: Step, value: u64) fails { Refused } {
+    if lab.latched {
+        lab.misuse.push("$step: the process is quarantined")
+        fail Refused { code: NOT_CALLED }
+    }
+    if lab.log.len() == lab.slow_call { lab.clock += lab.slow_by }
+    let refused = lab.refuse.contains(lab.log.len()) || lab.sick[die]
+    lab.log.push(Event { die, step, value, ok: !refused })
+    if !refused { return }
+    // The kernel of a refused `finished` runs on. The refusal only says that nobody can tell.
+    if step is .Launch | .Wait { lab.sick[die] = lab.sticky }
+    fail Refused { code: lab.code }
+}
+
+/// The context must be the die's own and open. Nothing but `finished` may touch a die whose kernel runs.
+priv fn enter(mut lab: Lab, at: Place, step: Step) fails { Refused } {
+    let known = at.die < 2 && lab.dies[at.die].open && lab.dies[at.die].context == at.context
+    if !known {
+        lab.misuse.push("$step: not this die's context")
+        fail Refused { code: INVALID_CONTEXT }
+    }
+    if step != .Wait && lab.dies[at.die].running.is_some() { lab.misuse.push("$step: the kernel is still running") }
+}
+
+/// The block that holds all of `address..address + bytes`.
+priv fn find(memory: Vec<Block>, address: u64, bytes: u64) -> u64 fails { Refused } {
+    for i in 0..memory.len() {
+        let base = memory[i].base
+        let size = memory[i].bytes.len()
+        if address >= base && address - base <= size && bytes <= size - (address - base) { return i }
+    }
+    fail Refused { code: INVALID_VALUE }
+}
+
+priv fn lab_traits(mut lab: Lab, die: u32) -> Traits fails { Refused } {
+    note(mut lab, die, .Traits, 0)?
+    lab.dies[die].traits
+}
+
+priv fn lab_open(mut lab: Lab, die: u32) -> Context fails { Refused } {
+    let odd = lab.log.len() == lab.odd_call
+    let context = if odd { Context { id: lab.odd_value } } else { lab.dies[die].context }
+    if lab.dies[die].open { lab.misuse.push("Open: the die already has a context") }
+    note(mut lab, die, .Open, context.id)?
+    lab.dies[die].open = !odd
+    context
+}
+
+priv fn lab_load(mut lab: Lab, at: Place, kernel: Kernel) -> Module fails { Refused } {
+    enter(mut lab, at, .Load)?
+    let module = if lab.log.len() == lab.odd_call { Module { id: lab.odd_value } } else { lab.dies[at.die].module }
+    note(mut lab, at.die, .Load, module.id)?
+    lab.dies[at.die].kernel = kernel
+    module
+}
+
+priv fn lab_alloc(mut lab: Lab, at: Place, bytes: u64) -> u64 fails { Refused } {
+    enter(mut lab, at, .Alloc)?
+    let odd = lab.log.len() == lab.odd_call
+    let base = if odd { lab.odd_value } else { lab.dies[at.die].next }
+    note(mut lab, at.die, .Alloc, base)?
+    lab.dies[at.die].next += (bytes + 1023) / 512 * 512
+    // An address inside live memory is the same memory again, and there is only one of it to free.
+    let real = base != 0 && bytes <= std.u64.MAX - base
+        && !lab.dies[at.die].memory.any({ b => base < b.base + b.bytes.len() && b.base < base + bytes })
+    if real {
+        let fresh: Vec<u8> = Vec.filled(bytes, 0xeeu8)
+        for b in lab.dies[at.die].old {
+            if b.base == base { fresh.copy_from_slice(0, b.bytes, 0, std.num.min(bytes, b.bytes.len())) }
+        }
+        lab.dies[at.die].memory.push(Block { base, bytes: fresh })
+    }
+    base
+}
+
+priv fn lab_write(mut lab: Lab, at: Place, to: u64, from: [u8]) fails { Refused } {
+    enter(mut lab, at, .Write)?
+    note(mut lab, at.die, .Write, to)?
+    let i = find(lab.dies[at.die].memory, to, from.len()) catch {
+        Refused { code } => {
+            lab.misuse.push("Write: outside every allocation")
+            fail Refused { code }
+        }
+    }
+    let offset = to - lab.dies[at.die].memory[i].base
+    for b in 0..from.len() {
+        if lab.lost is .Some(l) && l.die == at.die && l.buffer == i && b >= l.from && b < l.to { continue }
+        lab.dies[at.die].memory[i].bytes[offset + b] = from[b]
+    }
+}
+
+priv fn lab_launch(mut lab: Lab, at: Place, call: Launch) fails { Refused } {
+    enter(mut lab, at, .Launch)?
+    let heard = try note(mut lab, at.die, .Launch, call.module.id)
+    if heard is .Err(e) && !lab.ghost { fail e }
+    if call.module != lab.dies[at.die].module { lab.misuse.push("Launch: not this die's module") }
+    let limits = lab.dies[at.die].traits
+    if call.block == 0 || call.grid == 0 || call.block > limits.max_block || call.grid > limits.max_grid {
+        lab.misuse.push("Launch: outside the die's limits")
+        fail Refused { code: INVALID_VALUE }
+    }
+    lab.dies[at.die].left = lab.dies[at.die].looks
+    lab.dies[at.die].running = .Some(call.clone())
+    if heard is .Err(e) { fail e }
+}
+
+/// The memory of a running kernel only changes here, at its last moment.
+priv fn lab_finished(mut lab: Lab, at: Place) -> bool fails { Refused } {
+    enter(mut lab, at, .Wait)?
+    let done = lab.dies[at.die].running.is_none() || lab.dies[at.die].left == 0
+    note(mut lab, at.die, .Wait, if done { 1 } else { 0 })?
+    if !done {
+        if lab.dies[at.die].left != NEVER { lab.dies[at.die].left -= 1 }
+        return false
+    }
+    let running = std.mem.replace(mut lab.dies[at.die].running, .None)
+    let .Some(call) = running else { return true }
+    let kernel = lab.dies[at.die].kernel
+    let memory = std.mem.replace(mut lab.dies[at.die].memory, [])
+    let last = memory.len() - 1
+    let before = memory[last].bytes.clone()
+    let ran = try execute(kernel, call, mut memory)
+    if lab.skip is .Some(k) && k.die == at.die {
+        memory[last].bytes.copy_from_slice(GUARD + k.from, before, GUARD + k.from, k.to - k.from)
+    }
+    lab.dies[at.die].memory = move memory
+    if ran is .Err(e) {
+        lab.misuse.push("Launch: the kernel left its buffers")
+        fail e
+    }
+    if lab.stray is .Some(s) && s.die == at.die {
+        let old = lab.dies[at.die].memory[s.buffer].bytes[s.offset]
+        lab.dies[at.die].memory[s.buffer].bytes[s.offset] = old ^ 0x40
+    }
+    true
+}
+
+priv fn lab_read(mut lab: Lab, at: Place, mut to: [u8], from: u64) fails { Refused } {
+    enter(mut lab, at, .Read)?
+    note(mut lab, at.die, .Read, from) catch {
+        Refused { code } => {
+            for i in 0..to.len() / 2 { to[i] = 0xdd }
+            fail Refused { code }
+        }
+    }
+    let i = find(lab.dies[at.die].memory, from, to.len()) catch {
+        Refused { code } => {
+            lab.misuse.push("Read: outside every allocation")
+            fail Refused { code }
+        }
+    }
+    let offset = from - lab.dies[at.die].memory[i].base
+    let nth = lab.dies[at.die].memory[i].reads
+    lab.dies[at.die].memory[i].reads += 1
+    let source = lab.dies[at.die].memory[i].bytes.clone()
+    if lab.echo is .Some(d) && d == at.die {
+        for b in lab.dies[at.die].old { if b.base == from && b.bytes.len() == source.len() { source = b.bytes.clone() } }
+    }
+    for b in 0..to.len() {
+        if lab.short is .Some(s) && s.die == at.die && s.buffer == i && b >= s.from && b < s.to && nth < 3 && s.when[nth] { continue }
+        to[b] = source[offset + b]
+    }
+}
+
+priv fn lab_free(mut lab: Lab, at: Place, address: u64) fails { Refused } {
+    enter(mut lab, at, .Free)?
+    note(mut lab, at.die, .Free, address)?
+    let i = lab.dies[at.die].memory.find_index({ b => b.base == address }) ?? NEVER
+    if i == NEVER {
+        lab.misuse.push("Free: not an allocation")
+        fail Refused { code: INVALID_VALUE }
+    }
+    lab.dies[at.die].old.push(Block { base: address, bytes: lab.dies[at.die].memory[i].bytes.clone() })
+    let _ = try lab.dies[at.die].memory.remove(i)
+}
+
+priv fn lab_unload(mut lab: Lab, at: Place, module: Module) fails { Refused } {
+    enter(mut lab, at, .Unload)?
+    note(mut lab, at.die, .Unload, module.id)?
+    if module != lab.dies[at.die].module { lab.misuse.push("Unload: not this die's module") }
+}
+
+/// Destroying a context takes its memory with it.
+priv fn lab_close(mut lab: Lab, at: Place) fails { Refused } {
+    enter(mut lab, at, .Close)?
+    note(mut lab, at.die, .Close, at.context.id)?
+    lab.dies[at.die].open = false
+    lab.dies[at.die].memory = []
+    lab.dies[at.die].next = lab.dies[at.die].first
+    let count = lab.dies[at.die].old.len()
+    if count > 3 { lab.dies[at.die].old = lab.dies[at.die].old.slice(count - 3, count) }
+}
+
+priv fn lab_quarantine(mut lab: Lab) {
+    if !lab.latched { lab.latched_at = lab.log.len() }
+    lab.latched = true
+}
+
+layer Driver.Fake(lab: view Shared<Mutex<Lab>>): Driver {
+    fn traits(die: u32) -> Traits fails { Refused } { lab.with_mutex({ mut l => lab_traits(mut l, die)? }) }
+    fn open(die: u32) -> Context fails { Refused } { lab.with_mutex({ mut l => lab_open(mut l, die)? }) }
+    fn load(at: Place, kernel: Kernel) -> Module fails { Refused } { lab.with_mutex({ mut l => lab_load(mut l, at, kernel)? }) }
+    fn alloc(at: Place, bytes: u64) -> u64 fails { Refused } { lab.with_mutex({ mut l => lab_alloc(mut l, at, bytes)? }) }
+    fn write(at: Place, to: u64, from: [u8]) fails { Refused } { lab.with_mutex({ mut l => lab_write(mut l, at, to, from)? }) }
+    fn launch(at: Place, call: Launch) fails { Refused } { lab.with_mutex({ mut l => lab_launch(mut l, at, call)? }) }
+    fn finished(at: Place) -> bool fails { Refused } { lab.with_mutex({ mut l => lab_finished(mut l, at)? }) }
+    fn read(at: Place, mut to: [u8], from: u64) fails { Refused } {
+        // A closure may not write through a slice, so it works on a copy.
+        let copy: Vec<u8> = [b for b in to]
+        let done = lab.with_mutex({ mut l => try lab_read(mut l, at, mut copy, from) })
+        for i in 0..copy.len() { to[i] = copy[i] }
+        if done is .Err(e) { fail e }
+    }
+    fn free(at: Place, address: u64) fails { Refused } { lab.with_mutex({ mut l => lab_free(mut l, at, address)? }) }
+    fn unload(at: Place, module: Module) fails { Refused } { lab.with_mutex({ mut l => lab_unload(mut l, at, module)? }) }
+    fn close(at: Place) fails { Refused } { lab.with_mutex({ mut l => lab_close(mut l, at)? }) }
+    fn quarantine() { lab.with_mutex({ mut l => lab_quarantine(mut l) }) }
+    fn quarantined() -> bool { lab.with_mutex({ mut l => l.latched }) }
+}
+
+layer Watch.Fake(lab: view Shared<Mutex<Lab>>): Watch {
+    fn stop() -> bool { lab.with_mutex({ mut l => l.log.len() >= l.stop_at }) }
+    fn now() -> u64 { lab.with_mutex({ mut l => l.clock }) }
+    fn pause() { lab.with_mutex({ mut l => { l.clock += 1000 } }) }
+}
+
+/// Where a kernel argument points: a block and an offset into it.
+@derive(Copy)
+struct Spot {
+    block: u64
+    offset: u64
+}
+
+priv fn spot(memory: Vec<Block>, call: Launch, argument: u64) -> Spot fails { Refused } {
+    if argument < call.cells.len() && call.cells[argument] is .Address(address) {
+        let block = find(memory, address, 1)?
+        return Spot { block, offset: address - memory[block].base }
+    }
+    fail Refused { code: ILLEGAL_ADDRESS }
+}
+
+priv fn word(call: Launch, argument: u64) -> u32 fails { Refused } {
+    if argument < call.cells.len() && call.cells[argument] is .Word(value) { return value }
+    fail Refused { code: ILLEGAL_ADDRESS }
+}
+
+priv fn load(memory: Vec<Block>, at: Spot, offset: u64) -> u32 fails { Refused } {
+    let from = at.offset + offset
+    if from + 4 > memory[at.block].bytes.len() { fail Refused { code: ILLEGAL_ADDRESS } }
+    std.bytes.load_u32_le(memory[at.block].bytes, from)
+}
+
+priv fn store(mut memory: Vec<Block>, at: Spot, offset: u64, value: u32) fails { Refused } {
+    let to = at.offset + offset
+    if to + 4 > memory[at.block].bytes.len() { fail Refused { code: ILLEGAL_ADDRESS } }
+    memory[at.block].bytes.put_u32_le(to, value)
+}
+
+priv fn execute(kernel: Kernel, call: Launch, mut memory: Vec<Block>) fails { Refused } {
+    match kernel {
+        .Swap => execute_swap(call, mut memory)?
+        .Panels => execute_panels(call, mut memory)?
+        _ => execute_pointwise(kernel, call, mut memory)?
+    }
+}
+
+/// Reads only the thread number, so a second block would repeat the first.
+priv fn execute_pointwise(kernel: Kernel, call: Launch, mut memory: Vec<Block>) fails { Refused } {
+    let q = spot(memory, call, 0)?
+    let scale = std.f32.from_bits(word(call, 1)?)
+    let x = spot(memory, call, 2)?
+    let out = spot(memory, call, 3)?
+    let signed = kernel is .Dequant | .Offset
+    if call.grid != 1 || call.cells.len() != 4 { fail Refused { code: ILLEGAL_ADDRESS } }
+    for t in 0..call.block.to_u64() {
+        if q.offset + t >= memory[q.block].bytes.len() { fail Refused { code: ILLEGAL_ADDRESS } }
+        let byte = memory[q.block].bytes[q.offset + t]
+        let weight = if signed { byte.to_i8().to_f32() } else { byte.to_f32() }
+        let scaled: f32 = weight * scale
+        let right = std.f32.from_bits(load(memory, x, 4 * t)?)
+        let y: f32 = if kernel is .Dequant | .UnsignedWeight { scaled * right } else { scaled + right }
+        store(mut memory, out, 4 * t, y.to_bits())?
+    }
+}
+
+/// Each thread hands its word to the thread 32 away, then swaps with its neighbour.
+priv fn execute_swap(call: Launch, mut memory: Vec<Block>) fails { Refused } {
+    let from = spot(memory, call, 0)?
+    let to = spot(memory, call, 1)?
+    if call.block != 64 || call.cells.len() != 2 { fail Refused { code: ILLEGAL_ADDRESS } }
+    for b in 0..call.grid.to_u64() {
+        let shared: Vec<u32> = []
+        for t in 0u64..64 { shared.push(load(memory, from, 4 * (64 * b + t))?) }
+        let far: Vec<u32> = [shared[t ^ 32] for t in 0u64..64]
+        for t in 0u64..64 { store(mut memory, to, 4 * (64 * b + t), far[t ^ 1])? }
+    }
+}
+
+/// The general panel sum, with four arguments. `fours` is both the bound and the distance between panels.
+priv fn execute_panels(call: Launch, mut memory: Vec<Block>) fails { Refused } {
+    let part = spot(memory, call, 0)?
+    let y = spot(memory, call, 1)?
+    let fours = word(call, 2)?.to_u64()
+    let panels = word(call, 3)?.to_u64()
+    if call.cells.len() != 4 { fail Refused { code: ILLEGAL_ADDRESS } }
+    let step = call.grid.to_u64() * call.block.to_u64()
+    for thread in 0..step {
+        let i = thread
+        while i < fours {
+            for lane in 0u64..4 {
+                let p = i
+                let sum = std.f32.from_bits(load(memory, part, 16 * p + 4 * lane)?)
+                for _ in 1..panels {
+                    p += fours
+                    sum = sum + std.f32.from_bits(load(memory, part, 16 * p + 4 * lane)?)
+                }
+                store(mut memory, y, 16 * i + 4 * lane, sum.to_bits())?
+            }
+            i += step
+        }
+    }
+}

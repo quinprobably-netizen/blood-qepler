@@ -1,0 +1,136 @@
+namespace swap
+
+priv fn kernel_of(mask: u64) -> Program { Program { symbol: "kernel", mask } }
+
+priv fn operand(i: Inst, field: u64) -> Operand {
+    if field == 0 { i.d } else if field == 1 { i.a } else if field == 2 { i.b } else { i.c }
+}
+
+priv fn with_operand(i: Inst, field: u64, o: Operand) -> Inst {
+    if field == 0 { Inst { d: o, ..i } } else if field == 1 { Inst { a: o, ..i } } else if field == 2 { Inst { b: o, ..i } } else { Inst { c: o, ..i } }
+}
+
+priv fn pack_refused(i: Inst) -> bool {
+    let _ = pack(i) catch { Unsupported { .. } => return true }
+    false
+}
+
+test "swap forms keep fields apart" {
+    for op in ALL_OPS {
+        let f = form(op)
+        let used = f.base
+        for field in [f.d, f.a, f.b, f.c] {
+            let m = field_mask(field)
+            assert used & m == 0
+            used |= m
+        }
+    }
+}
+
+test "swap forms encode the listing" {
+    // Instruction words copied from swap.sass, control words left out.
+    let want: [u64; 19] = [
+        0x64c03c00089c0006, 0x86400000109c0016, 0x74000000021fc02e, 0x86400000129c0002, 0x22000000101c1410,
+        0xa1081400201c0001, 0x60c40800281c000a, 0x93182c00289c000e, 0xc4800000001c0808, 0xc2400000011c1425,
+        0xc2400000011c1019, 0x60c40800291c0012, 0x93182c00299c0016, 0x7ae00000001c240a, 0x8540dc00001c0002,
+        0x7a600000001c181a, 0x78b803e7809c181e, 0xe4800000001c101c, 0x18000000001c003c,
+    ]
+    let g = lower(kernel_of(33))?
+    assert g.len() == 19
+    for i in 0..19 { assert pack(g[i])? == want[i] }
+}
+
+test "swap forms refuse bad operands" {
+    let g = lower(kernel_of(33))?
+    let bad: Vec<Operand> = [
+        .Reg(255), .Reg(256), .Reg(0xffffffffffffffff), .Const(0x142), .Const(0x8000), .Const(0x10000), .Const(0xfffffffffffffffc),
+        .Imm(0x100000000), .Imm(0xffffffffffffffff),
+    ]
+    let tried: u64 = 0
+    for x in g {
+        for field in 0..4 {
+            for o in bad {
+                assert pack_refused(with_operand(x, field, o))
+                tried += 1
+            }
+            // A missing operand, or one where the form has none.
+            let other: Operand = if operand(x, field) == .Absent { .Reg(1) } else { .Absent }
+            assert pack_refused(with_operand(x, field, other))
+            // The right field with the wrong kind of operand.
+            match operand(x, field) {
+                .Reg(n) => {
+                    assert pack_refused(with_operand(x, field, .Imm(n)))
+                    assert pack_refused(with_operand(x, field, .Const(4 * n)))
+                },
+                .Const(v) => {
+                    assert pack_refused(with_operand(x, field, .Imm(v)))
+                    assert pack_refused(with_operand(x, field, .Reg(1)))
+                },
+                .Imm(v) => {
+                    assert pack_refused(with_operand(x, field, .Reg(v)))
+                    assert pack_refused(with_operand(x, field, .Const(4 * v)))
+                },
+                .Absent => {
+                    assert pack_refused(with_operand(x, field, .Imm(0)))
+                    assert pack_refused(with_operand(x, field, .Const(0)))
+                },
+            }
+        }
+    }
+    assert tried == 684
+    // Numbers one past the field, next to a field that accepts them.
+    assert pack_refused(with_operand(g[5], 2, .Imm(1 << 19)))
+    assert pack_refused(with_operand(g[9], 2, .Imm(32)))
+    assert pack_refused(with_operand(g[16], 2, .Imm(32)))
+    assert !pack_refused(with_operand(g[5], 2, .Imm((1 << 19) - 1)))
+    assert !pack_refused(with_operand(g[16], 2, .Imm(31)))
+    assert !pack_refused(with_operand(g[0], 2, .Const(0x7ffc)))
+}
+
+test "swap forms refuse half a register pair" {
+    // LD.E and ST.E take a 64-bit address in an even register and the next one. R255 is RZ.
+    for op in [Op.LoadGlobal, .StoreGlobal] {
+        for n in 0..256 {
+            assert pack_refused(Inst { op, d: .Reg(2), a: .Reg(n) }) == (n % 2 != 0 || n == 254)
+        }
+    }
+    for op in [Op.LoadShared, .StoreShared] { assert !pack_refused(Inst { op, d: .Reg(2), a: .Reg(3) }) }
+}
+
+test "swap forms read back the pointwise listing" {
+    // The highest register of each word of dequant.sass and unsigned_offset.sass, counted by hand from the text.
+    let seen: [(u64, u64); 18] = [
+        (0x64c03c00089c0006, 2), (0x86400000109c001e, 8), (0x74000000021fc022, 9), (0x60840000281c1c0a, 8),
+        (0x60804000289ffc0e, 4), (0x60c408002a1c1c12, 8), (0xc1800000001c0808, 4), (0x921020002a9c1c16, 9),
+        (0xc4800000001c1010, 6), (0x60c408002b1c1c1a, 8), (0x921020002b9c1c1e, 9), (0xe5c00000011c9802, 3),
+        (0x63400000291c0002, 1), (0xe3400000021c0002, 5), (0xe4800000001c1800, 8), (0xc0800000001c0808, 4),
+        (0xe5c00000011c1802, 3), (0xe2c00000021c0002, 5),
+    ]
+    for (w, registers) in seen {
+        let .Some(f) = form_of(w) else { fail Unsupported {} }
+        assert registers_in(w, f) == .Some(registers)
+    }
+    assert form_of(NOP).is_none()
+    assert form_of(BRANCH_TO_SELF).is_none()
+    // The constant of FMUL R0, R0, c[0x0][0x148] and of MOV R1, c[0x0][0x44]. FMUL R0, R0, R4 has none.
+    for (w, slot) in [(0x63400000291c0002u64, 0x148u64), (0x64c03c00089c0006, 0x44)] {
+        let .Some(f) = form_of(w) else { fail Unsupported {} }
+        assert constant_in(w, f) == .Some(slot)
+    }
+    let .Some(f) = form_of(0xe3400000021c0002) else { fail Unsupported {} }
+    assert constant_in(0xe3400000021c0002, f).is_none()
+}
+
+test "swap forms never overlap" {
+    let all: Vec<Form> = [form(op) for op in ALL_OPS]
+    for f in POINTWISE_FORMS { all.push(f) }
+    assert all.len() == 26
+    for i in 0..26 {
+        for j in 0..i {
+            // Some bit is fixed in both, and differs.
+            let free: u64 = 0
+            for f in [all[i], all[j]] { free |= field_mask(f.d) | field_mask(f.a) | field_mask(f.b) | field_mask(f.c) }
+            assert (all[i].base ^ all[j].base) & ~free != 0
+        }
+    }
+}

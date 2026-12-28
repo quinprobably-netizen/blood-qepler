@@ -1,0 +1,78 @@
+namespace submission
+
+// The compute methods around the launch. Numbers from nve4_compute.xml.h and nv_object.xml.h, order and
+// data from nve4_screen_compute_setup in nve4_compute.c. reference/setup.sh runs that very code and
+// compares the words. The fence is the one that nouveau, the kernel's driver, emits on Kepler: names and
+// fields from its cl906f.h, order and data from nvc0_fence.c. reference/setup.sh runs those lines too.
+
+const OBJECT: u64 = 0x0
+const SERIALIZE: u64 = 0x110
+const SHARED_BASE: u64 = 0x214
+const TABLE: u64 = 0x248
+const LAUNCH_DESC_ADDRESS: u64 = 0x2b4
+const LAUNCH: u64 = 0x2bc
+const STACK_SIZE_0: u64 = 0x2e4
+const STACK_SIZE_1: u64 = 0x2f0
+const UNKNOWN_310: u64 = 0x310
+const LOCAL_BASE: u64 = 0x77c
+const STACK_ADDRESS_HIGH: u64 = 0x790
+const CODE_ADDRESS_HIGH: u64 = 0x1608
+const FLUSH: u64 = 0x1698
+
+/// Methods of the channel itself, not of a class on it: SEMAPHOREA to SEMAPHORED and NON_STALL_INTERRUPT.
+const SEMAPHORE_ADDRESS_HIGH: u64 = 0x10
+const SEMAPHORE_NUMBER: u64 = 0x18
+const SEMAPHORE_ACT: u64 = 0x1c
+const INTERRUPT: u64 = 0x20
+
+/// GK110's compute class. That GK210 takes it is an assumption.
+const COMPUTE_CLASS: u32 = 0xa1c0
+const FLUSH_CODE: u32 = 0x1
+const FLUSH_GLOBAL: u32 = 0x10
+const FLUSH_CB: u32 = 0x1000
+/// OPERATION in bits 3:0. The two fields below are 0 in our fence: wait for idle first, then write 16 bytes.
+const RELEASE: u32 = 0x2
+/// RELEASE_WFI. Set, the write does not wait for the engine.
+const RELEASE_WFI_DIS: u32 = 1 << 20
+/// RELEASE_SIZE. Set, only the number is written.
+const RELEASE_4BYTE: u32 = 1 << 24
+
+/// How the header says that data words go to consecutive methods, all to one, or sit in the header.
+const CONSECUTIVE: u32 = 1
+const REPEATED: u32 = 3
+const IMMEDIATE: u32 = 4
+
+/// Compute is on subchannel 1, as in the launch words. The channel's own methods go where nouveau sends them.
+priv fn subchannel(method: u64) -> u64 { if method >= SEMAPHORE_ADDRESS_HIGH && method <= INTERRUPT { 0 } else { 1 } }
+
+priv fn header(form: u32, method: u64, count: u64) -> u32 { form << 29 | (count << 16 | subchannel(method) << 13 | method / 4).to_u32() }
+
+priv fn send(mut words: Vec<u32>, method: u64, data: [u32]) {
+    words.push(header(CONSECUTIVE, method, data.len()))
+    for d in data { words.push(d) }
+}
+
+priv fn high(address: u64) -> u32 { (address >> 32).to_u32() }
+priv fn low(address: u64) -> u32 { address.to_u32() }
+
+/// Every submission repeats the whole setup, so it depends on nothing an earlier one left behind.
+/// Mesa does this once per channel. Left out are its texture tables and sample positions, which these
+/// kernels never use.
+priv fn setup(b: Blocks, units: u64, each: u64) -> Vec<u32> {
+    let stack_each = stack_share(units, each)
+    let words: Vec<u32> = []
+    send(mut words, OBJECT, [COMPUTE_CLASS])
+    send(mut words, STACK_ADDRESS_HIGH, [high(b.stack.at), low(b.stack.at)])
+    send(mut words, STACK_SIZE_0, [high(stack_each), low(stack_each), 0xff])
+    send(mut words, STACK_SIZE_1, [high(stack_each), low(stack_each), 0xff])
+    send(mut words, LOCAL_BASE, [0xff000000])
+    send(mut words, SHARED_BASE, [0xfe000000])
+    send(mut words, CODE_ADDRESS_HIGH, [high(b.code.at), low(b.code.at)])
+    send(mut words, UNKNOWN_310, [0x400])
+    words.push(header(REPEATED, TABLE, 64))
+    for i in 0..64 { words.push(0x38000 | (63 - i).to_u32()) }
+    words.push(header(IMMEDIATE, SERIALIZE, 0))
+    // Mesa flushes only constants here and new code elsewhere (nvc0_program.c:940-941, 955-956).
+    send(mut words, FLUSH, [FLUSH_CODE | FLUSH_CB])
+    words
+}

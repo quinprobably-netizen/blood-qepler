@@ -1,0 +1,20 @@
+namespace q8
+
+// Write one image to stdout. No files, driver calls or device discovery.
+//   emit q8_panels2|q8_panels8
+// Exit status 0 on success, 1 if stdout fails, 2 with no output for any other request.
+pub fn main() -> u8 {
+    provide { std.sys.Host } { emit(std.os.args().view_of()) }
+}
+
+priv fn emit(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if args.len() != 1 { return 2 }
+    let count: u32 = match args[0] {
+        "q8_panels2" => 2,
+        "q8_panels8" => 8,
+        _ => return 2,
+    }
+    let image = try { panels_image(count)? } catch { Unsupported { .. } => return 2 }
+    std.sys.Stdio.write_out(image.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}

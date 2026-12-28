@@ -1,0 +1,23 @@
+namespace q8.slices
+
+// Write one slice's image to stdout. No files, driver calls or device discovery.
+//   emit q8_slice2_3328|q8_slice2_3405|q8_slice2_3251|q8_slice8_512|q8_slice8_333|q8_slice8_423|q8_slice8_422
+// Exit status 0 on success, 1 if stdout fails, 2 with no output for any other request.
+pub fn main() -> u8 {
+    provide { std.sys.Host } { emit(std.os.args().view_of()) }
+}
+
+/// The halves of the four cuts, in the order the plan lists them.
+priv fn image(name: str) -> std.bytes.Bytes fails { q8.Unsupported } {
+    for (count, first) in [(8u32, 512u32), (8, 423), (2, 3405), (2, 3328)] {
+        for s in q8.cut(count, first)? { if q8.slice_symbol(s)? == name { return q8.slice_image(s)? } }
+    }
+    fail q8.Unsupported {}
+}
+
+priv fn emit(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if args.len() != 1 { return 2 }
+    let bytes = try { image(args[0])? } catch { q8.Unsupported { .. } => return 2 }
+    std.sys.Stdio.write_out(bytes.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}

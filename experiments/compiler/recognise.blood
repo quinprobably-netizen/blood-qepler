@@ -1,0 +1,651 @@
+namespace gpuc
+
+// Whether machine code is a lowered kernel in another order and with registers. Both sides become
+// a graph in which every instruction names the writers of what it reads. Registers and order are
+// gone then, and the one question left is which slot is which instruction.
+
+/// Machine code in some order with a register for every value.
+pub struct Placed { pub code: Code, pub regs: Vec<u64>, pub order: Vec<u64> }
+
+/// The stack pointer keeps R1, as in every listing.
+const STACK_REG: u64 = 1
+const FREE: u64 = std.u64.MAX
+/// A step is one slot tried with one instruction, everything they read included, or one round over
+/// all groups. The work in between grows with the size of the code and not with the choices left.
+const MATCH_STEPS: u64 = 100000
+/// How many ways to fill registers with groups one search may look at, in all its rounds together. After
+/// that `share_room` has to do.
+const ROOM_LOOKS: u64 = 400000
+
+/// One result of a node. Only a load of four words has more than a word and the flag.
+@derive(Copy)
+priv struct Source { node: u64, part: u64 }
+
+/// The registers a slot writes, and which of them nothing overwrites later.
+priv struct Written { regs: Vec<u64>, last: Vec<bool> }
+
+/// Values that need registers side by side.
+priv struct Group {
+    values: Vec<u64>
+    /// Where the first of them may go. The others follow from it.
+    starts: Vec<u64>
+}
+
+priv struct Match {
+    /// For each slot, then for each instruction, who wrote what it reads. In operand order, the
+    /// flag last. Slot k is node k, and instruction i is node n + i.
+    reads: Vec<Vec<Source>>
+    /// Nodes of one kind look alike however far operands and readers are followed.
+    kind: Vec<u64>
+    written: Vec<Written>
+    /// The words each instruction writes, and the instruction that writes each value.
+    values: Vec<Vec<u64>>
+    writer: Vec<Source>
+    groups: Vec<Group>
+    /// The group of each value and its place there.
+    place_in: Vec<Option<(u64, u64)>>
+    /// The instruction of each slot and the slot of each instruction, or FREE.
+    order: Vec<u64>
+    slot_of: Vec<u64>
+    /// Matched slots, oldest first.
+    trail: Vec<u64>
+    steps: u64
+    looks: u64
+}
+
+priv fn Match.step(mut m: Match) fails { Refused } {
+    if m.steps == 0 { fail Refused { why: .SearchLimit } }
+    m.steps -= 1
+}
+
+priv fn Match.pair(mut m: Match, k: u64, i: u64) {
+    m.order[k] = i
+    m.slot_of[i] = k
+    m.trail.push(k)
+}
+
+/// Open everything again that was matched after the first `mark` slots.
+priv fn Match.undo(mut m: Match, mark: u64) {
+    for k in m.trail[mark..] {
+        m.slot_of[m.order[k]] = FREE
+        m.order[k] = FREE
+    }
+    m.trail.truncate(mark)
+}
+
+/// The register of a value whose writer is matched.
+priv fn Match.reg(m: Match, v: u64) -> u64 { m.written[m.slot_of[m.writer[v].node]].regs[m.writer[v].part] }
+
+/// Find the order and the registers that turn `code` into `slots`. What was found is placed and
+/// compared with `slots` at the end, after `reorder` and `check_allocation`, so a wrong match is
+/// refused, never returned. SearchLimit means the search gave up. Every other refusal means that no
+/// order and registers do it.
+pub fn recognise(code: Code, slots: Vec<Slot>) -> Placed fails { Refused } {
+    let steps: u64 = MATCH_STEPS
+    recognise_within(code, slots, mut steps)?
+}
+
+priv fn recognise_within(code: Code, slots: Vec<Slot>, mut steps: u64) -> Placed fails { Refused } {
+    let m = start_match(code, slots, steps)?
+    let found = try { match_rest(code, mut m)? }
+    steps = m.steps
+    // The first slot that is still open. Nothing fits it together with the others.
+    if !found? { fail Refused { why: .Unmatched(m.order.find_index({ i => i == FREE }) ?? 0) } }
+    // Take the registers from the slots and ask the checkers.
+    let moved = reorder(code, m.order)?
+    let regs = [if code.classes[v] == .Word { m.reg(v) } else { flag_of(code.classes[v]) } for v in 0..code.classes.len()]
+    check_allocation(moved, regs, Limits { registers: ZERO_REG, reserved: [STACK_REG] })?
+    if place(moved, regs)? != slots { fail Refused { why: .Unmatched(0) } }
+    Placed { code: moved, regs, order: m.order }
+}
+
+/// Everything that leaves no choice.
+priv fn start_match(code: Code, slots: Vec<Slot>, steps: u64) -> Match fails { Refused } {
+    check_code(code)?
+    let n = code.insts.len()
+    if slots.len() != n { fail Refused { why: .WrongSize } }
+    let reads = slot_reads(slots)?
+    let writer = Vec.filled(code.classes.len(), Source { node: 0, part: 0 })
+    let values: Vec<Vec<u64>> = []
+    for at in 0..n {
+        let e = code.insts[at].effects()
+        reads.push([Source { node: n + writer[v].node, part: writer[v].part } for v in e.reads])
+        for part in 0..e.writes.len() { writer[e.writes[part]] = Source { node: at, part } }
+        values.push([v for v in e.writes if code.classes[v] == .Word])
+    }
+    // With one register for all, the instructions show just what does not depend on registers.
+    let bare = place(code, Vec.filled(code.classes.len(), 0u64))?
+    let kind = kinds(labels(slots), labels(bare), reads)?
+    let groups = [Group { starts: [r for r in 0..ZERO_REG if r % g.len() == 0], values: g.clone() } for g in code.groups()]
+    let place_in: Vec<Option<(u64, u64)>> = Vec.filled(code.classes.len(), .None)
+    for g in 0..groups.len() { for at in 0..groups[g].values.len() { place_in[groups[g].values[at]] = .Some((g, at)) } }
+    let m = Match {
+        reads,
+        kind,
+        written: written(slots),
+        values,
+        writer,
+        groups,
+        place_in,
+        order: Vec.filled(n, FREE),
+        slot_of: Vec.filled(n, FREE),
+        trail: [],
+        steps,
+        looks: ROOM_LOOKS,
+    }
+    for k in 0..n {
+        let same: Vec<u64> = [i for i in 0..n if m.kind[n + i] == m.kind[k]]
+        if same.len() == 1 && !join(code, mut m, k, same[0]) { fail Refused { why: .Unmatched(k) } }
+    }
+    for g in 0..m.groups.len() { m.groups[g].starts = starts_left(code, m, g) }
+    m
+}
+
+/// The starts of a group for which some slot could write each of its values.
+priv fn starts_left(code: Code, m: Match, g: u64) -> Vec<u64> {
+    let values = m.groups[g].values.view_of()
+    let left = m.groups[g].starts.clone()
+    for at in 0..values.len() {
+        let by = m.writer[values[at]]
+        let written = Vec.filled(CARRY, false)
+        for k in 0..m.order.len() {
+            if m.order[k] == by.node || (m.order[k] == FREE && partners(code, m, k, by.node)) { written[m.written[k].regs[by.part]] = true }
+        }
+        left = [r for r in left if written[r + at]]
+    }
+    left
+}
+
+/// The slot that wrote each register or flag a slot reads.
+priv fn slot_reads(slots: Vec<Slot>) -> Vec<Vec<Source>> fails { Refused } {
+    let holds: Vec<Option<Source>> = Vec.filled(PRED + 1, .None)
+    let out: Vec<Vec<Source>> = []
+    for at in 0..slots.len() {
+        if !well_formed(slots[at]) { fail Refused { why: .Unmatched(at) } }
+        let e = slots[at].effects()
+        let from: Vec<Source> = []
+        for r in e.reads {
+            let .Some(s) = holds[r] else { fail Refused { why: .Unmatched(at) } }
+            from.push(s)
+        }
+        out.push(move from)
+        for part in 0..e.writes.len() { holds[e.writes[part]] = .Some(Source { node: at, part }) }
+    }
+    out
+}
+
+/// What each instruction is apart from registers. The form, its constants, and its place among
+/// the memory accesses. No access may cross a fence or a write it conflicts with, and nothing may
+/// cross a place where lanes leave. So how many of those come before it is the same in every legal
+/// order, and equal counts are all the order asks for.
+priv fn labels(slots: Vec<Slot>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let fences: u64 = 0
+    let global: u64 = 0
+    let shared: u64 = 0
+    let left: u64 = 0
+    for x in slots {
+        let memory = shape(x.op).memory
+        let (outer, inner): (u64, u64) = match memory {
+            // `left` alone sets one exit apart from the next.
+            .Free | .Leave | .End => (0, 0),
+            .GlobalRead | .GlobalWrite => (fences, global),
+            .SharedRead | .SharedWrite => (fences, shared),
+            .Fence | .Cross => (fences, 0),
+        }
+        let label: Vec<u64> = [fixed_bits(x.op), left, outer, inner]
+        for f in [x.a, x.b, x.c] { match f {
+            .Bank(c) | .Imm(c) => label.push(c),
+            .Absent | .Reg(_) => {}
+        } }
+        out.push(move label)
+        if memory == .Fence { fences += 1 }
+        if memory == .GlobalWrite { global += 1 }
+        if memory == .SharedWrite { shared += 1 }
+        if memory == .Leave { left += 1 }
+    }
+    out
+}
+
+/// Number the nodes by what they are, then again and again by the numbers of what they read and
+/// of who reads them, until no kind splits. Partners always get the same number. If a kind has
+/// more slots than instructions, one of those slots has no partner.
+priv fn kinds(slots: Vec<Vec<u64>>, insts: Vec<Vec<u64>>, reads: Vec<Vec<Source>>) -> Vec<u64> fails { Refused } {
+    let n = slots.len()
+    let (kind, count) = numbered([if x < n { slots[x].clone() } else { insts[x - n].clone() } for x in 0..2 * n])?
+    while true {
+        let readers: Vec<Vec<u64>> = [[] for _ in 0..2 * n]
+        // At most six operands and four parts.
+        for x in 0..2 * n { for at in 0..reads[x].len() { readers[reads[x][at].node].push(64 * kind[x] + 8 * at + reads[x][at].part) } }
+        let next: Vec<Vec<u64>> = []
+        for x in 0..2 * n {
+            let sign: Vec<u64> = [kind[x]]
+            for r in reads[x] { sign.push(8 * kind[r.node] + r.part) }
+            readers[x].sort()
+            sign.append_copy(readers[x])
+            next.push(move sign)
+        }
+        let (finer, more) = numbered(next)?
+        if more == count { break }
+        kind = finer
+        count = more
+    }
+    kind
+}
+
+/// Equal lists get equal numbers. Also how many numbers there are.
+priv fn numbered(signs: Vec<Vec<u64>>) -> (Vec<u64>, u64) fails { Refused } {
+    let known: Map<Vec<u64>, u64> = Map.new()
+    let out: Vec<u64> = []
+    // Slots minus instructions of each kind.
+    let over: Vec<i64> = []
+    for x in 0..signs.len() {
+        let id = known.lookup(signs[x]) ?? over.len()
+        if id == over.len() {
+            known.insert(signs[x].clone(), id)
+            over.push(0)
+        }
+        out.push(id)
+        over[id] += if x < signs.len() / 2 { 1 } else { -1 }
+    }
+    for k in 0..signs.len() / 2 { if over[out[k]] > 0 { fail Refused { why: .Unmatched(k) } } }
+    (out, over.len())
+}
+
+priv fn written(slots: Vec<Slot>) -> Vec<Written> {
+    let out: Vec<Written> = []
+    // The last slot that writes each register.
+    let last = Vec.filled(CARRY, FREE)
+    for at in 0..slots.len() {
+        let regs: Vec<u64> = [r for r in slots[at].effects().writes if r < CARRY]
+        for r in regs { last[r] = at }
+        out.push(Written { regs, last: [] })
+    }
+    for at in 0..slots.len() { out[at].last = [last[r] == at for r in out[at].regs] }
+    out
+}
+
+/// Match everything that is open. `match_open` knows only where each value may be alone, so a
+/// group can come out torn if nothing reads its values together. Then the starts are decided first
+/// and everything is matched again, with room for all groups at once if that works and otherwise
+/// one group at a time.
+priv fn match_rest(code: Code, mut m: Match) -> bool fails { Refused } {
+    let mark = m.trail.len()
+    m.step()?
+    let .Some(roomy) = with_room(code, mut m) else { return false }
+    if !match_all(code, mut m)? { return false }
+    let .Some(g) = torn_group(m) else { return true }
+    m.undo(mark)
+    let kept = std.mem.replace(mut m.groups, roomy)
+    if match_all(code, mut m)? && torn_group(m) is .None { return true }
+    m.undo(mark)
+    for start in kept[g].starts {
+        m.groups = kept.clone()
+        m.groups[g].starts = [start]
+        if match_rest(code, mut m)? { return true }
+    }
+    m.groups = kept
+    false
+}
+
+priv fn torn_group(m: Match) -> Option<u64> {
+    for g in 0..m.groups.len() {
+        let values = m.groups[g].values.view_of()
+        for at in 1..values.len() { if m.reg(values[at]) != m.reg(values[0]) + at { return .Some(g) } }
+    }
+    .None
+}
+
+/// How many open slots write a register, by the kind of the slot, the part of its result and the register.
+priv struct Room { left: Map<(u64, u64, u64), u64> }
+
+/// The groups with one start each, so that no register is given away more often than open slots
+/// write it. A good guess, no more. None if it is certain that nothing fits.
+priv fn with_room(code: Code, mut m: Match) -> Option<Vec<Group>> {
+    let n = m.order.len()
+    let room = Room { left: Map.new() }
+    for k in 0..n {
+        if m.order[k] != FREE { continue }
+        for part in 0..m.written[k].regs.len() {
+            let key = (m.kind[k], part, m.written[k].regs[part])
+            room.left.insert(key, (room.left.lookup(key) ?? 0) + 1)
+        }
+    }
+    for at in 0..code.pins.len() {
+        let (v, r) = code.pins[at]
+        // Nothing forbids to say it twice.
+        if m.place_in[v] is .Some(_) || code.pins.find_index({ p => p.0 == v }) != .Some(at) { continue }
+        if !take_room(m, mut room, [v], r) { return .None }
+    }
+    let out = m.groups.clone()
+    // Groups with one start have no choice, so they come first.
+    for g in out { if g.starts.len() < 2 && !take_room(m, mut room, g.values, g.starts.get_cloned(0)?) { return .None } }
+    // Among groups of one sort it does not matter who goes where. If they run out of room even
+    // without the others, nothing fits.
+    let without_others: Map<Vec<u64>, Room> = Map.new()
+    let left = room.clone()
+    let placed = true
+    // Fours before pairs, which fit between them.
+    for size in [4u64, 2] { for g in 0..out.len() {
+        if out[g].starts.len() < 2 || out[g].values.len() != size { continue }
+        let like = sort_of(m, out[g])
+        let alone = without_others.lookup(like) ?? room.clone()
+        if out[g].starts.find_index({ r => take_room(m, mut alone, out[g].values, r) }) is .None { return .None }
+        without_others.insert(like, alone)
+        if out[g].starts.find_index({ r => take_room(m, mut left, out[g].values, r) }) is .Some(at) { out[g].starts = [out[g].starts[at]] } else { placed = false }
+    } }
+    // First come, first served left some out. So look at all of them together.
+    if !placed { match all_sorts(mut m, room, mut out) {
+        .Some(true) => {}
+        .Some(false) => return .None,
+        .None => if !share_room(m, room, mut out) { return .None },
+    } }
+    .Some(out)
+}
+
+/// Groups with equal lists can take each other's place. A kind can be the same number as a register, so
+/// the number of values comes first and says where the kinds end.
+priv fn sort_of(m: Match, g: Group) -> Vec<u64> {
+    let sort = [g.values.len()]
+    for v in g.values { sort.push(m.kind[m.order.len() + m.writer[v].node]) }
+    sort.append_copy(g.starts)
+    sort
+}
+
+/// Give all groups that still have a choice a start. True if there is room for all of them there, false if
+/// there is no way to do that, and None if it is too much to find out.
+priv fn all_sorts(mut m: Match, room: Room, mut out: Vec<Group>) -> Option<bool> {
+    if m.looks == 0 { return .None }
+    let supply: Vec<u64> = []
+    let supply_of: Map<(u64, u64, u64), u64> = Map.new()
+    let sorts: Map<Vec<u64>, u64> = Map.new()
+    let members: Vec<Vec<u64>> = []
+    let seats: Vec<Seat> = []
+    let start_of: Vec<u64> = []
+    for i in 0..m.groups.len() {
+        let g = m.groups[i].clone()
+        if g.starts.len() < 2 { continue }
+        let like = sort_of(m, g)
+        let sort = sorts.lookup(like) ?? members.len()
+        if sort < members.len() {
+            members[sort].push(i)
+            continue
+        }
+        sorts.insert(like, sort)
+        members.push([i])
+        for r in g.starts {
+            let uses: Vec<u64> = []
+            for at in 0..g.values.len() {
+                let key = m.key(g.values[at], r + at)
+                let u = supply_of.lookup(key) ?? supply.len()
+                if u == supply.len() {
+                    supply_of.insert(key, u)
+                    supply.push(room.left.lookup(key) ?? 0)
+                }
+                uses.push(u)
+            }
+            seats.push(Seat { sort, uses })
+            start_of.push(r)
+        }
+    }
+    let groups = match fit([g.len() for g in members], seats, supply, mut m.looks) {
+        .Fits(groups) => groups,
+        .Never => return .Some(false),
+        .Unknown => return .None,
+    }
+    for at in 0..seats.len() { for _ in 0..groups[at] {
+        let i = members[seats[at].sort].pop() catch { NotFound { .. } => break }
+        out[i].starts = [start_of[at]]
+    } }
+    .Some(true)
+}
+
+/// Places that units pass on their way to place 0, and how many more fit from one to the next.
+priv struct Flow { next: Vec<Vec<u64>>, left: Map<(u64, u64), u64> }
+
+priv fn Flow.add(mut f: Flow) -> u64 {
+    f.next.push([])
+    f.next.len() - 1
+}
+
+priv fn Flow.link(mut f: Flow, from: u64, to: u64, units: u64) {
+    if f.left.lookup((from, to)) is .Some(_) { return }
+    f.next[from].push(to)
+    f.next[to].push(from)
+    f.left.insert((from, to), units)
+    f.left.insert((to, from), 0)
+}
+
+/// Send one unit from here to place 0, and turn earlier ones aside where that helps.
+priv fn Flow.send(mut f: Flow, from: u64, mut seen: Vec<bool>) -> bool {
+    if from == 0 { return true }
+    seen[from] = true
+    for at in 0..f.next[from].len() {
+        let to = f.next[from][at]
+        let units = f.left.lookup((from, to)) ?? 0
+        if seen[to] || units == 0 || !f.send(to, mut seen) { continue }
+        f.left.insert((from, to), units - 1)
+        f.left.insert((to, from), (f.left.lookup((to, from)) ?? 0) + 1)
+        return true
+    }
+    false
+}
+
+/// Give all groups that still have a choice a start, or find that they cannot have room at once. Each
+/// is one unit. From its last value to its first it passes the register of each, and a register lets as
+/// many through as open slots write it. Where two sorts meet, a unit may leave on the way of the other.
+/// So what comes out can be wrong, and some groups that do not fit go unnoticed. That is why `all_sorts`
+/// comes first. If a unit finds no way, nothing fits, because groups that fit are units that all do.
+priv fn share_room(m: Match, room: Room, mut out: Vec<Group>) -> bool {
+    let f = Flow { next: [[]], left: Map.new() }
+    // The way into each register. The way out has the next number.
+    let doors: Map<(u64, u64, u64), u64> = Map.new()
+    let sorts: Map<Vec<u64>, u64> = Map.new()
+    let open: Vec<(u64, u64)> = []
+    for i in 0..m.groups.len() {
+        let g = m.groups[i].clone()
+        if g.starts.len() < 2 { continue }
+        let like = sort_of(m, g)
+        let sort = sorts.lookup(like) ?? 0
+        if sort == 0 {
+            sort = f.add()
+            sorts.insert(like, sort)
+            for r in g.starts {
+                let from = sort
+                for back in 1..=g.values.len() {
+                    let key = m.key(g.values[g.values.len() - back], r + g.values.len() - back)
+                    let door = doors.lookup(key) ?? 0
+                    if door == 0 {
+                        door = f.add()
+                        doors.insert(key, door)
+                        let after = f.add()
+                        f.link(door, after, room.left.lookup(key) ?? 0)
+                    }
+                    f.link(from, door, m.groups.len())
+                    from = door + 1
+                }
+                f.link(from, 0, m.groups.len())
+            }
+        }
+        if !f.send(sort, mut Vec.filled(f.next.len(), false)) { return false }
+        open.push((i, sort))
+    }
+    // As many groups of a sort start at a register as units went there from the sort.
+    for (i, sort) in open {
+        let last = m.groups[i].values.len() - 1
+        for r in m.groups[i].starts {
+            let back = (doors.lookup(m.key(m.groups[i].values[last], r + last)) ?? 0, sort)
+            let units = f.left.lookup(back) ?? 0
+            if units == 0 { continue }
+            f.left.insert(back, units - 1)
+            out[i].starts = [r]
+            break
+        }
+    }
+    true
+}
+
+/// What a slot has to be and write for this value to be in register `r`.
+priv fn Match.key(m: Match, v: u64, r: u64) -> (u64, u64, u64) {
+    let by = m.writer[v]
+    (m.kind[m.order.len() + by.node], by.part, r)
+}
+
+/// Use up one slot for each of these values from `start` on, if there are enough.
+priv fn take_room(m: Match, mut room: Room, values: Vec<u64>, start: u64) -> bool {
+    let keys: Vec<(u64, u64, u64)> = []
+    for at in 0..values.len() {
+        // A matched value has its place.
+        if m.slot_of[m.writer[values[at]].node] == FREE { keys.push(m.key(values[at], start + at)) }
+    }
+    for key in keys { if (room.left.lookup(key) ?? 0) == 0 { return false } }
+    for key in keys { room.left.insert(key, (room.left.lookup(key) ?? 0) - 1) }
+    true
+}
+
+/// Everything that is open, on both sides.
+priv fn match_all(code: Code, mut m: Match) -> bool fails { Refused } {
+    let n = m.order.len()
+    match_open(code, mut m, [k for k in 0..n if m.order[k] == FREE], [n + i for i in 0..n if m.slot_of[i] == FREE])?
+}
+
+/// Match these nodes, all of them. They split into parts that share no open value, and a part can
+/// only become a whole part. No part limits another, so one answer for each two parts is enough,
+/// and the rest is to give every part its own.
+priv fn match_open(code: Code, mut m: Match, slots: Vec<u64>, insts: Vec<u64>) -> bool fails { Refused } {
+    let s = Seating { parts: parts(m, slots), seats: parts(m, insts), answers: [], taken_by: [] }
+    if slots.len() != insts.len() || s.parts.len() != s.seats.len() { return false }
+    if s.parts.len() == 1 { return match_part(code, mut m, s.parts[0], s.seats[0])? }
+    s.answers = [Vec.filled(s.seats.len(), .None) for _ in s.parts]
+    s.taken_by = Vec.filled(s.seats.len(), FREE)
+    for p in 0..s.parts.len() { if !seat(code, mut m, mut s, p, mut Vec.filled(s.seats.len(), false))? { return false } }
+    for q in 0..s.seats.len() {
+        let p = s.taken_by[q]
+        let .Some(partner) = s.answers[p][q] else { return false }
+        for at in 0..partner.len() { m.pair(s.parts[p][at], partner[at]) }
+    }
+    true
+}
+
+/// Parts of the slots, and parts of the instructions as their seats.
+priv struct Seating {
+    parts: Vec<Vec<u64>>
+    seats: Vec<Vec<u64>>
+    /// By part and seat, once asked. The instruction for each slot, or nothing if they do not fit.
+    answers: Vec<Vec<Option<Vec<u64>>>>
+    taken_by: Vec<u64>
+}
+
+/// Give this part a seat. Parts that have one move on if they can. `asked` holds the seats seen on
+/// the way.
+priv fn seat(code: Code, mut m: Match, mut s: Seating, p: u64, mut asked: Vec<bool>) -> bool fails { Refused } {
+    // Empty seats first.
+    for empty in [true, false] {
+        for q in 0..s.seats.len() {
+            if asked[q] || (s.taken_by[q] == FREE) != empty { continue }
+            if s.answers[p][q] is .None {
+                let mark = m.trail.len()
+                let fits = match_part(code, mut m, s.parts[p], s.seats[q])?
+                s.answers[p][q] = .Some(if fits { [m.order[k] for k in s.parts[p]] } else { [] })
+                m.undo(mark)
+            }
+            if s.answers[p][q] is .Some(a) && a.is_empty() { continue }
+            asked[q] = true
+            if empty || seat(code, mut m, mut s, s.taken_by[q], mut asked)? {
+                s.taken_by[q] = p
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Split open nodes, in ascending order, into those connected by what they read.
+priv fn parts(m: Match, nodes: Vec<u64>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let part_of = Vec.filled(m.reads.len(), FREE)
+    for x in nodes {
+        part_of[x] = out.len()
+        out.push([x])
+        for r in m.reads[x] {
+            // Whatever it reads outside of `nodes` is matched.
+            let (to, from) = (part_of[r.node], part_of[x])
+            if to == FREE || to == from { continue }
+            let moved = std.mem.take(mut out[from])
+            for y in moved { part_of[y] = to }
+            out[to].append_copy(moved)
+        }
+    }
+    for p in mut out { p.sort() }
+    [p.clone() for p in out if !p.is_empty()]
+}
+
+/// Match one connected part with another. Starts with a slot that the fewest instructions come into
+/// question for, the last of them because it brings along the most of what it reads. What is left
+/// then splits again.
+priv fn match_part(code: Code, mut m: Match, slots: Vec<u64>, insts: Vec<u64>) -> bool fails { Refused } {
+    if slots.len() != insts.len() { return false }
+    let n = m.order.len()
+    let sides = (by_sign(m, slots), by_sign(m, insts))
+    let k = FREE
+    let partner: Vec<u64> = []
+    for sign in sides.0.keys_view() {
+        let those = sides.1.lookup(sign) ?? []
+        if k == FREE || those.len() <= partner.len() {
+            let these = sides.0.lookup(sign) ?? []
+            k = these[these.len() - 1]
+            partner = those
+        }
+    }
+    for x in partner {
+        if !partners(code, m, k, x - n) { continue }
+        m.step()?
+        let mark = m.trail.len()
+        if join(code, mut m, k, x - n) && match_open(code, mut m, [y for y in slots if m.order[y] == FREE], [y for y in insts if m.slot_of[y - n] == FREE])? { return true }
+        m.undo(mark)
+    }
+    false
+}
+
+/// Open nodes by what partners have in common by now. That is the kind, and which of the matched
+/// instructions they read.
+priv fn by_sign(m: Match, nodes: Vec<u64>) -> Map<Vec<u64>, Vec<u64>> {
+    let n = m.order.len()
+    let out: Map<Vec<u64>, Vec<u64>> = Map.new()
+    for x in nodes {
+        let sign: Vec<u64> = [m.kind[x]]
+        for r in m.reads[x] { sign.push(if r.node < n { m.order[r.node] } else if m.slot_of[r.node - n] != FREE { r.node - n } else { FREE }) }
+        let same = out.lookup(sign) ?? []
+        same.push(x)
+        out.insert(sign, same)
+    }
+    out
+}
+
+/// Match a slot with an instruction, and what they read. The caller undoes a failure.
+priv fn join(code: Code, mut m: Match, k: u64, i: u64) -> bool {
+    if m.order[k] == i { return true }
+    if m.order[k] != FREE || m.slot_of[i] != FREE || !partners(code, m, k, i) { return false }
+    m.pair(k, i)
+    let n = m.order.len()
+    for at in 0..m.reads[k].len() {
+        let from = m.reads[k][at].node
+        let to = m.reads[n + i][at].node - n
+        if !join(code, mut m, from, to) { return false }
+    }
+    true
+}
+
+/// Alike, and the slot writes registers the values may have, whatever else is matched.
+priv fn partners(code: Code, m: Match, k: u64, i: u64) -> bool {
+    if m.kind[k] != m.kind[m.order.len() + i] { return false }
+    for at in 0..m.values[i].len() {
+        let v = m.values[i][at]
+        let r = m.written[k].regs[at]
+        if r == STACK_REG && !code.pins.contains((v, STACK_REG)) { return false }
+        for (p, pin) in code.pins { if p == v && pin != r { return false } }
+        if m.place_in[v] is .Some((g, place)) && (r < place || !m.groups[g].starts.contains(r - place)) { return false }
+        if !m.written[k].last[at] && code.live_out.contains(v) { return false }
+    }
+    true
+}

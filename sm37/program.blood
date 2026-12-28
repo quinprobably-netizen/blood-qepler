@@ -1,0 +1,57 @@
+namespace sm37
+
+/// How the input byte is read before conversion to FP32.
+@derive(Copy, Eq)
+pub enum ByteInput { Signed, Unsigned }
+
+/// One FP32 operation on the running value. The scale and the x operand arrive as
+/// launch arguments, so neither appears here.
+@derive(Copy, Eq)
+pub enum Step { ScaleF32, MulF32, AddF32 }
+
+/// out[i] = step(... f32(q[i]) ...) for one entry called `symbol`.
+pub struct Program {
+    pub symbol: str
+    pub input: ByteInput
+    pub steps: Vec<Step>
+}
+
+/// The request is outside the checked family. Nothing was emitted.
+@derive(Copy)
+pub struct Unsupported {}
+
+/// The three operations that differ inside the family.
+@derive(Copy, Eq)
+priv struct Variant { load: Op, convert: Op, last: Op }
+
+/// Only scale then multiply, or scale then add, has a known schedule.
+priv fn variant(p: Program) -> Variant fails { Unsupported } {
+    if p.steps.len() != 2 || p.steps[0] != .ScaleF32 { fail Unsupported {} }
+    let last: Op = match p.steps[1] {
+        .MulF32 => .Mul,
+        .AddF32 => .Add,
+        .ScaleF32 => fail Unsupported {},
+    }
+    match p.input {
+        .Signed => Variant { load: .LoadS8, convert: .ConvertS16, last },
+        .Unsigned => Variant { load: .LoadU8, convert: .ConvertU16, last },
+    }
+}
+
+/// 1 to 63 lowercase letters or underscores, the range compared with ptxas. `image` accepts the same.
+priv fn plain_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 63 { return false }
+    for i in 0..name.len() {
+        let ch = name.byte(i)
+        if ch != '_' && (ch < 'a' || ch > 'z') { return false }
+    }
+    true
+}
+
+/// Write one complete cubin, or fail before producing any bytes.
+pub fn compile(p: Program) -> std.bytes.Bytes fails { Unsupported } {
+    // ptxas rejects a lone underscore. It stores "_param" once where `link` would store it twice.
+    if !plain_name(p.symbol) || p.symbol == "_" || p.symbol == "_param" { fail Unsupported {} }
+    let code = assemble(lower(p)?.view_of(), p)?
+    link(p.symbol, code)
+}

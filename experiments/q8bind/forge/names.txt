@@ -1,0 +1,23 @@
+namespace q8worker
+
+// Another package reaching for what a request holds, or for a part of one. steps.sh adds this file to q8worker for one
+// of its last checks, which has to find that none of these names exists there.
+
+priv const HALF: q8.Slice = q8.Slice { count: 8, from: 0, fours: 512 }
+
+// The transaction without the latch.
+priv fn skip_the_latch(whole: [u8]) -> Vec<u8> needs { cuda.Api, q8bind.Api, q8bind.Partner } fails { q8bind.Fault } { q8bind.attempt(0, HALF, whole)? }
+
+// Handles of the caller's own, or of an earlier request.
+priv fn bring_handles() { let _ = q8bind.Held { context: 1, module: 1 } }
+
+priv fn bring_a_buffer() { let _ = q8bind.Block { role: .Out, address: 16, bytes: 5840 } }
+
+// An image or rows of the caller's own.
+priv fn bring_a_job() { let _ = q8bind.Job { entry: "q8_panels8", rows: [] } }
+
+priv fn change_the_image() { let _ = q8bind.image_of(HALF, "q8_slice8_512") }
+
+// One step on its own.
+priv fn only_release(mut troubles: Vec<q8bind.Trouble>) needs { cuda.Api } { q8bind.give_back(mut troubles) }
+priv fn only_start() needs { cuda.Api, q8bind.Api } { q8bind.start(1) }

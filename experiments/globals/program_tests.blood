@@ -1,0 +1,70 @@
+namespace globals
+
+priv fn refusal_of(symbol: str, array: str, count: u64) -> Option<Reason> {
+    let words: Vec<u32> = [i.to_u32() for i in 0..count]
+    let _ = compile(Program { symbol: symbol.clone(), array: array.clone(), words }) catch { Refused { reason } => return .Some(reason) }
+    .None
+}
+
+priv fn repeated(c: str, count: u64) -> str {
+    let s = ""
+    for _ in 0..count { s.push(c) }
+    s
+}
+
+test "globals image of the reference" {
+    let b = compile(Program { symbol: "global", array: "table", words: [1, 2, 3, 4] })?
+    assert b.len() == 2296
+    // The two records, then the array.
+    for (at, w) in [(0x388u64, 0x38u64), (0x390, 0x30000000e), (0x398, 0x18), (0x3a0, 0x30000000d), (0x580, 0x200000001), (0x588, 0x400000003)] {
+        assert std.bytes.load_u64_le(b.view_of(), at) == w
+    }
+}
+
+test "globals lengths" {
+    let good: Vec<u64> = [1, 2, 4, 8, 16, 32, 64, 128, 256]
+    for n in 0..260 {
+        assert refusal_of("k", "t", n) == (if good.contains(n) { .None } else { .Some(.Length) })
+    }
+    assert refusal_of("k", "t", 512) == .Some(.Length)
+}
+
+test "globals accept names" {
+    // `$$` is one dollar sign.
+    for name in ["a", "Z", "a1", "_a", "$$$$", "$$1", "__", "_param", "out", "table", "WARP_SZ1", "warp_sz"] {
+        assert refusal_of(name, "t", 1) == .None
+        assert refusal_of("k", name, 1) == .None
+    }
+    assert refusal_of(repeated("k", 1024), repeated("t", 1024), 1) == .None
+}
+
+test "globals refuse other names" {
+    for name in ["", "_", "$$", "1", "1a", "a.b", "a-b", "a b", "a@", "a[", "a`", "a{", "a/", "a:", "%a", "%r1", "é", "WARP_SZ"] {
+        assert refusal_of(name, "t", 1) == .Some(.Name)
+        assert refusal_of("k", name, 1) == .Some(.Name)
+    }
+    assert refusal_of(repeated("k", 1025), "t", 1) == .Some(.Name)
+}
+
+test "globals refuse one name for both symbols" {
+    assert refusal_of("same", "same", 1) == .Some(.Name)
+}
+
+priv fn encoding(i: Inst) -> Option<Reason> {
+    let _ = pack(i) catch { Refused { reason } => return .Some(reason) }
+    .None
+}
+
+test "globals refuse operands that do not fit" {
+    let mov = Inst { op: .MovImm, d: .Reg(3), b: .Imm(0xffffffff) }
+    let load = Inst { op: .LoadGlobal, d: .Reg(2), a: .Reg(2) }
+    let mad = Inst { op: .MulAddImm, d: .Reg(2), a: .Reg(0), b: .Imm(0x7ffff), c: .Reg(3) }
+    for good in [mov, load, mad] { assert encoding(good) == .None }
+    let bad: Vec<Inst> = [
+        Inst { d: .Reg(255), ..mov }, Inst { d: .Imm(3), ..mov }, Inst { b: .Imm(0x100000000), ..mov }, Inst { b: .Absent, ..mov },
+        Inst { a: .Reg(0), ..mov }, Inst { a: .Reg(3), ..load }, Inst { a: .Reg(254), ..load }, Inst { b: .Imm(0x80000), ..mad },
+        Inst { b: .AddressLow, ..mad }, Inst { b: .AddressHigh, ..mad }, Inst { op: .MovConst, d: .Reg(1), b: .Const(0x42) },
+        Inst { op: .MovConst, d: .Reg(1), b: .Const(0x8000) }, Inst { op: .MovConst, d: .Reg(1), b: .AddressLow },
+    ]
+    for i in bad { assert encoding(i) == .Some(.Encoding) }
+}

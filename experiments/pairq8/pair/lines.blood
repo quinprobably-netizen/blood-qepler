@@ -1,0 +1,62 @@
+namespace pairq8
+
+// What a worker says on stdout, byte for byte as ../../q8bind/PROTOCOL.md has it. Written from that page and not from
+// q8bind's code, so a line that drifts there is refused here.
+
+/// Longer than any READY line, its end included.
+priv const LONGEST_LINE: u64 = 512
+
+/// What a worker has staged. The first three are the die's PCI address.
+@derive(Eq, std.Json)
+pub struct Ready {
+    pub domain: i32
+    pub bus: i32
+    pub device: i32
+    pub count: u32
+    pub from: u32
+    pub fours: u32
+    /// SHA-256 of the whole reduction that its rows came from.
+    pub input: str
+}
+
+/// One READY line without its end. The same facts in another spelling are nothing. Neither is an address that no PCI bus
+/// has, nor an input that is no digest. q8worker refuses both too, but only after GO.
+pub fn Ready.of(line: [u8]) -> Option<Ready> {
+    let text = std.bytes.to_str(line) catch { std.Malformed { .. } => return .None }
+    let r = std.json.decode<Ready>(text) catch { std.json.Bad { .. } => return .None }
+    if std.json.encode(r) != text { return .None }
+    if r.domain < 0 || r.domain > 65535 || r.bus < 0 || r.bus > 255 || r.device < 0 || r.device > 31 { return .None }
+    if r.input.len() != 64 { return .None }
+    for b in std.bytes.of_str(r.input).view_of() { if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return .None } }
+    .Some(move r)
+}
+
+pub fn Ready.address(r: Ready) -> str { "${r.domain}:${r.bus}:${r.device}" }
+
+/// The line that has to come before a result.
+pub fn heading(result: [u8]) -> str { "{\"bytes\":${result.len()},\"sha256\":\"${hex_sha256(result)}\"}\n" }
+
+/// Bytes of a whole answer: the line and `bytes` of result.
+pub fn answer_len(bytes: u64) -> u64 { "{\"bytes\":$bytes,\"sha256\":\"\"}\n".len() + 64 + bytes }
+
+/// The result inside a whole answer, or why there is none. `answer` is everything up to the end of the file.
+pub fn result_of(answer: [u8], bytes: u64) -> Vec<u8> fails { Refused } {
+    if answer.len() < answer_len(bytes) { fail Refused { why: "a result that is cut short" } }
+    if answer.len() > answer_len(bytes) { fail Refused { why: TOO_MUCH } }
+    let from = answer.len() - bytes
+    let result = std.slice.to_vec(answer[from..])
+    if std.bytes.of_str(heading(result.view_of())).view_of() != answer[..from] { fail Refused { why: "a result that is not the one named before it" } }
+    result
+}
+
+pub struct Refused { pub why: str }
+
+priv const TOO_MUCH: str = "more than its result"
+
+pub fn hex_sha256(data: [u8]) -> str {
+    let text = std.bytes.Bytes.new()
+    for b in std.crypto.sha256(data) {
+        for digit in [b >> 4, b & 15] { text.push_byte(if digit < 10 { '0' + digit } else { 'a' + digit - 10 }) }
+    }
+    text.to_str() ?? ""
+}

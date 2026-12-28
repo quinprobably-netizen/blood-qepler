@@ -1,0 +1,25 @@
+/// The fake library's controls and the reference inputs, for tests only. A real driver has none of these symbols.
+namespace q8fake
+
+pub extern service Fake {
+    pub fn reset() = "k80_fake_reset"
+    /// Call number `at` goes wrong. `mode`: 0 refuses, 1 does the work and then fails, 2 does nothing and reports
+    /// success, 4 leaves out byte `code` of a copy and reports success, 5 copies only the first `code` bytes and does the same.
+    pub fn fault(at: u32, mode: i32, code: i32) = "k80_fake_fault"
+    /// Nothing more goes wrong.
+    pub fn forgive() = "k80_fake_forgive"
+    /// Another value for an attribute of both dies.
+    pub fn attribute(which: i32, value: i32) = "k80_fake_attribute"
+    /// The next allocation number `nth` of a context gets this address.
+    pub fn place(nth: u32, address: u64) = "k80_fake_place"
+    /// Byte `at` of allocation `nth` changes while the kernel runs. `lane` instead leaves one lane out.
+    pub fn stray(nth: u32, at: u64) = "k80_fake_stray"
+    pub fn skip_lane(lane: u64) = "k80_fake_skip_lane"
+    pub fn calls() -> u32 = "k80_fake_calls"
+    pub fn launches() -> u32 = "k80_fake_launches"
+    pub fn misuse() -> u32 = "k80_fake_misuse"
+    pub fn left() -> u32 = "k80_fake_left"
+    pub fn take(mut to: [u8]) -> u64 = "k80_fake_take"
+    /// Put a line of the test's own between the calls. It is not a call.
+    pub fn note(text: [u8]) = "k80_fake_note"
+}

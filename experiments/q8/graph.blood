@@ -1,0 +1,138 @@
+namespace q8
+
+// GK210 only. Straight-line code for one shape: no loop, no launch-time count or stride.
+
+/// Instruction forms seen in the reference, named by what they do here.
+@derive(Copy, Eq)
+priv enum Op {
+    LoadStack
+    BlockX
+    ThreadX
+    MovImm
+    Index       // IMAD d = a × imm + c
+    PastEnd     // ISETP.GE.U32 P0 = a >= imm
+    ExitPast    // @P0 EXIT
+    AddressLow  // ISCADD.CC d = (a << 4) + const
+    AddressHigh // IMAD.U32.U32.HI.X d = high(a × c) + const + carry
+    Load4       // LD.E.128 from the 64-bit address in a and a + 1, plus imm
+    Add         // FADD, IEEE rounding, subnormals kept
+    Store4      // ST.E.128
+    Exit
+}
+
+/// Const is a byte offset in bank 0.
+@derive(Copy, Eq)
+priv enum Operand { Absent, Reg(u32), Const(u32), Imm(u32) }
+
+/// `d` is the destination, or the stored value. `a`, `b` and `c` are the fields at bits 10, 23 and 42.
+@derive(Copy, Eq)
+priv struct Inst { op: Op, d: Operand = .Absent, a: Operand = .Absent, b: Operand = .Absent, c: Operand = .Absent }
+
+/// Where the reference keeps things. `sum[k]` holds the four sums after panel k + 1.
+priv struct Plan { stride: u32, input: u32, output: u32, panel: Vec<u32>, sum: Vec<u32> }
+
+priv fn plan_of(s: Shape) -> Plan fails { Unsupported } {
+    match s.count {
+        2 => Plan { stride: 5, input: 2, output: 4, panel: [8, 12], sum: [8] },
+        8 => Plan { stride: 36, input: 2, output: 2, panel: [28, 32, 24, 20, 16, 8, 4, 12], sum: [28, 24, 20, 20, 8, 8, 12] },
+        _ => fail Unsupported {},
+    }
+}
+
+/// Parameter block: the panels, then the result.
+const PART: u32 = 0x140
+const OUT: u32 = 0x148
+
+priv fn address_low(d: u32, param: u32) -> Inst {
+    Inst { op: .AddressLow, d: .Reg(d), a: .Reg(0), b: .Const(param) }
+}
+
+priv fn address_high(d: u32, param: u32, vector: u32) -> Inst {
+    Inst { op: .AddressHigh, d: .Reg(d + 1), a: .Reg(0), b: .Const(param + 4), c: .Reg(vector) }
+}
+
+/// The program for one shape, in issue order. R0 is the vector index, R3 the thread until the input address replaces it.
+priv fn lower(s: Shape) -> Vec<Inst> fails { Unsupported } {
+    let r = plan_of(s)?
+    let vector_size = Inst { op: .MovImm, d: .Reg(r.stride), b: .Imm(16) }
+    let g: Vec<Inst> = [
+        Inst { op: .LoadStack, d: .Reg(1), b: .Const(0x44) },
+        Inst { op: .BlockX, d: .Reg(0) },
+    ]
+    if !s.guarded { g.push(vector_size) }
+    g.push(Inst { op: .ThreadX, d: .Reg(3) })
+    g.push(Inst { op: .Index, d: .Reg(0), a: .Reg(0), b: .Imm(BLOCK), c: .Reg(3) })
+    if s.guarded {
+        g.push(Inst { op: .PastEnd, a: .Reg(0), b: .Imm(s.fours) })
+        g.push(Inst { op: .ExitPast })
+    }
+    g.push(address_low(r.input, PART))
+    if s.guarded { g.push(vector_size) }
+    g.push(address_high(r.input, PART, r.stride))
+    for k in 0..s.count {
+        if s.count == 2 && k == 1 { g.push(address_low(r.output, OUT)) }
+        g.push(Inst { op: .Load4, d: .Reg(r.panel[k.to_u64()]), a: .Reg(r.input), b: .Imm(k * stride(s)) })
+    }
+    if s.count != 2 { g.push(address_low(r.output, OUT)) }
+    g.push(address_high(r.output, OUT, r.stride))
+    for k in 1..s.count {
+        for lane in 0u32..4 {
+            let panel: Operand = .Reg(r.panel[k.to_u64()] + lane)
+            let before: Operand = .Reg((if k == 1 { r.panel[0] } else { r.sum[(k - 2).to_u64()] }) + lane)
+            // Addition commutes, so the reference is free to put either side first.
+            let (a, b) = if k == 1 { (before, panel) } else { (panel, before) }
+            g.push(Inst { op: .Add, d: .Reg(r.sum[(k - 1).to_u64()] + lane), a, b })
+        }
+    }
+    g.push(Inst { op: .Store4, d: .Reg(r.sum[(s.count - 2).to_u64()]), a: .Reg(r.output) })
+    g.push(Inst { op: .Exit })
+    g
+}
+
+/// Every bit that is not an operand.
+priv fn base(op: Op) -> u64 {
+    match op {
+        .LoadStack => 0x64c03c00001c0002,
+        .BlockX => 0x86400000129c0002,
+        .ThreadX => 0x86400000109c0002,
+        .MovImm => 0x74000000001fc002,
+        .Index => 0xa1080000001c0001,
+        .PastEnd => 0xb3601c00001c001d,
+        .ExitPast => 0x180000000000003c,
+        .AddressLow => 0x60c41000001c0002,
+        .AddressHigh => 0x92100000001c0002,
+        .Load4 => 0xc6800000001c0000,
+        .Add => 0xe2c00000001c0002,
+        .Store4 => 0xe6800000001c0000,
+        .Exit => 0x18000000001c003c,
+    }
+}
+
+priv fn reg_bits(o: Operand) -> u64 fails { Unsupported } {
+    match o {
+        .Absent => 0,
+        .Reg(n) if n <= 255 => n.to_u64(),
+        _ => fail Unsupported {},
+    }
+}
+
+/// The field at bit 23: a register, a 14-bit constant word index, or an immediate as wide as the form allows.
+priv fn wide_bits(op: Op, o: Operand) -> u64 fails { Unsupported } {
+    let limit: u32 = match op {
+        .MovImm => std.u32.MAX,
+        .Load4 => 0x7fffff,           // positive signed 24-bit offset
+        .Index | .PastEnd => 0x3ffff, // positive signed 19-bit value
+        _ => 0,
+    }
+    match o {
+        .Const(at) if at % 4 == 0 && at / 4 <= 0x3fff => (at / 4).to_u64(),
+        .Imm(v) if v <= limit => v.to_u64(),
+        .Const(_) | .Imm(_) => fail Unsupported {},
+        _ => reg_bits(o)?,
+    }
+}
+
+/// Encode one instruction. Refuses a value wider than its field, so no operand reaches a neighboring bit.
+priv fn pack(i: Inst) -> u64 fails { Unsupported } {
+    base(i.op) | (reg_bits(i.d)? << 2) | (reg_bits(i.a)? << 10) | (wide_bits(i.op, i.b)? << 23) | (reg_bits(i.c)? << 42)
+}

@@ -1,0 +1,33 @@
+// Handwritten reference for the two-panel sum of 6,656 float4 vectors. Input to NVIDIA's ptxas only.
+// The Blood writer never reads this file. Launch: grid 26, block 256.
+.version 7.4
+.target sm_37
+.address_size 64
+
+.visible .entry q8_panels2(
+    .param .u64 .ptr .global .align 16 q8_panels2_part,
+    .param .u64 .ptr .global .align 16 q8_panels2_out
+)
+.reqntid 256, 1, 1
+{
+    .reg .b32 %r<4>;
+    .reg .b64 %a<6>;
+    .reg .f32 %p0_<4>, %p1_<4>, %s<4>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r1, 256, %r2;
+    ld.param.u64 %a1, [q8_panels2_part];
+    ld.param.u64 %a2, [q8_panels2_out];
+    mul.wide.u32 %a3, %r3, 16;
+    add.u64 %a4, %a1, %a3;
+    add.u64 %a5, %a2, %a3;
+    ld.global.v4.f32 {%p0_0, %p0_1, %p0_2, %p0_3}, [%a4];
+    ld.global.v4.f32 {%p1_0, %p1_1, %p1_2, %p1_3}, [%a4+106496];
+    add.rn.f32 %s0, %p0_0, %p1_0;
+    add.rn.f32 %s1, %p0_1, %p1_1;
+    add.rn.f32 %s2, %p0_2, %p1_2;
+    add.rn.f32 %s3, %p0_3, %p1_3;
+    st.global.v4.f32 [%a5], {%s0, %s1, %s2, %s3};
+    ret;
+}

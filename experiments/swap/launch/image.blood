@@ -1,0 +1,217 @@
+namespace swap_launch
+
+// Decide whether a file is an exchange image before a driver sees it. The digest ties the bytes to the manifest.
+// Then the file is written again here, from the entry name and the partner in its shuffle, and both have to agree in
+// every byte. A driver is told no length and may read any field, so nothing is passed over or merely found plausible.
+// Written from the bytes of swap.cubin. It shares no code with the emitter.
+
+/// What the frozen manifest says about one image. The caller has to take it from there.
+pub struct Manifest {
+    pub entry: str
+    pub bytes: u64
+    pub sha256: [u8; 32]
+}
+
+/// The bytes that passed. Load exactly these. Only `check_image` makes one.
+pub struct Image {
+    /// The name to ask `cuModuleGetFunction` for.
+    priv entry: str
+    /// The kernel computes out[i] = in[i ^ mask], 32 to 63. Read from the code, so compare it with the one you want.
+    priv mask: u64
+    priv bytes: Vec<u8>
+}
+
+/// Shared memory the image reserves for each block by itself.
+pub const STATIC_SHARED: u64 = 256
+/// What `sharedMemBytes` asks for on top of that. This kernel has no use for any.
+pub const DYNAMIC_SHARED: u64 = 0
+
+/// Constant bank 0, with the two pointers in its last 16 bytes from 0x140.
+const BANK_BYTES: u64 = 0x150
+
+/// The code of swap.cubin with the shuffle's partner, bits 23 to 27 of word 19, set to zero.
+const CODE: [u64; 24] = [
+    0x08b0a0a010a010c0, 0x64c03c00089c0006, 0x86400000109c0016, 0x74000000021fc02e,
+    0x86400000129c0002, 0x22000000101c1410, 0xa1081400201c0001, 0x60c40800281c000a,
+    0x08b8fcb08c8c10a0, 0x93182c00289c000e, 0xc4800000001c0808, 0xc2400000011c1425,
+    0xc2400000011c1019, 0x60c40800291c0012, 0x93182c00299c0016, 0x7ae00000001c240a,
+    0x080000bc10dcdcb8, 0x8540dc00001c0002, 0x7a600000001c181a, 0x78b803e7801c181e,
+    0xe4800000001c101c, 0x18000000001c003c, 0x12007ffffc1c003c, 0x85800000001c3c02,
+]
+const SHUFFLE: u64 = 19
+
+/// .nv.info. Of symbol 5, the entry: 12 registers, no maximum stack, minimum stack or frame.
+const GLOBAL_RECORDS: [u32; 12] = [0x82f04, 5, 12, 0x82304, 5, 0, 0x81204, 5, 0, 0x81104, 5, 0]
+
+/// .nv.info.ENTRY. The interface version, 16 bytes of arguments at 0x140 described by symbol 3, two pointers of 8
+/// bytes with the last one first, the highest register number, then where the code shuffles, reads its block index
+/// and exits.
+const ENTRY_RECORDS: [u32; 21] = [
+    0x43704, 0x72, 0x80a04, 3, 0x100140, 0x101903, 0xc1704, 0, 0x80001, 0x21f400, 0xc1704, 0, 0, 0x21f400,
+    0xff1b03, 0x42804, 0x98, 0x41d04, 0x20, 0x41c04, 0xa8,
+]
+
+priv fn refuse(why: str) -> InvalidLaunch { InvalidLaunch { why: why.clone() } }
+
+/// Every section behind the empty one, in the order of the file. `reserved` counts bytes that exist only at run time.
+priv struct Section {
+    name: str
+    kind: u32
+    flags: u64 = 0
+    link: u32 = 0
+    info: u32 = 0
+    alignment: u64
+    stride: u64 = 0
+    stored: std.bytes.Bytes = std.bytes.Bytes.new()
+    reserved: u64 = 0
+}
+
+priv fn string_table(names: Vec<str>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0)
+    for n in names {
+        b.push_str(n)
+        b.push_byte(0)
+    }
+    b
+}
+
+/// Where a name starts in the table of these names. The empty name is the zero byte in front.
+priv fn place(names: Vec<str>, name: str) -> u32 {
+    let at: u64 = 1
+    for n in names {
+        if n == name { return at.to_u32() }
+        at += n.len() + 1
+    }
+    0
+}
+
+priv fn numbers(all: [u32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for v in all { b.push_u32_le(v) }
+    b
+}
+
+priv fn symbol(mut b: std.bytes.Bytes, name: u32, kind: u16, section: u16, bytes: u64) {
+    b.push_u32_le(name)
+    b.push_u16_le(kind)
+    b.push_u16_le(section)
+    b.push_u64_le(0)
+    b.push_u64_le(bytes)
+}
+
+/// The one exchange image for this entry and mask.
+priv fn image_of(entry: str, mask: u64) -> std.bytes.Bytes {
+    let text = ".text.$entry"
+    let info = ".nv.info.$entry"
+    let shared = ".nv.shared.$entry"
+    let bank = ".nv.constant0.$entry"
+    let rules = ".nv.rel.action"
+    let headers: Vec<str> = [
+        ".shstrtab", ".strtab", ".symtab", ".symtab_shndx", ".nv.info"
+        text.clone(), info.clone(), shared.clone(), bank.clone(), rules.clone(),
+    ]
+    let strings: Vec<str> = [
+        ".shstrtab", ".strtab", ".symtab", ".symtab_shndx", ".nv.info"
+        entry.clone(), text.clone(), info.clone(), shared.clone(), "$$__tile__20", bank.clone(), "_param", rules.clone(),
+    ]
+    // The empty symbol, four sections, then the entry, a global function over the whole code.
+    let symbols = std.bytes.Bytes.new()
+    symbol(mut symbols, 0, 0, 0, 0)
+    symbol(mut symbols, place(strings, text), 3, 8, 0)
+    symbol(mut symbols, place(strings, shared), 3, 9, 0)
+    symbol(mut symbols, place(strings, bank), 3, 7, 0)
+    symbol(mut symbols, place(strings, rules), 3, 6, 0)
+    symbol(mut symbols, place(strings, entry), 0x1012, 8, 8 * CODE.len())
+    // How CUDA 11.4 relocates. The file has no relocations.
+    let actions = std.bytes.Bytes.new()
+    for v in [0x4bu64, 0x222f0a1008020200] { actions.push_u64_le(v) }
+    for i in 0..24 { actions.push_u64_le(0x8000000 + (i % 8) * 0x80000 + i / 8) }
+    actions.push_u64_le(0x2c14000000)
+    let zeros = std.bytes.Bytes.new()
+    for _ in 0..BANK_BYTES { zeros.push_byte(0) }
+    let code = std.bytes.Bytes.new()
+    for i in 0..CODE.len() { code.push_u64_le(if i == SHUFFLE { CODE[i] | (mask & 31) << 23 } else { CODE[i] }) }
+    let all: Vec<Section> = [
+        Section { name: ".shstrtab", kind: 3, alignment: 1, stored: string_table(headers) },
+        Section { name: ".strtab", kind: 3, alignment: 1, stored: string_table(strings) },
+        Section { name: ".symtab", kind: 2, link: 2, info: 5, alignment: 8, stride: 24, stored: symbols },
+        Section { name: ".nv.info", kind: 0x70000000, link: 3, alignment: 4, stored: numbers(GLOBAL_RECORDS) },
+        Section { name: info, kind: 0x70000000, link: 3, info: 8, alignment: 4, stored: numbers(ENTRY_RECORDS) },
+        Section { name: rules, kind: 0x7000000b, alignment: 8, stride: 8, stored: actions },
+        Section { name: bank, kind: 1, flags: 2, info: 8, alignment: 4, stored: zeros },
+        // The flags count one barrier. The info holds twelve registers and symbol 5.
+        Section { name: text, kind: 1, flags: 0x100006, link: 3, info: 0xc000005, alignment: 64, stored: code },
+        Section { name: shared, kind: 8, flags: 3, info: 8, alignment: 4, reserved: STATIC_SHARED },
+    ]
+
+    let body = std.bytes.Bytes.new()
+    let rows = std.bytes.Bytes.new()
+    for _ in 0..64 { rows.push_byte(0) }
+    let loaded: u64 = 0 // where the bank starts, and with it what the driver loads
+    for s in all {
+        while body.len() % s.alignment != 0 { body.push_byte(0) }
+        let at = 64 + body.len()
+        if s.kind == 1 && loaded == 0 { loaded = at }
+        body.push_bytes(s.stored.view_of())
+        rows.push_u32_le(place(headers, s.name))
+        rows.push_u32_le(s.kind)
+        for v in [s.flags, 0, at, s.stored.len() + s.reserved] { rows.push_u64_le(v) }
+        rows.push_u32_le(s.link)
+        rows.push_u32_le(s.info)
+        for v in [s.alignment, s.stride] { rows.push_u64_le(v) }
+    }
+    let table = 64 + body.len()
+    let segments = table + rows.len()
+
+    let b = std.bytes.Bytes.new()
+    // A 64-bit little-endian CUDA file for sm_37, interface 7, tool version 0x72. Then where its two tables are.
+    for v in [0x33010102464c457fu64, 7, 0x7200be0002, 0, segments, table] { b.push_u64_le(v) }
+    b.push_u32_le(0x250525)
+    for v in [64u16, 56, 3, 64, 10, 1] { b.push_u16_le(v) }
+    b.push_bytes(body.view_of())
+    b.push_bytes(rows.view_of())
+    // This table itself, then bank and code, then shared memory, which takes room only on the card.
+    for (kind, access, at, stored, bytes) in [
+        (6u32, 5u32, segments, 168u64, 168u64), (1, 5, loaded, table - loaded, table - loaded), (1, 6, table, 0, STATIC_SHARED),
+    ] {
+        b.push_u32_le(kind)
+        b.push_u32_le(access)
+        for v in [at, 0, 0, stored, bytes, 8] { b.push_u64_le(v) }
+    }
+    b
+}
+
+/// The names compared with ptxas, 1 to 63 lowercase letters or underscores without "_" and "_param".
+priv fn is_entry(name: str) -> bool {
+    if name.len() == 0 || name.len() > 63 || name == "_" || name == "_param" { return false }
+    for i in 0..name.len() { if name.byte(i) != '_' && (name.byte(i) < 'a' || name.byte(i) > 'z') { return false } }
+    true
+}
+
+/// Accept the bytes the manifest describes, if they are the exchange image of its entry for some mask.
+pub fn check_image(bytes: [u8], manifest: Manifest) -> Image fails { InvalidLaunch } {
+    if bytes.len() != manifest.bytes || !std.slice.eq(std.crypto.sha256(bytes), manifest.sha256) {
+        fail refuse("the image does not match its manifest")
+    }
+    if !is_entry(manifest.entry) { fail refuse("invalid entry name") }
+    // The code and the two tables end the file, so the shuffle has a fixed distance from there.
+    let tail = 8 * CODE.len() + 10 * 64 + 3 * 56
+    if bytes.len() < tail { fail refuse("not an exchange image") }
+    let mask = 32 | (std.bytes.load_u64_le(bytes, bytes.len() - tail + 8 * SHUFFLE) >> 23) & 31
+    let want = image_of(manifest.entry, mask)
+    if !std.slice.eq(bytes, want.view_of()) { fail refuse(difference(bytes, want.view_of())) }
+    Image { entry: manifest.entry.clone(), mask, bytes: bytes.to_vec() }
+}
+
+/// Where a refused file first leaves the image it should be.
+priv fn difference(got: [u8], want: [u8]) -> str {
+    let at: u64 = 0
+    while at < got.len() && at < want.len() && got[at] == want[at] { at += 1 }
+    // The two string tables follow the header. Their sizes are in the section table, their names hold the entry.
+    let sections = std.bytes.load_u64_le(want, 40)
+    let symbols = std.bytes.load_u64_le(want, sections + 3 * 64 + 24)
+    if got.len() != want.len() { return "not the size of this entry's exchange image" }
+    if at >= 64 && at < symbols { return "another entry" }
+    if at < 64 { "not an sm_37 exchange image" } else { "not this entry's exchange image at byte $at" }
+}

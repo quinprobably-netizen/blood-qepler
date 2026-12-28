@@ -1,0 +1,361 @@
+/// The reviewed exchange kernel on one die, as one transaction: `run` opens the context, loads the image, allocates,
+/// copies, launches, waits, reads back and gives everything back, before it returns a byte. The launch contract in
+/// experiments/swap/launch decides what may be loaded and launched. This package makes the calls it asks for, and
+/// decides which of the driver's answers can be true.
+///
+/// Handles and addresses stay in here. None is a parameter or a result, so nobody outside can use one after its release.
+///
+/// Built for the fake library: `run` imports a symbol that NVIDIA's driver lacks. That stops accidents only.
+namespace swapbind
+
+pub extern service Api {
+    /// `CUresult cuFuncGetAttribute(int *, CUfunction_attribute, CUfunction)`. Not one of the binding's 14 functions.
+    priv fn function_attribute(mut value: i32, attribute: i32, function: u64) -> i32 = "cuFuncGetAttribute"
+    /// The reviewed C function around `cuLaunchKernel`.
+    priv fn launch(
+        function: u64, grid_x: u32, grid_y: u32, grid_z: u32, block_x: u32, block_y: u32, block_z: u32
+        shared_bytes: u32, input: u64, output: u64
+    ) -> i32 = "k80_launch_swap"
+    /// The lock. The fake library exports it, NVIDIA's driver does not.
+    priv fn fake_driver() -> i32 = "k80_fake_driver"
+}
+
+/// The program that asked. Neither function may call the driver.
+pub service Caller {
+    /// Whether the request should end. Asked before every step forward, the return of a result included, and never while things are given back.
+    fn wants_stop() -> bool
+    /// The first trouble, as soon as there is one, because the next call can hang. Once for each request that fails.
+    fn failing(first: Trouble)
+}
+
+/// Any number of blocks that two buffers on a die have room for. `run` keeps about seven copies of the input on the host.
+pub struct Request {
+    pub ordinal: i32
+    pub image: Vec<u8>
+    pub manifest: swap_launch.Manifest
+    /// The exchange that is wanted: out[i] = in[i ^ mask].
+    pub mask: u64
+    /// The caller decides this, not the length of whatever has come in.
+    pub blocks: u64
+    /// Exactly 256 bytes for each block, as 64 words of 32 bits.
+    pub input: Vec<u8>
+}
+
+/// `CUdevice_attribute` values that the binding doesn't name, and `CUfunction_attribute` values. Compared with cuda.h
+/// from CUDA 11.4.
+priv const MAX_GRID_DIM_X: i32 = 5
+priv const MAX_SHARED_MEMORY_PER_BLOCK: i32 = 8
+priv const WARP_SIZE: i32 = 10
+priv const MAX_REGISTERS_PER_BLOCK: i32 = 12
+priv const FUNCTION_MAX_THREADS_PER_BLOCK: i32 = 0
+priv const FUNCTION_SHARED_SIZE_BYTES: i32 = 1
+priv const FUNCTION_NUM_REGS: i32 = 4
+priv const FUNCTION_BINARY_VERSION: i32 = 6
+
+/// Bytes of one block of 64 words.
+pub const BLOCK_BYTES: u64 = 256
+
+priv const NULL: str = "null handle"
+
+/// Everything a request needs, worked out without the driver.
+priv struct Job {
+    image: swap_launch.Image
+    blocks: u64
+    /// What both allocations hold before the launch, guards included, and what the output has to hold after it.
+    sent: Vec<u8>
+    blank: Vec<u8>
+    wanted: Vec<u8>
+}
+
+/// What the kernel may be doing to this request's memory.
+@derive(Copy, Eq)
+priv enum Kernel {
+    /// Never launched, or a synchronize has succeeded since.
+    Ended
+    /// Handed to the driver. Whatever that answered, it may run.
+    MayRun
+    /// The synchronize did not succeed. Nobody will ever know.
+    Lost
+}
+
+/// One allocation, with the address the driver gave. `buffer` is empty if the contract turned the address down.
+@derive(Copy)
+priv struct Block { role: Role, address: u64, buffer: Option<swap_launch.Buffer> }
+
+/// What the request holds. Filled only from successful driver replies.
+priv struct Held {
+    /// The contract's view of the same things. It stands for no context until `context` is set.
+    session: swap_launch.Session
+    context: u64 = 0
+    module: u64 = 0
+    blocks: Vec<Block> = []
+    kernel: Kernel = Kernel.Ended
+}
+
+/// Exchange the words of every block on the die with this ordinal. Returns the output as the device had it, once it
+/// has been compared with the exchange worked out here and the driver has taken everything back.
+///
+/// After a fault with `quarantined` set the process gets nothing more from the driver. The latch belongs to the process,
+/// so others can set it too, also in the middle of a request. No driver call begins after that, not even a release.
+pub fn run(r: Request) -> Vec<u8> needs { cuda.Api, Api, Caller } fails { Fault } {
+    let troubles: Vec<Trouble> = []
+    let result = attempt(r, mut troubles)
+    // A stop or a latch while things were given back, which nothing else would notice.
+    if troubles.len() == 0 { go(.Publish) catch { trouble => note(mut troubles, trouble) } }
+    if troubles.len() == 0 { return result }
+    let quarantined = cuda.quarantined() || troubles.view_of().any({ t => needs_restart(t) })
+    if quarantined { cuda.quarantine() }
+    fail Fault { first: troubles[0].clone(), cleanup: troubles.slice(1, troubles.len()), quarantined }
+}
+
+/// Every trouble goes through here, so the program hears of the first one before anything else is tried.
+priv fn note(mut troubles: Vec<Trouble>, t: Trouble) needs { Caller } {
+    if troubles.len() == 0 { Caller.failing(t) }
+    troubles.push(t.clone())
+}
+
+/// The result means something only if `troubles` stays empty.
+priv fn attempt(r: Request, mut troubles: Vec<Trouble>) -> Vec<u8> needs { cuda.Api, Api, Caller } {
+    let ready = try {
+        let job = prepare(r)?
+        let die = find_die(r.ordinal)?
+        let session = admit_die(die, job.blocks)?
+        (move job, move die, move session)
+    }
+    let (job, die, session) = match move ready {
+        .Ok(parts) => parts
+        .Err(trouble) => {
+            note(mut troubles, trouble)
+            return []
+        }
+    }
+    let h = Held { session: move session }
+    let result = carry_out(mut h, die, job) catch {
+        trouble => {
+            note(mut troubles, trouble)
+            []
+        }
+    }
+    give_back(mut h, mut troubles)
+    result
+}
+
+/// Sizes come first, before anything is hashed, copied or worked out.
+priv fn prepare(r: Request) -> Job needs { cuda.Api, Api } fails { Trouble } {
+    if cuda.quarantined() { fail refused(.Check, LATCHED) }
+    if Api.fake_driver() != 1 { fail refused(.Check, "this library is not the fake") }
+    if r.ordinal < 0 { fail refused(.Check, "expected an ordinal from 0") }
+    let bytes = swap_launch.buffer_bytes(r.blocks) catch { swap_launch.InvalidLaunch { why } => fail refused(.Check, why) }
+    if bytes > LARGEST_BUFFER { fail refused(.Check, "no die has room for two buffers of ${r.blocks} blocks") }
+    let expected = BLOCK_BYTES * r.blocks
+    if r.input.len() != expected { fail refused(.Check, "expected $expected bytes of input, not ${r.input.len()}") }
+    let image = swap_launch.check_image(r.image.view_of(), r.manifest) catch { swap_launch.InvalidLaunch { why } => fail refused(.Check, why) }
+    if image.mask != r.mask { fail refused(.Check, "the image exchanges with ${image.mask}, not ${r.mask}") }
+    let output = exchanged(r.input.view_of(), r.mask)
+    let job = Job {
+        image: move image
+        blocks: r.blocks
+        sent: framed(.Input, r.input.view_of())
+        // Different from the result in every byte, so nothing there can pass for it before the kernel has written it.
+        blank: framed(.Output, flipped(output.view_of()).view_of())
+        wanted: framed(.Output, output.view_of())
+    }
+    if job.sent.len() != bytes { fail refused(.Check, "the contract wants another size") }
+    job
+}
+
+/// out[i] = in[i ^ mask] for words, worked out here.
+priv fn exchanged(input: [u8], mask: u64) -> Vec<u8> {
+    let all = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() / 4 { all.push_u32_le(std.bytes.load_u32_le(input, 4 * (i ^ mask))) }
+    std.bytes.Bytes.into_vec(move all)
+}
+
+priv fn flipped(bytes: [u8]) -> Vec<u8> { [b ^ 0xff for b in bytes] }
+
+/// Each allocation has its own guard byte, so a stray copy of one shows up.
+priv fn framed(role: Role, data: [u8]) -> Vec<u8> {
+    let guard: Vec<u8> = Vec.filled(swap_launch.GUARD, if role == .Input { 0xb6u8 } else { 0xc5 })
+    let all = std.bytes.Bytes.with_capacity(data.len() + 2 * swap_launch.GUARD)
+    all.push_bytes(guard.view_of())
+    all.push_bytes(data)
+    all.push_bytes(guard.view_of())
+    std.bytes.Bytes.into_vec(move all)
+}
+
+/// Before every step forward.
+priv fn go(step: Step) needs { cuda.Api, Caller } fails { Trouble } {
+    if Caller.wants_stop() { fail Trouble { step, cause: .Stopped } }
+    if cuda.quarantined() { fail refused(step, LATCHED) }
+}
+
+priv fn find_die(ordinal: i32) -> Die needs { cuda.Api, Caller } fails { Trouble } {
+    go(.Init)?
+    cuda.init() catch { cuda.Refused { code } => fail blame(.Init, code) }
+    go(.Device)?
+    let number = cuda.device(ordinal) catch { cuda.Refused { code } => fail blame(.Device, code) }
+    // `INVALID_DEVICE` if the driver wrote none, and -1 is the CPU.
+    if number < 0 { fail contradiction(.Device, "no device came back") }
+    let device = swap_launch.Device {
+        die: ordinal.to_u32()
+        major: attribute(number, cuda.COMPUTE_CAPABILITY_MAJOR)?
+        minor: attribute(number, cuda.COMPUTE_CAPABILITY_MINOR)?
+        threads_per_block: attribute(number, cuda.MAX_THREADS_PER_BLOCK)?
+        block_x: attribute(number, cuda.MAX_BLOCK_DIM_X)?
+        grid_x: attribute(number, MAX_GRID_DIM_X)?
+        shared_per_block: attribute(number, MAX_SHARED_MEMORY_PER_BLOCK)?
+        warp: attribute(number, WARP_SIZE)?
+    }
+    Die { number, device, registers: attribute(number, MAX_REGISTERS_PER_BLOCK)? }
+}
+
+/// The binding gives -1 if the driver reported success and wrote none.
+priv fn attribute(number: i32, which: i32) -> i32 needs { cuda.Api, Caller } fails { Trouble } {
+    go(.Qualify)?
+    let value = cuda.attribute(number, which) catch { cuda.Refused { code } => fail blame(.Qualify, code) }
+    if value < 0 { fail contradiction(.Qualify, "device attribute $which has no value") }
+    value
+}
+
+/// The same for a function, with the binding's rules for a status and for a value that nobody wrote.
+priv fn property(function: u64, which: i32) -> i32 needs { cuda.Api, Api, Caller } fails { Trouble } {
+    go(.Describe)?
+    let value: i32 = -1
+    let code = Api.function_attribute(mut value, which, function)
+    if code != 0 { fail blame(.Describe, status(code)) }
+    if value < 0 { fail contradiction(.Describe, "function attribute $which has no value") }
+    value
+}
+
+/// As in the binding: no `CUresult` is negative.
+priv fn status(code: i32) -> i32 { if code < 0 { cuda.UNKNOWN } else { code } }
+
+/// From the context to the checked output. Leaves every release to `give_back`.
+priv fn carry_out(mut h: Held, die: Die, job: Job) -> Vec<u8> needs { cuda.Api, Api, Caller } fails { Trouble } {
+    go(.Open)?
+    h.context = cuda.create_context(die.number, 0) catch { cuda.Refused { code } => fail blame(.Open, code) }
+    if h.context == 0 { fail contradiction(.Open, NULL) }
+    h.session = swap_launch.Session.open(die.device, h.context) catch { swap_launch.InvalidLaunch { why } => fail refused(.Open, why) }
+    go(.Load)?
+    h.module = cuda.load_module(job.image.bytes.view_of()) catch { cuda.Refused { code } => fail blame(.Load, code) }
+    if h.module == 0 { fail contradiction(.Load, NULL) }
+    go(.Find)?
+    let function = cuda.find_function(h.module, job.image.entry) catch { cuda.Refused { code } => fail blame(.Find, code) }
+    if function == 0 { fail contradiction(.Find, NULL) }
+    let loaded = swap_launch.Loaded {
+        module: h.module
+        function
+        threads_per_block: property(function, FUNCTION_MAX_THREADS_PER_BLOCK)?
+        shared_bytes: property(function, FUNCTION_SHARED_SIZE_BYTES)?
+        binary_version: property(function, FUNCTION_BINARY_VERSION)?
+    }
+    check_function(die, loaded.threads_per_block, property(function, FUNCTION_NUM_REGS)?)?
+    // The image is known to the last byte and the die has room for it. Whatever the contract finds wrong now is a lie.
+    h.session.load(job.image, loaded) catch { swap_launch.InvalidLaunch { why } => fail contradiction(.Describe, why) }
+
+    let input = allocate(mut h, .Input, job.sent.len())?
+    let output = allocate(mut h, .Output, job.blank.len())?
+    for (role, frame) in [(Role.Input, job.sent.view_of()), (Role.Output, job.blank.view_of())] {
+        go(.Write(role))?
+        cuda.copy_in(h.address(role), frame) catch { cuda.Refused { code } => fail blame(.Write(role), code) }
+    }
+    // A copy that never arrived could leave an earlier request's input or output there.
+    for (role, frame) in [(Role.Input, job.sent.view_of()), (Role.Output, job.blank.view_of())] {
+        go(.Write(role))?
+        if h.read(.Write(role), role, frame)? != frame { fail contradiction(.Write(role), "the copy did not arrive") }
+    }
+
+    go(.Launch)?
+    // A call is a copy of numbers, so it is planned right before it is sent.
+    let call = h.session.plan(input, output, job.blocks) catch { swap_launch.InvalidLaunch { why } => fail refused(.Plan, why) }
+    h.kernel = .MayRun
+    let code = Api.launch(
+        call.function, call.grid[0], call.grid[1], call.grid[2], call.block[0], call.block[1], call.block[2]
+        call.dynamic_shared, call.cells[0], call.cells[1]
+    )
+    if code != 0 { fail blame(.Launch, status(code)) }
+    go(.Wait)?
+    cuda.synchronize() catch {
+        cuda.Refused { code } => {
+            h.kernel = .Lost
+            fail blame(.Wait, code)
+        }
+    }
+    h.kernel = .Ended
+
+    go(.Read(.Input))?
+    let sent = h.read(.Read(.Input), .Input, job.sent.view_of())?
+    go(.Read(.Output))?
+    let got = h.read(.Read(.Output), .Output, job.wanted.view_of())?
+    go(.Verify)?
+    if sent != job.sent { fail contradiction(.Verify, "the input or its guards changed") }
+    if got != job.wanted { fail contradiction(.Verify, "the output is not the exchange of the input") }
+    got.slice(swap_launch.GUARD, got.len() - swap_launch.GUARD)
+}
+
+/// An address that cannot be right is still freed, but no address is freed twice.
+priv fn allocate(mut h: Held, role: Role, bytes: u64) -> swap_launch.Buffer needs { cuda.Api, Caller } fails { Trouble } {
+    go(.Allocate(role))?
+    let address = cuda.alloc(bytes) catch { cuda.Refused { code } => fail blame(.Allocate(role), code) }
+    if address == 0 { fail contradiction(.Allocate(role), NULL) }
+    let known = h.blocks.view_of().any({ b => b.address == address })
+    let adopted = try h.session.adopt(address, bytes)
+    let buffer = (move adopted).ok()
+    if !known { h.blocks.push(Block { role, address, buffer }) }
+    if address % ALIGNMENT != 0 { fail contradiction(.Allocate(role), "address off a multiple of $ALIGNMENT") }
+    let .Some(fresh) = buffer else { fail contradiction(.Allocate(role), "not a new allocation") }
+    fresh
+}
+
+priv fn Held.address(h: Held, role: Role) -> u64 {
+    for b in h.blocks { if b.role == role { return b.address } }
+    0
+}
+
+/// A whole allocation. The host's copy starts out as the opposite of `like`, so no byte looks right until the driver has
+/// written it. It doesn't say how much it wrote.
+priv fn Held.read(h: Held, step: Step, role: Role, like: [u8]) -> Vec<u8> needs { cuda.Api } fails { Trouble } {
+    let copy = flipped(like)
+    cuda.copy_out(mut copy, h.address(role)) catch { cuda.Refused { code } => fail blame(step, code) }
+    copy
+}
+
+/// Give back what is held, newest first, each thing once, and note what went wrong on the way.
+priv fn give_back(mut h: Held, mut troubles: Vec<Trouble>) needs { cuda.Api, Caller } {
+    h.session.close()
+    // The request ended between its launch and its wait. The wait comes first now.
+    if h.kernel == .MayRun && !cuda.quarantined() {
+        h.kernel = .Ended
+        cuda.synchronize() catch {
+            cuda.Refused { code } => {
+                h.kernel = .Lost
+                note(mut troubles, blame(.Wait, code))
+            }
+        }
+    }
+    while (try h.blocks.pop()).ok() is .Some(b) {
+        // The contract gives up its buffer first. It has none for an address that it turned down.
+        let address = if b.buffer is .Some(known) { h.session.release(known) ?? b.address } else { b.address }
+        h.release(.Free(b.role), address, mut troubles)
+    }
+    if h.module != 0 { h.release(.Unload, h.session.unload() ?? h.module, mut troubles) }
+    if h.context != 0 { h.release(.Close, h.context, mut troubles) }
+}
+
+/// One release. If the kernel may still run, the driver hears nothing more and the thing stays with the process: freeing
+/// memory that is being written to is worse than leaking it until the process ends.
+priv fn Held.release(h: Held, step: Step, what: u64, mut troubles: Vec<Trouble>) needs { cuda.Api, Caller } {
+    let why = if cuda.quarantined() { LATCHED } else if h.kernel != .Ended { "the device may still be using it" } else { "" }
+    if why != "" {
+        note(mut troubles, Trouble { step, cause: .Kept(why.clone()) })
+        return
+    }
+    let done = try {
+        match step {
+            .Free(_) => cuda.free(what)?
+            .Unload => cuda.unload_module(what)?
+            _ => cuda.destroy_context(what)?
+        }
+    }
+    if done is .Err(cuda.Refused { code }) { note(mut troubles, blame(step, code)) }
+}

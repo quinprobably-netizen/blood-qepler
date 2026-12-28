@@ -1,0 +1,14 @@
+namespace app
+
+// refused: privacy_violation: priv struct literal
+/// Words that nobody has seen, as if `seal` had given them out.
+test "another package writes down a sealed section itself" {
+    let t = flow.Typed.new()
+    let start = t.block("start", [])
+    let y = t.step(start, .LongSetting(0x148))
+    let _ = t.step(start, .Store { at: y, values: [t.step(start, .Setting(0x150))] })
+    let draft = flow.emit(t)?
+    let words: Vec<u64> = [x.word for x in flow.place(draft.program)?]
+    let s = flow.Sealed { name: "swap", words: words.clone() } // here
+    assert flow.observed(words).is_none()
+}

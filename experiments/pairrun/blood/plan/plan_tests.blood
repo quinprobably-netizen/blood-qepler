@@ -1,0 +1,47 @@
+namespace dual
+
+priv fn lanes(n: u64) -> Vec<wire.Half> fails { Unfit } {
+    halves("offset", [(i % 256).to_u8() for i in 0..n], 0.5, [(i % 64).to_u8() for i in 0..4 * n])?
+}
+
+priv fn result(half: wire.Half) -> wire.Done {
+    let out = std.enc.hex_str(Vec.filled(4 * half.lanes, (half.die + 1).to_u8()))
+    wire.Done { kind: "DONE", run: "r", die: half.die, from: half.from, lanes: half.lanes, out, at: 0 }
+}
+
+priv fn why(run: str, plan: Vec<wire.Half>, done: Vec<wire.Done>) -> str {
+    let r = try join(run, plan, done)
+    if r is .Err(e) { e.why.clone() } else { "joined" }
+}
+
+test "halves meet, cover every lane once and stay in one block each" {
+    for n in [2u64, 3, 4, 5, 63, 64, 65, 511, 512, 513, 1023, 1024, 1025, 2047, 2048] {
+        let two = lanes(n)?
+        assert two.len() == 2 && two[0].from == 0 && two[1].from == two[0].lanes && two[0].lanes + two[1].lanes == n
+        assert two[0].lanes - two[1].lanes <= 1
+        let q: Vec<u8> = [(i % 256).to_u8() for i in 0..n]
+        assert "${two[0].q}${two[1].q}" == std.enc.hex_str(q)
+        assert two[1].x.len() == 8 * two[1].lanes
+    }
+    assert lanes(513)?[0].lanes == 257
+    assert lanes(2048)?[0].lanes == 1024
+    for n in [0u64, 1, 2049] { assert (try lanes(n)).is_err() }
+}
+
+test "join takes this run's own two halves and nothing else" {
+    let plan = lanes(513)?
+    let good: Vec<wire.Done> = [result(plan[0]), result(plan[1])]
+    let joined = join("r", plan, good)?
+    assert joined.len() == 2052 && joined[1027] == 1 && joined[1028] == 2
+    assert why("q", plan, good) == "a result of another run"
+    assert why("r", plan, [good[1].clone(), good[0].clone()]) == "a result of the other die"
+    assert why("r", plan, [good[0].clone(), good[0].clone()]) == "a result of the other die"
+    assert why("r", plan, [good[0].clone()]) == "expected two halves"
+    assert why("r", plan, [good[0].clone(), wire.Done { kind: "READY", ..good[1].clone() }]) == "a result of another run"
+    assert why("r", plan, [good[0].clone(), wire.Done { from: 256, ..good[1].clone() }]) == "a result for other lanes"
+    assert why("r", plan, [good[0].clone(), wire.Done { lanes: 257, ..good[1].clone() }]) == "a result for other lanes"
+    assert why("r", plan, [good[0].clone(), wire.Done { out: "00", ..good[1].clone() }]) == "a result of another length"
+    assert why("r", plan, [good[0].clone(), wire.Done { out: "0g", ..good[1].clone() }]) == "a result that is not hex"
+    assert why("r", [plan[0].clone(), wire.Half { from: 256, ..plan[1].clone() }], good) == "the halves do not meet"
+    assert why("r", [wire.Half { total: 514, ..plan[0].clone() }, wire.Half { total: 514, ..plan[1].clone() }], good) == "the halves do not cover the request"
+}

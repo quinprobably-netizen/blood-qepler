@@ -1,0 +1,68 @@
+namespace q8
+
+// One die's share of a reduction, with its own image. The panels of a slice are closed up in that die's buffer, so
+// both the bound and the distance between panels are the slice's own, and both are fixed in the code.
+
+/// Output vectors `from` to `from + fours` of a reduction with `count` panels.
+@derive(Copy, Eq)
+pub struct Slice {
+    pub count: u32
+    pub from: u32
+    pub fours: u32
+}
+
+/// The cuts with images: panels, then the vectors on die 0. Die 1 takes the rest of the 6,656 or 845.
+priv const CUTS: [(u32, u32); 4] = [(2, 3328), (2, 3405), (8, 512), (8, 423)]
+
+/// Both halves of one cut, die 0 first. Together they are every vector of the reduction, once.
+pub fn cut(count: u32, first: u32) -> [Slice; 2] fails { Unsupported } {
+    for (panels, vectors) in CUTS {
+        if panels != count || vectors != first { continue }
+        return [Slice { count, from: 0, fours: first }, Slice { count, from: first, fours: shape(count)?.fours - first }]
+    }
+    fail Unsupported {}
+}
+
+/// The whole reduction, or half of a listed cut at its own place. Nothing else has a shape.
+priv fn slice_shape(s: Slice) -> Shape fails { Unsupported } {
+    let whole = shape(s.count)?
+    if s == (Slice { count: s.count, from: 0, fours: whole.fours }) { return whole }
+    for (count, first) in CUTS {
+        if count != s.count { continue }
+        for half in cut(count, first)? { if s == half { return Shape { count, fours: s.fours, guarded: true } } }
+    }
+    fail Unsupported {}
+}
+
+/// The entry name, different for every image.
+pub fn slice_symbol(s: Slice) -> str fails { Unsupported } {
+    let at = slice_shape(s)?
+    if at == shape(s.count)? { symbol(at) } else { "q8_slice${at.count}_${at.fours}" }
+}
+
+/// Control words and digest from the seven references in reference/. ptxas gave a slice of eight panels the same
+/// control words as q8_panels8. A digest covers the bound and every load offset, so none fits a second slice.
+priv fn slice_schedule(s: Shape) -> Schedule fails { Unsupported } {
+    let stream: u64 = match (s.count, s.fours) {
+        (2, 3251) => 0x3b98fab4b538ec6d,
+        (2, 3328) => 0x3b375488d6b8ec6d,
+        (2, 3405) => 0xeb275b01b838ec6d,
+        (8, 333) => 0x9e76ffeafaf17309,
+        (8, 422) => 0xf3d6b1ac52717309,
+        (8, 423) => 0x3550426c71f17309,
+        (8, 512) => 0x875b7b2d51717309,
+        _ => return schedule(s)?,
+    }
+    let control: Vec<u64> = if s.count == 2 { [0x0880bcb0a0a08cc0, 0x0880fca08c10a0ac, 0x080000bc10a08080] } else { schedule(shape(8)?)?.control }
+    Schedule { stream, control }
+}
+
+priv fn slice_assemble(g: [Inst], s: Slice) -> Code fails { Unsupported } {
+    let at = slice_shape(s)?
+    place(g, at, slice_schedule(at)?)?
+}
+
+/// Write the complete cubin for one slice, or fail before producing any bytes.
+pub fn slice_image(s: Slice) -> std.bytes.Bytes fails { Unsupported } {
+    link(slice_symbol(s)?, slice_assemble(lower(slice_shape(s)?)?.view_of(), s)?)
+}

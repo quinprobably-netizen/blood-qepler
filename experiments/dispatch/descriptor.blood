@@ -1,0 +1,156 @@
+namespace dispatch
+
+// The 256-byte launch descriptor that NVIDIA's open header calls QMD version 00_06.
+// Positions are read from cla0c0qmd.h:44-232 in Mesa 22.3.6. reference/layout.py checks every one
+// against that text, and most of them against the older envytools description as well.
+
+/// Why a request was refused. Nothing is emitted after a refusal.
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    /// A value needs more bits than its field has. Mesa's macros would cut it off.
+    TooWide
+    /// A row leaves its word, or claims a bit another row already has.
+    BadRow
+    /// An address or offset is not a multiple of what it has to be.
+    Misaligned
+    /// A range is too short, or leaves the addresses or offsets this package allows.
+    OutOfRange
+    /// Two ranges share a byte.
+    Overlap
+    /// No threads at all, more of something than limits.blood allows, or a command nobody knows.
+    Unsupported
+    /// The scale is infinite or not a number.
+    NotFinite
+    /// Not the exact number of bytes.
+    WrongLength
+    /// This bit is set, and no field we write covers it. It is reserved, unnamed or an unused feature.
+    Unclaimed(u64)
+    /// This bit differs from the one descriptor we would write for the same launch.
+    Differs(u64)
+}
+
+/// Where a value comes from. Only `Mesa` rows are assumptions about the hardware.
+@derive(Copy, Eq)
+pub enum Origin {
+    /// What our own kernel image needs.
+    Image
+    /// The caller's launch.
+    Request
+    /// Taken over from Mesa's launch code without knowing whether the card needs it.
+    Mesa
+}
+
+/// One field, its first bit counted from bit 0 of word 0, and its value.
+pub struct Row {
+    pub name: str
+    pub low: u64
+    pub width: u64
+    pub value: u64
+    pub from: Origin
+}
+
+/// A constant buffer the kernel can read as c[slot].
+@derive(Copy, Eq)
+pub struct Bank {
+    pub slot: u64
+    pub at: u64
+    pub bytes: u64
+}
+
+/// What one descriptor says, except `code`. Sizes are in bytes.
+pub struct Launch {
+    /// First instruction, in bytes from the start of the code segment. The descriptor cannot say where that is.
+    pub program: u64
+    /// Length of the code from there on. No field holds it. `describe` needs it to know where the code ends.
+    pub code: u64
+    pub grid: [u64; 3]
+    pub block: [u64; 3]
+    /// One more than the highest register. At most 255: the field has 8 bits, and register number 255 is RZ.
+    pub registers: u64
+    pub shared: u64
+    pub local: u64
+    pub barriers: u64
+    pub banks: Vec<Bank>
+}
+
+/// The rows of a launch that keeps every limit in limits.blood, so not only of values that fit.
+/// It is still no promise that a card takes it. Refusals come from `encode` first, which knows what the bytes
+/// can say, then from `check_logic`, `check_mesa` and `check_policy`.
+pub fn describe(l: Launch) -> Vec<Row> fails { Refused } {
+    let rows = encode(l)?
+    check_logic(l)?
+    check_mesa(l)?
+    check_policy(l)?
+    rows
+}
+
+/// The rows for any values that fit their fields, after rounding and without two banks in one slot.
+/// `pack` takes them all. They need not make sense as a launch: a grid of zero is fine here.
+/// Listed are the fields Mesa's launch function writes, zeros too, and three more it leaves at zero.
+/// README.md names the others that mean something at zero.
+pub fn encode(l: Launch) -> Vec<Row> fails { Refused } {
+    // The header names three ways to split L1, the largest with 48 KB of shared memory.
+    if l.shared > 48 << 10 { fail .Unsupported }
+    // The largest multiple of 16 in 24 bits. Anything above it would round up to 25 bits.
+    if l.local > 0xfffff0 { fail .TooWide }
+    let split: u64 = if l.shared > 32 << 10 { 3 } else if l.shared > 16 << 10 { 2 } else { 1 }
+    let rows: Vec<Row> = [
+        Row { name: "invalidate_texture_header_cache", low: 250, width: 1, value: 1, from: .Mesa },
+        Row { name: "invalidate_texture_sampler_cache", low: 251, width: 1, value: 1, from: .Mesa },
+        Row { name: "invalidate_texture_data_cache", low: 252, width: 1, value: 1, from: .Mesa },
+        Row { name: "invalidate_shader_data_cache", low: 253, width: 1, value: 1, from: .Mesa },
+        // Mesa flushes new code with a separate method and leaves this bit alone.
+        Row { name: "invalidate_instruction_cache", low: 254, width: 1, value: 0, from: .Mesa },
+        Row { name: "invalidate_shader_constant_cache", low: 255, width: 1, value: 1, from: .Mesa },
+        Row { name: "program_offset", low: 256, width: 32, value: l.program, from: .Request },
+        Row { name: "release_membar_type", low: 366, width: 1, value: 1, from: .Mesa },
+        Row { name: "cwd_membar_type", low: 368, width: 2, value: 1, from: .Mesa },
+        Row { name: "api_visible_call_limit", low: 378, width: 1, value: 1, from: .Mesa },
+        Row { name: "cta_raster_width", low: 384, width: 32, value: l.grid[0], from: .Request },
+        Row { name: "cta_raster_height", low: 416, width: 16, value: l.grid[1], from: .Request },
+        Row { name: "cta_raster_depth", low: 432, width: 16, value: l.grid[2], from: .Request },
+        Row { name: "shared_memory_size", low: 544, width: 18, value: round_up(l.shared, 256), from: .Image },
+        // The header calls this layout 00_06, yet Mesa leaves both version fields at zero.
+        Row { name: "qmd_version", low: 576, width: 4, value: 0, from: .Mesa },
+        Row { name: "qmd_major_version", low: 580, width: 4, value: 0, from: .Mesa },
+        Row { name: "cta_thread_dimension0", low: 592, width: 16, value: l.block[0], from: .Request },
+        Row { name: "cta_thread_dimension1", low: 608, width: 16, value: l.block[1], from: .Request },
+        Row { name: "cta_thread_dimension2", low: 624, width: 16, value: l.block[2], from: .Request },
+        Row { name: "l1_configuration", low: 669, width: 3, value: split, from: .Mesa },
+        Row { name: "shader_local_memory_low_size", low: 1440, width: 24, value: round_up(l.local, 16), from: .Image },
+        Row { name: "barrier_count", low: 1467, width: 5, value: l.barriers, from: .Image },
+        Row { name: "shader_local_memory_high_size", low: 1472, width: 24, value: 0, from: .Image },
+        Row { name: "register_count", low: 1496, width: 8, value: l.registers, from: .Image },
+        Row { name: "shader_local_memory_crs_size", low: 1504, width: 24, value: CALL_STACK, from: .Mesa },
+        Row { name: "sass_version", low: 1528, width: 8, value: 0x30, from: .Mesa },
+    ]
+    for b in l.banks {
+        if b.slot > 7 { fail .Unsupported }
+        let step = 64 * b.slot
+        rows.push(Row { name: "constant_buffer_valid(${b.slot})", low: 640 + b.slot, width: 1, value: 1, from: .Image })
+        rows.push(Row { name: "constant_buffer_addr_lower(${b.slot})", low: 928 + step, width: 32, value: b.at & 0xffffffff, from: .Request })
+        rows.push(Row { name: "constant_buffer_addr_upper(${b.slot})", low: 960 + step, width: 8, value: b.at >> 32, from: .Request })
+        rows.push(Row { name: "constant_buffer_size(${b.slot})", low: 975 + step, width: 17, value: b.bytes, from: .Image })
+    }
+    let _ = pack(rows.view_of())?
+    rows
+}
+
+/// Every caller bounds `n` first, so this cannot overflow.
+priv fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+/// The 64 words of a descriptor. Every bit without a row stays zero.
+pub fn pack(rows: [Row]) -> Vec<u32> fails { Refused } {
+    let words = [0u32 for _ in 0..64]
+    let taken = [0u32 for _ in 0..64]
+    for r in rows {
+        if r.width == 0 || r.width > 32 || r.low >= 2048 || r.low % 32 + r.width > 32 { fail .BadRow }
+        if r.value >> r.width != 0 { fail .TooWide }
+        let at = r.low / 32
+        let mask = (((1 << r.width) - 1) << (r.low % 32)).to_u32()
+        if taken[at] & mask != 0 { fail .BadRow }
+        taken[at] |= mask
+        words[at] |= (r.value << (r.low % 32)).to_u32()
+    }
+    words
+}

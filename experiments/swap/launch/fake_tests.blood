@@ -1,0 +1,339 @@
+namespace swap_launch
+
+// A stand-in for one die, for tests only. It reads the loaded image with its own ELF reader, decodes the code and
+// runs it over the caller's own memory, addresses and arguments, so a wrong launch gives a wrong result. It stops at
+// anything a card would fault on, or that depends on which lane comes first. It is a reading of NVIDIA's listing
+// and of cuda.h, made offline. Of the control words it only knows the shape. It knows nothing about timing, the
+// driver or a GK210.
+
+/// Bytes, and for each word who stored to it and loaded from it during the launch.
+priv struct Memory {
+    base: u64
+    bytes: Vec<u8>
+    stored: Vec<u64>
+    loaded: Vec<u64>
+}
+
+priv struct Fake {
+    next: u64
+    memory: Vec<Memory> = []
+    image: Vec<u8> = []
+    /// The handle it gave out for the function in the image.
+    function: u64 = HANDLE
+}
+
+/// The fake stops where hardware would fault or read something nobody wrote.
+priv struct Broken { why: str }
+
+priv fn broken(why: str) -> Broken { Broken { why: why.clone() } }
+
+priv fn allocate(mut f: Fake, bytes: u64) -> u64 {
+    let base = f.next
+    f.next += bytes + 0x1000
+    let words = bytes / 4
+    f.memory.push(Memory { base, bytes: Vec.filled(bytes, 0xeeu8), stored: Vec.filled(words, NOBODY), loaded: Vec.filled(words, NOBODY) })
+    base
+}
+
+/// The allocation that holds the 32-bit word at this address, and where in it.
+priv fn place_of(f: Fake, at: u64) -> (u64, u64) fails { Broken } {
+    if at % 4 != 0 { fail broken("unaligned address") }
+    for i in 0..f.memory.len() {
+        let m = f.memory[i]
+        if at >= m.base && at + 4 <= m.base + m.bytes.len() { return (i, at - m.base) }
+    }
+    fail broken("outside memory")
+}
+
+/// What the stand-in found in the file.
+priv struct Kernel {
+    code: Vec<u64>
+    registers: u64
+    shared: u64
+    bank: u64
+    /// Offset and number of each 8-byte argument.
+    params: Vec<(u64, u64)>
+}
+
+priv fn read(b: [u8], at: u64, width: u64) -> u64 fails { Broken } {
+    if at > b.len() || width > b.len() - at { fail broken("malformed image") }
+    let v: u64 = 0
+    for i in 0..width { v |= b[at + i].to_u64() << (8 * i) }
+    v
+}
+
+/// Whether the name at `at` begins like this.
+priv fn begins(b: [u8], at: u64, prefix: str) -> bool fails { Broken } {
+    for i in 0..prefix.len() { if read(b, at + i, 1)? != prefix.byte(i).to_u64() { return false } }
+    true
+}
+
+/// As the driver would, take everything about the kernel from the image and nothing from the caller.
+priv fn kernel_in(b: [u8]) -> Kernel fails { Broken } {
+    let k = Kernel { code: [], registers: 0, shared: 0, bank: 0, params: [] }
+    let table = read(b, 40, 8)?
+    let names = read(b, table + 64 * read(b, 62, 2)? + 24, 8)?
+    for i in 0..read(b, 60, 2)? {
+        let row = table + 64 * i
+        let name = names + read(b, row, 4)?
+        let at = read(b, row + 24, 8)?
+        let size = read(b, row + 32, 8)?
+        if begins(b, name, ".text.")? {
+            for j in 0..size / 8 { k.code.push(read(b, at + 8 * j, 8)?) }
+            k.registers = read(b, row + 47, 1)?
+        }
+        if begins(b, name, ".nv.shared.")? { k.shared = size }
+        if begins(b, name, ".nv.constant0.")? { k.bank = size }
+        if begins(b, name, ".nv.info.")? {
+            let next = at
+            while next < at + size {
+                let tag = read(b, next, 2)?
+                let bytes = read(b, next + 2, 2)?
+                if tag == 0x1704 {
+                    if read(b, next + 12, 4)? >> 18 != 8 { fail broken("argument of another size") }
+                    k.params.push((read(b, next + 10, 2)?, read(b, next + 8, 2)?))
+                }
+                next += if tag & 0xff == 4 { 4 + bytes } else { 4 }
+            }
+        }
+    }
+    if k.code.is_empty() || k.registers == 0 { fail broken("no code") }
+    k
+}
+
+/// Bits of an instruction that hold registers d and a, c, a constant slot, and numbers of 32, 19 and 5 bits.
+const D: u64 = 0xff << 2
+const A: u64 = 0xff << 10
+const C: u64 = 0xff << 42
+const SLOT: u64 = 0x1fff << 23
+const I32: u64 = 0xffffffff << 23
+const I19: u64 = 0x7ffff << 23
+const I5: u64 = 0x1f << 23
+
+const BARRIER: u64 = 0x8540dc00001c0002
+const EXIT: u64 = 0x18000000001c003c
+
+const NOBODY: u64 = 0xffffffffffffffff
+const SEVERAL: u64 = 0xfffffffffffffffe
+
+/// Whether someone other than `me` used the word.
+priv fn others(who: u64, me: u64) -> bool { who != NOBODY && who != me }
+
+priv fn also(who: u64, me: u64) -> u64 { if others(who, me) { SEVERAL } else { me } }
+
+/// 32 lanes advance together. Registers, carries and shared cells start out unwritten.
+priv struct Block {
+    /// Counts the blocks of the launch. The kernel sees only the first part, `index`.
+    number: u64
+    index: u64
+    width: u64
+    registers: u64
+    bank: Vec<Option<u32>>
+    regs: Vec<Option<u32>>
+    shared: Vec<Option<u32>>
+    /// Who stored to and loaded from each cell since the last barrier.
+    stored: Vec<u64>
+    loaded: Vec<u64>
+    carry: Vec<Option<u64>>
+}
+
+priv fn get(b: Block, lane: u64, n: u64) -> u64 fails { Broken } {
+    if n >= b.registers { fail broken("undeclared register") }
+    let .Some(v) = b.regs[lane * b.registers + n] else { fail broken("unwritten register") }
+    v.to_u64()
+}
+
+priv fn constant(b: Block, w: u64) -> u64 fails { Broken } {
+    let i = (w >> 23) & 0x1fff
+    if i >= b.bank.len() { fail broken("outside the constant bank") }
+    let .Some(v) = b.bank[i] else { fail broken("unknown constant") }
+    v.to_u64()
+}
+
+priv fn cell_of(b: Block, at: u64) -> u64 fails { Broken } {
+    if at % 4 != 0 || at / 4 >= b.shared.len() { fail broken("outside shared memory") }
+    at / 4
+}
+
+priv fn address_in(b: Block, lane: u64, n: u64) -> u64 fails { Broken } {
+    if n % 2 != 0 { fail broken("odd address pair") }
+    get(b, lane, n)? | get(b, lane, n + 1)? << 32
+}
+
+priv fn signed(x: u64) -> i64 { x.to_u32().to_i32().to_i64() }
+
+/// One instruction for the 32 lanes from `first`.
+priv fn step(mut f: Fake, mut b: Block, w: u64, first: u64) fails { Broken } {
+    let d = (w >> 2) & 0xff
+    let a = (w >> 10) & 0xff
+    let c = (w >> 42) & 0xff
+    let values: Vec<u64> = []
+    let me = b.number * b.carry.len() // a number no lane of another block has
+    for lane in first..first + 32 {
+        let v: u64 = if w & ~(D | SLOT) == 0x64c03c00001c0002 { constant(b, w)? }
+            else if w & ~D == 0x86400000109c0002 { lane % b.width }
+            else if w & ~D == 0x86400000129c0002 { b.index }
+            else if w & ~(D | I32) == 0x74000000001fc002 { (w >> 23) & 0xffffffff }
+            else if w & ~(D | A | I32) == 0x22000000001c0000 { get(b, lane, a)? ^ ((w >> 23) & 0xffffffff) }
+            else if w & ~(D | A | I19 | C) == 0xa1080000001c0001 { get(b, lane, a)? * ((w >> 23) & 0x7ffff) + get(b, lane, c)? }
+            else if w & ~(D | A | I5) == 0xc2400000001c0001 { get(b, lane, a)? << ((w >> 23) & 0x1f) }
+            else if w & ~(D | A | SLOT) == 0x60c40800001c0002 {
+                let sum = ((get(b, lane, a)? << 2) & 0xffffffff) + constant(b, w)?
+                b.carry[lane] = .Some(sum >> 32)
+                sum
+            }
+            else if w & ~(D | A | SLOT | C) == 0x93180000001c0002 {
+                let high = (signed(get(b, lane, a)?) * signed(get(b, lane, c)?)) >> 32
+                let .Some(carry) = b.carry[lane] else { fail broken("carry nobody made") }
+                (high.to_u64() & 0xffffffff) + constant(b, w)? + carry
+            }
+            else if w & ~(D | A) == 0xc4800000001c0000 {
+                let (i, at) = place_of(f, address_in(b, lane, a)?)?
+                if others(f.memory[i].stored[at / 4], me + lane) { fail broken("global race") }
+                f.memory[i].loaded[at / 4] = also(f.memory[i].loaded[at / 4], me + lane)
+                std.bytes.load_u32_le(f.memory[i].bytes, at).to_u64()
+            }
+            else if w & ~(D | A) == 0x7a600000001c0002 {
+                let i = cell_of(b, get(b, lane, a)?)?
+                let .Some(x) = b.shared[i] else { fail broken("unwritten shared cell") }
+                if others(b.stored[i], lane) { fail broken("shared race") }
+                b.loaded[i] = also(b.loaded[i], lane)
+                x.to_u64()
+            }
+            else if w & ~(D | A | I5) == 0x78b803e7801c0002 { get(b, first + ((lane - first) ^ ((w >> 23) & 0x1f)), a)? }
+            else if w & ~(D | A) == 0xe4800000001c0000 {
+                let (i, at) = place_of(f, address_in(b, lane, a)?)?
+                let x = get(b, lane, d)?
+                for who in [f.memory[i].stored[at / 4], f.memory[i].loaded[at / 4]] { if others(who, me + lane) { fail broken("global race") } }
+                f.memory[i].stored[at / 4] = me + lane
+                for j in 0..4 { f.memory[i].bytes[at + j] = (x >> (8 * j)).to_u8() }
+                continue
+            }
+            else if w & ~(D | A) == 0x7ae00000001c0002 {
+                let i = cell_of(b, get(b, lane, a)?)?
+                for who in [b.stored[i], b.loaded[i]] { if others(who, lane) { fail broken("shared race") } }
+                b.stored[i] = lane
+                b.shared[i] = .Some(get(b, lane, d)?.to_u32())
+                continue
+            }
+            else { fail broken("unknown instruction") }
+        values.push(v)
+    }
+    // Written back after every lane has read, as a shuffle needs.
+    if values.len() == 0 { return }
+    if d >= b.registers { fail broken("undeclared register") }
+    for j in 0..32 { b.regs[(first + j) * b.registers + d] = .Some(values[j].to_u32()) }
+}
+
+/// The instruction at `pc`, if its group's control word looks like one and lets it issue.
+priv fn fetch(code: Vec<u64>, pc: u64) -> u64 fails { Broken } {
+    if pc >= code.len() { fail broken("no exit") }
+    let control = code[pc / 8 * 8]
+    if control >> 58 != 2 || control & 3 != 0 { fail broken("no control word") }
+    if (control >> (8 * (pc % 8) - 6)) & 0xff == 0 { fail broken("no issue byte") }
+    code[pc]
+}
+
+/// Most shared memory of a block on a K80, static and dynamic together.
+const SHARED_LIMIT: u64 = 49152
+
+/// Runs the launch to the end, one block after the other. What `cuLaunchKernel` itself would turn down is an
+/// `InvalidLaunch`.
+priv fn execute(mut f: Fake, call: Call) fails { Broken, InvalidLaunch } {
+    if call.function != f.function || call.function == 0 { fail refuse("another function") }
+    let k = kernel_in(f.image)?
+    let shared = k.shared + call.dynamic_shared.to_u64()
+    if shared > SHARED_LIMIT { fail refuse("too much shared memory") }
+    let bank: Vec<Option<u32>> = Vec.filled(k.bank / 4, Option<u32>.None)
+    bank[0x44 / 4] = .Some(0xdeadbee0)
+    for (offset, number) in k.params {
+        if number >= 2 { fail broken("another argument list") }
+        for half in 0..2 { bank[(0x140 + offset) / 4 + half] = .Some((call.cells[number] >> (32 * half)).to_u32()) }
+    }
+    let width = call.block[0].to_u64()
+    let lanes = width * call.block[1].to_u64() * call.block[2].to_u64()
+    let blocks = call.grid[0].to_u64() * call.grid[1].to_u64() * call.grid[2].to_u64()
+    if lanes == 0 || blocks == 0 { fail refuse("empty launch") }
+    if lanes % 32 != 0 { fail broken("partial warp") } // allowed on a card, but no kernel here is meant for it
+    // No barrier reaches across a launch, so what one lane stores no other may touch until it ends.
+    for i in 0..f.memory.len() {
+        let words = f.memory[i].stored.len()
+        f.memory[i].stored = Vec.filled(words, NOBODY)
+        f.memory[i].loaded = Vec.filled(words, NOBODY)
+    }
+    for number in 0..blocks {
+        let b = Block {
+            number, index: number % call.grid[0].to_u64(), width, registers: k.registers, bank: bank.clone()
+            regs: Vec.filled(lanes * k.registers, Option<u32>.None), shared: Vec.filled(shared / 4, Option<u32>.None)
+            stored: Vec.filled(shared / 4, NOBODY), loaded: Vec.filled(shared / 4, NOBODY), carry: Vec.filled(lanes, Option<u64>.None)
+        }
+        // Each warp runs up to the barrier before the other starts. The order changes with the block.
+        let start: u64 = 1
+        loop {
+            let stop = start
+            for turn in 0..lanes / 32 {
+                let warp = if number % 2 == 0 { lanes / 32 - 1 - turn } else { turn }
+                let pc = start
+                loop {
+                    if pc % 8 == 0 { pc += 1 }
+                    let w = fetch(k.code, pc)?
+                    if w == BARRIER || w == EXIT { break }
+                    step(mut f, mut b, w, 32 * warp)?
+                    pc += 1
+                }
+                stop = pc
+            }
+            if k.code[stop] == EXIT { break }
+            for i in 0..shared / 4 {
+                b.stored[i] = NOBODY
+                b.loaded[i] = NOBODY
+            }
+            start = stop + 1
+        }
+    }
+}
+
+priv fn altered(words: Vec<(u64, u64)>) -> str { run_words(words, 1) }
+
+/// The reference with some words of its code replaced, run on rows of one block of 64 lanes with buffers it owns.
+priv fn run_words(words: Vec<(u64, u64)>, rows: u32) -> str {
+    let f = Fake { next: 0x2ffffff80, image: bytes_of(SWAP) }
+    for (at, w) in words { for j in 0..8 { f.image[0x4c0 + at + j] = (w >> (8 * j)).to_u8() } }
+    let cells: [u64; 2] = [allocate(mut f, 256), allocate(mut f, 256)]
+    execute(mut f, Call { function: HANDLE, grid: [1, rows, 1], block: [64, 1, 1], dynamic_shared: 0, cells }) catch {
+        Broken { why } => return why
+        InvalidLaunch { why } => return why
+    }
+    ""
+}
+
+test "swap fake stops where a card might" {
+    let store = SWAP[0x4c0 / 8 + 0x78 / 8]
+    let load = SWAP[0x4c0 / 8 + 0x90 / 8]
+    let own_shared: u64 = 0x7a600000001c241a // LDS R6, [R9]
+    let nothing: u64 = 0x74000000001fc022    // MOV32I R8, 0. R8 is otherwise unused.
+    assert altered([]) == ""
+    // Group by group the control word, then the issue byte of every live instruction.
+    for group in 0..3 { assert altered([(64 * group, 0)]) == "no control word" }
+    for i in 0..19 {
+        let at = 8 * (i + i / 7 + 1)
+        let control = SWAP[(0x4c0 + at / 64 * 64) / 8]
+        assert altered([(at / 64 * 64, control & ~(0xff << (at % 64 - 6)))]) == "no issue byte"
+    }
+    // Without the barrier the other warp has not stored yet.
+    assert altered([(0x88, nothing)]) == "unwritten shared cell"
+    // XOR 1 stays in the warp, where the cells are there but nobody promised it.
+    assert altered([(0x28, 0x22000000009c1410), (0x88, nothing)]) == "shared race"
+    assert altered([(0x28, 0x22000000009c1410)]) == ""
+    assert altered([(0x88, nothing), (0x90, own_shared)]) == "" // its own cell needs no barrier
+    // Everyone stores to the cell of lane 0. A store after the load, to a cell the other warp loads too.
+    assert altered([(0x58, 0x74000000001fc026)]) == "shared race"
+    assert altered([(0x90, load ^ 1 << 2), (0x98, store)]) == "shared race"
+    // The address halves without a carry, a register nobody wrote, an exit that is missing.
+    assert altered([(0x38, 0x74000000001fc00a)]) == "carry nobody made"
+    assert altered([(0x60, nothing)]) == "unwritten register"
+    assert altered([(0xa8, nothing)]) == "no issue byte"
+    assert altered([(0x90, load ^ 1 << 63)]) == "unknown instruction"
+    // Two rows of blocks have the same block index, so both store to the same words.
+    assert run_words([], 2) == "global race"
+}

@@ -1,0 +1,201 @@
+namespace gpuc
+
+// Frozen before the compiler was written. `listings()` is NVIDIA's output and `computes` is the
+// separate judge in lanes_tests.blood.
+
+priv fn kernel(which: u64) -> Kernel {
+    if which == 4 { return swap() }
+    pointwise(if which < 2 { .S8 } else { .U8 }, which % 2 == 1)
+}
+
+priv fn limits(registers: u64) -> Limits { Limits { registers, reserved: [1] } }
+
+priv fn slots_of(words: Vec<u64>) -> Vec<Slot> fails { Refused } { [decode(w)? for w in words] }
+
+priv fn words_of(slots: Vec<Slot>) -> Vec<u64> fails { Refused } { [encode(s)? for s in slots] }
+
+/// The lowered code in the order and with the registers of the reference.
+priv fn as_observed(which: u64) -> Placed fails { Refused } {
+    recognise(lower(kernel(which))?, slots_of(listings()[which].words)?)?
+}
+
+priv fn refusal(r: Result<u64, Refused>) -> Option<Why> {
+    match r { .Ok(_) => .None, .Err(e) => .Some(e.why) }
+}
+
+test "gate source types" {
+    for which in 0..5 { let _ = check(kernel(which))? }
+    // out[i] = f32(q[i]) * x[i] with one thing wrong each time.
+    let params: Vec<Param> = [.Buffer(.S8), .Scalar, .Buffer(.F32), .Buffer(.F32)]
+    let good: Vec<Node> = [
+        .LaneX,
+        .Load { buffer: 0, index: 0 },
+        .ToF32(1),
+        .Load { buffer: 2, index: 0 },
+        .Mul(2, 3),
+        .Store { buffer: 3, index: 0, value: 4 },
+    ]
+    let _ = check(Kernel { params: params.clone(), shared_words: 0, nodes: good.clone() })?
+    let wrong: Vec<(u64, Node)> = [
+        (1, .Load { buffer: 1, index: 0 }),              // a scalar is not a buffer
+        (1, .Load { buffer: 4, index: 0 }),              // no such parameter
+        (2, .ToF32(0)),                                  // an index is not a loaded byte
+        (2, .ToF32(3)),                                  // used before it exists
+        (2, .ToF32(2)),                                  // uses itself
+        (4, .Mul(1, 3)),                                 // byte times float
+        (4, .Mul(0, 3)),
+        (4, .Add(2, 0)),
+        (3, .Load { buffer: 2, index: 2 }),              // a float is not an index
+        (3, .SharedLoad(0)),                             // no shared memory declared
+        (5, .Store { buffer: 3, index: 0, value: 1 }),   // a byte into a float buffer
+        (5, .Store { buffer: 0, index: 0, value: 4 }),   // a float into a byte buffer
+    ]
+    for (at, node) in wrong {
+        let nodes = good.clone()
+        nodes[at] = node
+        let got = refusal(try { check(Kernel { params: params.clone(), shared_words: 0, nodes })?.len() })
+        assert got == .Some(.Type(at))
+    }
+}
+
+test "gate lowering" {
+    for which in 0..5 {
+        let code = lower(kernel(which))?
+        let want = [s.op for s in slots_of(listings()[which].words)?]
+        assert code.insts.len() == want.len()
+        // The same instructions as the reference, whatever the order.
+        for i in code.insts {
+            let .Some(at) = want.find_index({ op => op == i.op }) else {
+                assert false
+                break
+            }
+            let _ = want.swap_remove(at)?
+        }
+        assert want.is_empty()
+    }
+}
+
+test "gate live ranges" {
+    // Worked out by hand from the listings. Registers holding a value after each instruction,
+    // the stack pointer included.
+    let pointwise_live: Vec<u64> = [1, 2, 3, 4, 5, 6, 5, 6, 5, 6, 5, 5, 5, 4, 1, 0]
+    let swap_live: Vec<u64> = [1, 2, 3, 4, 5, 5, 6, 7, 6, 6, 6, 7, 6, 4, 4, 4, 4, 1, 0]
+    for which in 0..4 { assert live_after(as_observed(which)?.code)? == pointwise_live }
+    assert live_after(as_observed(4)?.code)? == swap_live
+}
+
+test "gate allocation" {
+    for which in 0..5 {
+        for code in [lower(kernel(which))?, as_observed(which)?.code] {
+            let n = fewest(code, [1], 100000)?
+            let regs = allocate(code, limits(n), 100000)?
+            check_allocation(code, regs, limits(n))?
+            replay_allocation(code, regs, limits(n))?
+            for (lo, hi) in code.pairs { assert regs[lo] % 2 == 0 && regs[hi] == regs[lo] + 1 }
+            let words = words_of(place(code, regs)?)?
+            assert computes(words, which)
+        }
+    }
+}
+
+test "gate capacity" {
+    // Six values are live at once in the pointwise order. The pairs cost one more register.
+    let p = as_observed(0)?.code
+    assert fewest(p, [1], 100000)? == 7
+    for n in 0..7 { assert refusal(try { allocate(p, limits(n), 100000)?.len() }) == .Some(.NoCapacity { registers: n, live: 6 }) }
+    let s = as_observed(4)?.code
+    let least = fewest(s, [1], 100000)?
+    assert least >= 7 && least <= 12
+    assert refusal(try { allocate(s, limits(least - 1), 100000)?.len() }) == .Some(.NoCapacity { registers: least - 1, live: 7 })
+    // Running out of patience is not a proof.
+    assert refusal(try { allocate(s, limits(least), 1)?.len() }) == .Some(.SearchLimit)
+}
+
+test "gate reference replay" {
+    for which in 0..5 {
+        let r = listings()[which]
+        let placed = as_observed(which)?
+        check_allocation(placed.code, placed.regs, limits(r.registers))?
+        replay_allocation(placed.code, placed.regs, limits(r.registers))?
+        let slots = place(placed.code, placed.regs)?
+        assert words_of(slots)? == r.words
+        for i in 0..slots.len() { assert render(slots[i]) == r.text[i] }
+    }
+}
+
+test "gate dependencies" {
+    let s = depends(slots_of(listings()[4].words)?)
+    // From the listing by hand: store, barrier, load, shuffle. The carry. R4 and R5 used again.
+    for (from, to) in [(13u64, 14u64), (14, 15), (15, 16), (6, 7), (11, 12), (10, 11), (9, 12), (4, 11), (17, 18)] {
+        assert s.find_index({ e => e.from == from && e.to == to }) is .Some(_)
+    }
+    // The two shifts read different values and write different registers.
+    assert s.find_index({ e => e.from == 9 && e.to == 10 }) is .None
+
+    // Exchange every two instructions of every reference. An accepted order must still compute
+    // the same thing.
+    for which in [0u64, 4] {
+        let words = listings()[which].words
+        let edges = depends(slots_of(words)?)
+        let n = words.len()
+        let refused: u64 = 0
+        for i in 0..n {
+            for j in i + 1..n {
+                let order = [if k == i { j } else if k == j { i } else { k } for k in 0..n]
+                let ok = refusal(try { check_order(edges, n, order)?; 0u64 }) is .None
+                if ok { assert computes([words[k] for k in order], which) } else { refused += 1 }
+            }
+        }
+        assert refused > n
+    }
+}
+
+test "gate timing" {
+    for which in 0..5 {
+        let r = listings()[which]
+        assert seal(slots_of(r.words)?)? == r.section
+        // The same work in our own registers passes every static check and still has no delays.
+        let placed = as_observed(which)?
+        let own = place(placed.code, allocate(placed.code, limits(12), 100000)?)?
+        assert words_of(own)? != r.words
+        assert refusal(try { seal(own)?.len() }) == .Some(.TimingUnproven)
+        assert refusal(try { seal(place(lower(kernel(which))?, allocate(lower(kernel(which))?, limits(12), 100000)?)?)?.len() }) == .Some(.TimingUnproven)
+    }
+}
+
+test "gate damaged reference" {
+    for which in [0u64, 4] {
+        let code = lower(kernel(which))?
+        let words = listings()[which].words
+        for i in 0..words.len() {
+            for bit in 0..64 {
+                let bad = words.clone()
+                bad[i] = bad[i] ^ (1u64 << bit)
+                assert !(refusal(try { recognise(code, slots_of(bad)?)?.regs.len() }) is .None)
+            }
+        }
+    }
+}
+
+test "gate other kernels" {
+    // out[i] = ((f32(q[i]) * s + x[i]) * x[i]) + x[i]. Never seen by NVIDIA's compiler here.
+    let k = Kernel {
+        params: [.Buffer(.U8), .Scalar, .Buffer(.F32), .Buffer(.F32)],
+        shared_words: 0,
+        nodes: [
+            .LaneX, .Load { buffer: 0, index: 0 }, .ToF32(1), .Scalar(1), .Mul(2, 3), .Load { buffer: 2, index: 0 },
+            .Add(4, 5), .Mul(6, 5), .Add(7, 5), .Store { buffer: 3, index: 0, value: 8 },
+        ],
+    }
+    let code = lower(k)?
+    let regs = allocate(code, limits(fewest(code, [1], 100000)?), 100000)?
+    let slots = place(code, regs)?
+    let m = pointwise_machine()
+    run_words(words_of(slots)?, mut m, false)
+    assert !m.fault
+    for i in 0..40 {
+        let x = real(m.regions[1].cells[i])
+        assert m.regions[2].cells[i] == bits_of((byte_value(m, i, false) * SCALE + x) * x + x)
+    }
+    assert refusal(try { seal(slots)?.len() }) == .Some(.TimingUnproven)
+}

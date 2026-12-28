@@ -1,0 +1,4 @@
+Package {
+    name: "dispatch"
+    entry: "dispatch.main"
+}

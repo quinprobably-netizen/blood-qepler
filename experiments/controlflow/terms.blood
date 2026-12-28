@@ -1,0 +1,501 @@
+namespace flow
+
+// What a register holds, as an expression over the values at the start of a block. Equal numbers mean
+// equal expressions. Sums are kept in one normal form, modulo 2^32 or 2^64, so an address that is
+// built from two halves and a carry comes out as one 64-bit sum. Everything else is compared as it
+// is written, except that a + b and a × b do not care about order.
+
+@derive(Copy, Eq, Hash)
+priv enum Tag {
+    /// A typed value that a block starts with: (block, value)
+    Given
+    /// The same for a value of 64 bits.
+    GivenLong
+    /// What this register or predicate held when the block began: (block, name)
+    Unknown
+    Special
+    /// (bank, offset)
+    Bank
+    /// Two words of a bank as one 64-bit value, the same.
+    BankLong
+    /// The 64-bit address of data that the image brings: (number)
+    DataLong
+    Number
+    /// Sum of 32 bits: nums are the constant and one factor for each arg.
+    Sum
+    /// Sum of 64 bits, the same.
+    Long
+    /// A word taken as unsigned or signed 64 bits. Only inside Long.
+    Unsigned
+    Signed
+    /// Halves of a Long.
+    Low
+    High
+    /// Whether the sum of two words passes 2^32.
+    Carry
+    /// size bits of the arg from bit at on: (at, size)
+    Field
+    /// The first arg put over size bits of the second from bit at on: (at, size)
+    Insert
+    /// a >> b with zeros
+    ShiftBy
+    /// Predicates. Less has whether it is signed.
+    True
+    Not
+    Less
+    Equal
+    Both
+    /// The first arg picks the second or the third.
+    Pick
+    /// Floating point by the number of `Fp`.
+    Fp
+    /// The product of two words nobody knows, low half.
+    Product
+    /// The word at this 64-bit address, where nobody writes while the program runs.
+    Load
+    /// The byte there, taken as signed.
+    LoadByte
+    /// The two bytes there, the rest zero.
+    LoadHalf
+    /// What one load found in memory that can change. The arg is its address: (block, whether shared, bytes,
+    /// stores and barriers before it there, loads like it since the last of them, which word)
+    Seen
+    /// What another lane holds, args value and index.
+    Lookup
+    /// What the lane some places above holds: (distance)
+    Above
+    /// The result of an instruction that is not modelled: (block, instruction)
+    Other
+}
+
+@derive(Eq, Hash)
+priv struct Node { tag: Tag, nums: Vec<u64>, args: Vec<u64> }
+
+pub struct Pool {
+    nodes: Vec<Node>
+    known: Map<Node, u64>
+    /// For every term the blocks that give it a new value when they are entered again.
+    since: Vec<Vec<u64>>
+}
+
+pub fn Pool.new() -> Pool { Pool { nodes: [], known: Map.new(), since: [] } }
+
+priv fn keep(mut p: Pool, tag: Tag, nums: Vec<u64>, args: Vec<u64>) -> u64 {
+    let n = Node { tag, nums: nums.clone(), args: args.clone() }
+    if p.known.get_cloned(n) is .Some(at) { return at }
+    let id = p.nodes.len()
+    let since: Vec<u64> = if tag == .Given || tag == .GivenLong || tag == .Unknown || tag == .Seen || tag == .Other { [nums[0]] } else { [] }
+    for a in args { for b in p.since[a] { if !since.contains(b) { since.push(b) } } }
+    p.since.push(since)
+    p.nodes.push(n.clone())
+    p.known.insert(move n, id)
+    id
+}
+
+const LOW: u64 = 0xffffffff
+
+pub fn number(mut p: Pool, x: u64) -> u64 { keep(mut p, .Number, [x & LOW], []) }
+
+priv fn as_number(p: Pool, t: u64) -> Option<u64> { if p.nodes[t].tag == .Number { .Some(p.nodes[t].nums[0]) } else { .None } }
+
+// Sums
+
+priv struct Terms { plus: u64, of: Vec<(u64, u64)> }
+
+@overflow(wrap)
+priv fn add_wrap(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn mul_wrap(a: u64, b: u64) -> u64 { a * b }
+
+priv fn open_sum(p: Pool, t: u64) -> Terms {
+    let n = p.nodes[t].tag
+    if n == .Number { return Terms { plus: p.nodes[t].nums[0], of: [] } }
+    if n == .Sum || n == .Long {
+        let out = Terms { plus: p.nodes[t].nums[0], of: [] }
+        for k in 0..p.nodes[t].args.len() { out.of.push((p.nodes[t].args[k], p.nodes[t].nums[k + 1])) }
+        return out
+    }
+    Terms { plus: 0, of: [(t, 1)] }
+}
+
+/// a + k × b, term by term, modulo the mask.
+priv fn combine(a: Terms, b: Terms, k: u64, mask: u64) -> Terms {
+    let out = Terms { plus: add_wrap(a.plus, mul_wrap(b.plus, k)) & mask, of: a.of.clone() }
+    for (t, f) in b.of {
+        let g = mul_wrap(f, k) & mask
+        if out.of.find_index({ x => x.0 == t }) is .Some(at) { out.of[at] = (t, add_wrap(out.of[at].1, g) & mask) } else { out.of.push((t, g)) }
+    }
+    let kept: Vec<(u64, u64)> = []
+    for (t, f) in out.of { if f != 0 { kept.push((t, f)) } }
+    kept.sort_by { x, y => x.0.cmp(y.0) }
+    Terms { plus: out.plus, of: kept }
+}
+
+priv fn close_sum(mut p: Pool, s: Terms) -> u64 {
+    if s.of.is_empty() { return number(mut p, s.plus) }
+    if s.plus == 0 && s.of.len() == 1 && s.of[0].1 == 1 { return s.of[0].0 }
+    let nums: Vec<u64> = [s.plus]
+    let args: Vec<u64> = []
+    for (t, f) in s.of {
+        args.push(t)
+        nums.push(f)
+    }
+    keep(mut p, .Sum, nums, args)
+}
+
+/// a + k × b in 32 bits.
+pub fn add_times(mut p: Pool, a: u64, b: u64, k: u64) -> u64 {
+    let s = combine(open_sum(p, a), open_sum(p, b), k, LOW)
+    close_sum(mut p, s)
+}
+
+pub fn add(mut p: Pool, a: u64, b: u64) -> u64 { add_times(mut p, a, b, 1) }
+
+priv fn close_long(mut p: Pool, s: Terms) -> u64 {
+    let nums: Vec<u64> = [s.plus]
+    let args: Vec<u64> = []
+    for (t, f) in s.of {
+        args.push(t)
+        nums.push(f)
+    }
+    keep(mut p, .Long, nums, args)
+}
+
+pub fn long_number(mut p: Pool, x: u64) -> u64 { keep(mut p, .Long, [x], []) }
+
+pub fn add_long(mut p: Pool, a: u64, b: u64, k: u64) -> u64 {
+    let s = combine(open_sum(p, a), open_sum(p, b), k, std.u64.MAX)
+    close_long(mut p, s)
+}
+
+/// A word widened to 64 bits.
+pub fn widen(mut p: Pool, t: u64, signed: bool) -> u64 {
+    if as_number(p, t) is .Some(x) { return long_number(mut p, if signed && x >> 31 == 1 { x | (LOW << 32) } else { x }) }
+    let atom = keep(mut p, if signed { .Signed } else { .Unsigned }, [], [t])
+    keep(mut p, .Long, [0, 1], [atom])
+}
+
+pub fn given(mut p: Pool, block: u64, v: u64) -> u64 { keep(mut p, .Given, [block, v], []) }
+
+pub fn given_long(mut p: Pool, block: u64, v: u64) -> u64 {
+    let atom = keep(mut p, .GivenLong, [block, v], [])
+    keep(mut p, .Long, [0, 1], [atom])
+}
+
+pub fn low_half(mut p: Pool, long: u64) -> u64 {
+    let s = open_sum(p, long)
+    let out = Terms { plus: s.plus & LOW, of: [] }
+    for (atom, f) in s.of {
+        let part = low_of(mut p, atom)
+        out = combine(out, open_sum(p, part), f & LOW, LOW)
+    }
+    close_sum(mut p, out)
+}
+
+priv fn low_of(mut p: Pool, atom: u64) -> u64 {
+    match p.nodes[atom].tag {
+        .GivenLong | .DataLong => keep(mut p, .Low, [], [atom]),
+        .BankLong => {
+            let n = p.nodes[atom].nums.clone()
+            bank(mut p, n[0], n[1])
+        }
+        // Nothing else is ever a part of a 64-bit sum.
+        _ => {
+            assert p.nodes[atom].tag == .Unsigned || p.nodes[atom].tag == .Signed
+            p.nodes[atom].args[0]
+        }
+    }
+}
+
+pub fn high_half(mut p: Pool, long: u64) -> u64 {
+    let s = open_sum(p, long)
+    if s.of.is_empty() { return number(mut p, s.plus >> 32) }
+    if s.plus == 0 && s.of.len() == 1 && s.of[0].1 == 1 {
+        let atom = p.nodes[s.of[0].0].clone()
+        if atom.tag == .Unsigned { return number(mut p, 0) }
+        if atom.tag == .BankLong { return bank(mut p, atom.nums[0], atom.nums[1] + 4) }
+    }
+    keep(mut p, .High, [], [long])
+}
+
+/// The 64-bit value whose halves are in these two words, if they belong together.
+pub fn whole(mut p: Pool, low: u64, high: u64) -> Option<u64> {
+    if as_number(p, high) is .Some(h) {
+        if as_number(p, low) is .Some(l) { return .Some(long_number(mut p, (h << 32) | l)) }
+        return if h == 0 { .Some(widen(mut p, low, false)) } else { .None }
+    }
+    if p.nodes[high].tag == .Bank {
+        let n = p.nodes[high].nums.clone()
+        return if n[1] % 8 == 4 && bank(mut p, n[0], n[1] - 4) == low { .Some(bank_long(mut p, n[0], n[1] - 4)) } else { .None }
+    }
+    if p.nodes[high].tag != .High { return .None }
+    let long = p.nodes[high].args[0]
+    if low_half(mut p, long) == low { .Some(long) } else { .None }
+}
+
+pub fn carry_of(mut p: Pool, a: u64, b: u64) -> u64 { keep(mut p, .Carry, [], [a, b]) }
+
+/// high + factor × (the upper word of the widened value) + carry, where the carry came from adding the
+/// two lower words. None if the halves do not belong together.
+pub fn finish_long(mut p: Pool, scaled: Option<u64>, a_high: u64, b_high: u64, carry: u64) -> Option<u64> {
+    if p.nodes[carry].tag != .Carry { return .None }
+    let x = p.nodes[carry].args[0]
+    let y = p.nodes[carry].args[1]
+    for (first, second) in [(x, y), (y, x)] {
+        let a = if scaled is .Some(long) {
+            if low_half(mut p, long) != first { continue }
+            long
+        } else { whole(mut p, first, a_high) ?? { continue } }
+        let b = whole(mut p, second, b_high) ?? { continue }
+        let sum = add_long(mut p, a, b, 1)
+        return .Some(high_half(mut p, sum))
+    }
+    .None
+}
+
+pub fn product(mut p: Pool, a: u64, b: u64) -> u64 {
+    if as_number(p, a) is .Some(k) { return add_times(mut p, b, b, add_wrap(k, LOW)) }
+    if as_number(p, b) is .Some(k) { return add_times(mut p, a, a, add_wrap(k, LOW)) }
+    keep(mut p, .Product, [], [std.num.min(a, b), std.num.max(a, b)])
+}
+
+// Bits
+
+pub fn field(mut p: Pool, t: u64, at: u64, size: u64) -> u64 {
+    if size >= 32 && at == 0 { return t }
+    if at >= 32 { return number(mut p, 0) }
+    let n = std.num.min(size, 32 - at)
+    if as_number(p, t) is .Some(x) { return number(mut p, (x >> at) & ((1 << n) - 1)) }
+    if p.nodes[t].tag == .Field {
+        let from = p.nodes[t].nums[0]
+        let had = p.nodes[t].nums[1]
+        let inner = p.nodes[t].args[0]
+        return if at >= had { number(mut p, 0) } else { field(mut p, inner, from + at, std.num.min(n, had - at)) }
+    }
+    keep(mut p, .Field, [at, n], [t])
+}
+
+pub fn insert(mut p: Pool, from: u64, at: u64, size: u64, over: u64) -> u64 {
+    let part = field(mut p, from, 0, size)
+    // Nothing is replaced where the other word has zeros.
+    if as_number(p, over) is .Some(x) && (x >> at) & ((1 << size) - 1) == 0 { return add_times(mut p, over, part, 1 << at) }
+    keep(mut p, .Insert, [at, size], [part, over])
+}
+
+pub fn shift_by(mut p: Pool, t: u64, by: u64) -> u64 {
+    if as_number(p, by) is .Some(n) && n < 32 { field(mut p, t, n, 32) } else { keep(mut p, .ShiftBy, [], [t, by]) }
+}
+
+/// The four bytes that the lowest four digits of `which` choose, 0 to 3 from the first word and 4 to 7
+/// from the second. Bytes that stay side by side are taken as one field, so a shift by whole bytes
+/// comes out as a shift. None for a higher digit.
+pub fn bytes_of(mut p: Pool, a: u64, b: u64, which: u64) -> Option<u64> {
+    if which & 0x8888 != 0 || which >> 16 != 0 { return .None }
+    let digits: Vec<u64> = [(which >> (4 * k)) & 7 for k in 0..4]
+    let out = number(mut p, 0)
+    let k: u64 = 0
+    while k < 4 {
+        let n: u64 = 1
+        while k + n < 4 && digits[k + n] == digits[k] + n && digits[k + n] != 4 { n += 1 }
+        let part = field(mut p, if digits[k] < 4 { a } else { b }, 8 * (digits[k] % 4), 8 * n)
+        out = add_times(mut p, out, part, 1 << (8 * k))
+        k += n
+    }
+    .Some(out)
+}
+
+/// a and b, bit by bit, if one of them is all ones or zeros, or picks between the two.
+pub fn masked(mut p: Pool, a: u64, b: u64) -> Option<u64> {
+    for (x, y) in [(a, b), (b, a)] {
+        if as_number(p, y) is .Some(n) && (n == 0 || n == LOW) { return .Some(if n == 0 { y } else { x }) }
+        if p.nodes[y].tag == .Pick {
+            let n = p.nodes[y].args.clone()
+            let u = as_number(p, n[1]) ?? 1
+            let v = as_number(p, n[2]) ?? 1
+            if (u != 0 && u != LOW) || (v != 0 && v != LOW) { continue }
+            return .Some(pick(mut p, n[0], if u == 0 { n[1] } else { x }, if v == 0 { n[2] } else { x }))
+        }
+    }
+    .None
+}
+
+// Predicates
+
+pub fn truth(mut p: Pool, x: bool) -> u64 {
+    let t = keep(mut p, .True, [], [])
+    if x { t } else { keep(mut p, .Not, [], [t]) }
+}
+
+pub fn not(mut p: Pool, t: u64) -> u64 { if p.nodes[t].tag == .Not { p.nodes[t].args[0] } else { keep(mut p, .Not, [], [t]) } }
+
+priv fn as_truth(p: Pool, t: u64) -> Option<bool> {
+    if p.nodes[t].tag == .True { return .Some(true) }
+    if p.nodes[t].tag == .Not && p.nodes[p.nodes[t].args[0]].tag == .True { .Some(false) } else { .None }
+}
+
+pub fn both(mut p: Pool, a: u64, b: u64) -> u64 {
+    for (x, y) in [(a, b), (b, a)] { if as_truth(p, x) is .Some(known) { return if known { y } else { x } } }
+    if a == b { return a }
+    // One part of it says that some of the others do not all hold.
+    let parts: Vec<u64> = []
+    parts_of(p, a, mut parts)
+    parts_of(p, b, mut parts)
+    for x in parts { if p.nodes[x].tag == .Not {
+        let denied: Vec<u64> = []
+        parts_of(p, p.nodes[x].args[0], mut denied)
+        if denied.all({ y => parts.contains(y) }) { return truth(mut p, false) }
+    } }
+    keep(mut p, .Both, [], [std.num.min(a, b), std.num.max(a, b)])
+}
+
+/// What has to hold for this to hold, taken apart at every "and".
+priv fn parts_of(p: Pool, t: u64, mut out: Vec<u64>) {
+    if p.nodes[t].tag == .Both { for x in p.nodes[t].args { parts_of(p, x, mut out) } } else if !out.contains(t) { out.push(t) }
+}
+
+/// a or b is the opposite of neither, and is always written that way.
+pub fn either(mut p: Pool, a: u64, b: u64) -> u64 {
+    let x = not(mut p, a)
+    let y = not(mut p, b)
+    let neither = both(mut p, x, y)
+    not(mut p, neither)
+}
+
+priv fn signed_word(x: u64) -> i64 { if x >> 31 == 1 { x.to_i64() - 0x100000000 } else { x.to_i64() } }
+
+pub fn holds(rel: Relation, signed: bool, a: u64, b: u64) -> bool {
+    let less = if signed { signed_word(a) < signed_word(b) } else { a < b }
+    match rel { .Lt => less, .Eq => a == b, .Le => less || a == b, .Gt => !less && a != b, .Ne => a != b, .Ge => !less }
+}
+
+/// Every comparison becomes "less" or "equal", or the opposite of one.
+pub fn compare(mut p: Pool, rel: Relation, signed: bool, a: u64, b: u64) -> u64 {
+    if as_number(p, a) is .Some(x) && as_number(p, b) is .Some(y) { return truth(mut p, holds(rel, signed, x, y)) }
+    if a == b { return truth(mut p, holds(rel, signed, 0, 0)) }
+    match rel {
+        .Eq => keep(mut p, .Equal, [], [std.num.min(a, b), std.num.max(a, b)]),
+        .Lt => less(mut p, signed, a, b),
+        .Gt => less(mut p, signed, b, a),
+        .Ne | .Le | .Ge => {
+            let opposite: Relation = if rel == .Ne { .Eq } else if rel == .Le { .Gt } else { .Lt }
+            let t = compare(mut p, opposite, signed, a, b)
+            not(mut p, t)
+        }
+    }
+}
+
+/// c < x is the same as !(x < c + 1), unless c is the largest number. Nothing is above that one, or below the smallest.
+priv fn less(mut p: Pool, signed: bool, a: u64, b: u64) -> u64 {
+    if as_number(p, a) == .Some(if signed { 0x7fffffff } else { LOW }) || as_number(p, b) == .Some(if signed { 0x80000000 } else { 0 }) { return truth(mut p, false) }
+    if as_number(p, a) is .Some(c) {
+        let next = number(mut p, c + 1)
+        let t = less(mut p, signed, b, next)
+        return not(mut p, t)
+    }
+    keep(mut p, .Less, [if signed { 1 } else { 0 }], [a, b])
+}
+
+pub fn pick(mut p: Pool, on: u64, yes: u64, no: u64) -> u64 {
+    if as_truth(p, on) is .Some(x) { return if x { yes } else { no } }
+    // Below, each side gets simpler under its own condition, and one value on both sides can come out as two.
+    if yes == no { return yes }
+    let off = not(mut p, on)
+    let a = simpler(mut p, on, yes)
+    let b = simpler(mut p, off, no)
+    if a == b { return a }
+    // A predicate that becomes true or false for some lanes is an "or" or an "and".
+    if as_truth(p, a) is .Some(x) { return if x { either(mut p, on, b) } else { both(mut p, off, b) } }
+    if as_truth(p, b) is .Some(x) { return if x { either(mut p, off, a) } else { both(mut p, on, a) } }
+    if p.nodes[on].tag == .Not { return keep(mut p, .Pick, [], [p.nodes[on].args[0], b, a]) }
+    keep(mut p, .Pick, [], [on, a, b])
+}
+
+/// What a term is worth to a lane for which `on` holds.
+pub fn given_that(p: Pool, on: u64, t: u64) -> u64 {
+    if p.nodes[t].tag != .Pick { return t }
+    let c = p.nodes[t].args[0]
+    if c == on { return p.nodes[t].args[1] }
+    if p.nodes[on].tag == .Not && p.nodes[on].args[0] == c { p.nodes[t].args[2] } else { t }
+}
+
+/// The same inside sums and floating-point operations. Never inside a shuffle, since the other lane
+/// may not hold `on`.
+priv fn simpler(mut p: Pool, on: u64, t: u64) -> u64 {
+    let known = given_that(p, on, t)
+    let n = p.nodes[known].clone()
+    if n.tag != .Fp && n.tag != .Sum { return known }
+    let args: Vec<u64> = []
+    for a in n.args { args.push(simpler(mut p, on, a)) }
+    if args == n.args { return known }
+    if n.tag == .Fp { return keep_fp(mut p, n.nums[0], args) }
+    let sum = Terms { plus: n.nums[0], of: [] }
+    for k in 0..args.len() { sum = combine(sum, open_sum(p, args[k]), n.nums[k + 1], LOW) }
+    close_sum(mut p, sum)
+}
+
+// Floating point. Only the operations of the table, each rounded once, to nearest even.
+
+@derive(Copy, Eq)
+pub enum Fp { Add, AddFlush, Mul, MulFlush, FmaFlush, FromF16, FromS16, FromU16, FromS32, Fma, FromS8 }
+
+priv fn fp_number(f: Fp) -> u64 {
+    match f { .Add => 0, .AddFlush => 1, .Mul => 2, .MulFlush => 3, .FmaFlush => 4, .FromF16 => 5, .FromS16 => 6, .FromU16 => 7, .FromS32 => 8, .Fma => 9, .FromS8 => 10 }
+}
+
+/// a + b = b + a and a × b = b × a hold for every pair of numbers. For two NaNs the card may keep
+/// either one, and this takes them as equal.
+pub fn float(mut p: Pool, f: Fp, args: Vec<u64>) -> u64 {
+    // Nobody looks at the other bytes.
+    if f == .FromS8 {
+        let low = field(mut p, args[0], 0, 8)
+        return keep_fp(mut p, fp_number(f), [low])
+    }
+    keep_fp(mut p, fp_number(f), args)
+}
+
+priv fn keep_fp(mut p: Pool, f: u64, args: Vec<u64>) -> u64 {
+    let xs = args.clone()
+    if xs.len() >= 2 && xs[0] > xs[1] { xs.swap(0, 1) }
+    keep(mut p, .Fp, [f], xs)
+}
+
+/// Whether the term means something else after this block has been entered again.
+pub fn rests_on(p: Pool, t: u64, block: u64) -> bool { p.since[t].contains(block) }
+
+// Everything that is taken as it is
+
+pub fn unknown(mut p: Pool, block: u64, name: u64) -> u64 { keep(mut p, .Unknown, [block, name], []) }
+
+pub fn special(mut p: Pool, which: u64) -> u64 { keep(mut p, .Special, [which], []) }
+
+pub fn bank(mut p: Pool, number: u64, offset: u64) -> u64 { keep(mut p, .Bank, [number, offset], []) }
+
+pub fn bank_long(mut p: Pool, number: u64, offset: u64) -> u64 {
+    let atom = keep(mut p, .BankLong, [number, offset], [])
+    keep(mut p, .Long, [0, 1], [atom])
+}
+
+pub fn load(mut p: Pool, address: u64) -> u64 { keep(mut p, .Load, [], [address]) }
+
+pub fn load_byte(mut p: Pool, address: u64) -> u64 { keep(mut p, .LoadByte, [], [address]) }
+
+pub fn load_half(mut p: Pool, address: u64) -> u64 { keep(mut p, .LoadHalf, [], [address]) }
+
+pub fn data_long(mut p: Pool, which: u64) -> u64 {
+    let atom = keep(mut p, .DataLong, [which], [])
+    keep(mut p, .Long, [0, 1], [atom])
+}
+
+/// Two loads of one address are two terms, even with nothing between them, since another lane can store there.
+pub fn seen(mut p: Pool, block: u64, how: Vec<u64>, address: u64) -> u64 {
+    let nums: Vec<u64> = [block]
+    for x in how { nums.push(x) }
+    keep(mut p, .Seen, nums, [address])
+}
+
+pub fn lookup(mut p: Pool, value: u64, index: u64) -> u64 { keep(mut p, .Lookup, [], [value, index]) }
+
+pub fn above(mut p: Pool, value: u64, by: u64) -> u64 { keep(mut p, .Above, [by], [value]) }
+
+pub fn other(mut p: Pool, block: u64, at: u64) -> u64 { keep(mut p, .Other, [block, at], []) }

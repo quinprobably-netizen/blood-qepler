@@ -1,0 +1,449 @@
+namespace submission
+
+// The simulated card reads nothing but bytes. Take some away and see.
+
+/// Everything up to the doorbell, for one submission.
+priv fn armed(card: Card, r: Request) -> (Rehearsal, Ticket) fails { Denied } {
+    let all = Rehearsal.new(card)
+    let owner = all.attach(0, 1)?
+    let t = all.admit(owner, r)?
+    all.fill(t, 7)?
+    all.arm(t)?
+    (all, t)
+}
+
+/// Replace the commands behind the host's back, then ring.
+priv fn ring_with(mut r: Rehearsal, t: Ticket, words: Vec<u32>) fails { Denied } {
+    let bell = r.host.launch(t)?
+    let b = std.bytes.Bytes.new()
+    for w in words { b.push_u32_le(w) }
+    r.memory.write(r.host.plan_of(t)?.blocks.commands.backing, 0, b.view_of())
+    r.deliver(Doorbell { words: words.len(), ..bell })
+    r.host.rang(t, .Accepted)?
+}
+
+/// The commands without those from word `from` up to `to`.
+priv fn without(words: Vec<u32>, from: u64, to: u64) -> Vec<u32> { [words[i] for i in 0..words.len() if i < from || i >= to] }
+
+/// The front end first, then the kernel, then the front end again. Whatever the kernel wrote is still on its way.
+priv fn rush(mut r: Rehearsal, e: u64) {
+    while r.engines[e].advance(mut r.memory, r.card, r.known) {}
+    while r.engines[e].compute(r.memory, r.card) {}
+    while r.engines[e].advance(mut r.memory, r.card, r.known) {}
+}
+
+test "rehearsal output" {
+    for kernel in NAMES {
+        for lanes in [1u64, 2, 257] {
+            let request = wanted(kernel, lanes)
+            let want = expected(kernel, request)
+            let (r, t) = armed(Card {}, request)?
+            r.ring(t)?
+            r.settle()
+            assert r.poll(t)?
+            let out = r.publish(t)?
+            assert out.bytes == want && out.ticket == t
+            r.release(t)?
+            assert quiet(r.engines[0]) && r.host.phase(t)? == .Released
+        }
+    }
+}
+
+// The engine is idle, the kernel is over, and the CPU has learned nothing and may read nothing.
+test "idle engine is no completion" {
+    let (r, t) = armed(Card {}, wanted("dequant", 257))?
+    r.ring(t)?
+    // Everything up to the launch. Then the wait holds the front end until both halves are done.
+    while r.engines[0].advance(mut r.memory, r.card, r.known) {}
+    assert r.engines[0].end - r.engines[0].at == 32 && r.engines[0].work.is_some()
+    assert r.engines[0].compute(r.memory, r.card)
+    assert !r.engines[0].advance(mut r.memory, r.card, r.known)
+    assert r.engines[0].compute(r.memory, r.card)
+    assert r.engines[0].advance(mut r.memory, r.card, r.known)
+    assert r.engines[0].end - r.engines[0].at == 24 && r.engines[0].work.is_none()
+
+    assert !r.poll(t)?
+    assert (try r.publish(t)) is .Err(Denied.TooEarly(Phase.InFlight))
+    assert (try r.release(t)) is .Err(Denied.TooEarly(Phase.InFlight))
+    // And it would have been wrong: the output is still on its way.
+    assert r.memory.read(r.host.plan_of(t)?.blocks.out, 4) == [0xa5, 0xa5, 0xa5, 0xa5]
+    r.settle()
+    assert r.poll(t)?
+}
+
+/// Rings with other commands and lets the card finish. True if the fence arrives, and whether the output is right.
+priv fn outcome(card: Card, words: Vec<u32>) -> (bool, bool) fails { Denied } {
+    let request = wanted("dequant", 257)
+    let want = expected("dequant", request)
+    let (r, t) = armed(card, request)?
+    ring_with(mut r, t, words)?
+    // The front end first, as far as it gets. Then the kernel, then late writes.
+    while r.engines[0].advance(mut r.memory, r.card, r.known) {}
+    if !r.poll(t)? {
+        r.settle()
+        if !r.poll(t)? { return (false, false) }
+    }
+    (true, r.publish(t)?.bytes == want)
+}
+
+test "wait and fence need each other" {
+    let words = words_of(plan(FIRST, 1, wanted("dequant", 257))?)
+    assert outcome(Card {}, words)? == (true, true)
+    // Without the fence nobody ever hears of the end.
+    assert outcome(Card {}, without(words, 96, 102))? == (false, false)
+    // The fence waits by itself, so the wait in front of it can go. So can the fence's own, but not both.
+    let hasty = words.clone()
+    hasty[100] |= 1 << 20
+    assert outcome(Card {}, without(words, 94, 96))? == (true, true)
+    assert outcome(Card {}, hasty)? == (true, true)
+    assert outcome(Card {}, without(hasty, 94, 96))? == (true, false)
+    // The same release with its value in the header waits as well.
+    let packed = without(words, 94, 102)
+    for w in [0x20030004u32, 0xe2, 0x40, 1, 0x80020007] { packed.push(w) }
+    assert outcome(Card {}, packed)? == (true, true)
+    // The fence says that the card came past, not that a kernel ran.
+    assert outcome(Card {}, without(words, 92, 94))? == (true, false)
+}
+
+// Every setup command but two is needed for the first launch, and a missing one shows as a fence that never
+// comes. So does a missing descriptor address, the first of the six launch words.
+test "setup commands" {
+    let words = words_of(plan(FIRST, 1, wanted("dequant", 257))?)
+    let at: u64 = 0
+    let commands: u64 = 0
+    while at < 92 {
+        let form = words[at] >> 29
+        let next = at + 1 + (if form == IMMEDIATE { 0 } else { (words[at] >> 16 & 0x1fff).to_u64() })
+        let method = (words[at] & 0x1fff).to_u64() * 4
+        // Caches start out empty, and nothing runs yet that could be waited for.
+        let spare = method == 0x1698 || method == 0x110
+        assert outcome(Card {}, without(words, at, next))? == (spare, spare)
+        at = next
+        commands += 1
+    }
+    assert at == 92 && commands == 12
+}
+
+// Each of these blocks missing from what is resident stops the card before the fence, or shows as a fault.
+test "resident blocks" {
+    for (role, _) in wanted("dequant", 2).blocks.all() {
+        let (r, t) = armed(Card {}, wanted("dequant", 2))?
+        r.memory.unmap(t.owner, r.host.plan_of(t)?.blocks.of(role))
+        r.ring(t)?
+        r.settle()
+        if role is .Q | .X | .Out {
+            assert r.poll(t)?
+            assert (try r.publish(t)) is .Err(Denied.Faulted)
+            assert r.host.phase(t)? == .Quarantined(.Faulted)
+        } else {
+            assert r.engines[0].front is .Hung(_)
+            assert !r.poll(t)?
+        }
+    }
+}
+
+// What the card has to write must be mapped for writing.
+test "blocks for reading only" {
+    for role in [Role.Out, .Stack, .Fence] {
+        let (r, t) = armed(Card {}, wanted("dequant", 2))?
+        let b = r.host.plan_of(t)?.blocks.of(role)
+        r.memory.unmap(t.owner, b)
+        r.memory.map(t.owner, b, false)
+        r.ring(t)?
+        r.settle()
+        if role is .Out {
+            assert r.poll(t)? && r.engines[0].fault == .Some(.NotMapped(b.at))
+        } else {
+            assert !r.poll(t)? && r.engines[0].front == .Hung(.NotMapped(b.at))
+        }
+    }
+}
+
+// All 16 bytes of the release. The CPU looks at the number alone, whatever stands behind it.
+test "bytes of the fence" {
+    for (bits, rest) in [(0u32, 0x5cu8), (1 << 24, 0xa5)] {
+        let (r, t) = armed(Card {}, wanted("dequant", 2))?
+        let words = words_of(r.host.plan_of(t)?)
+        words[100] |= bits
+        ring_with(mut r, t, words)?
+        r.settle()
+        let fence = r.host.plan_of(t)?.blocks.fence
+        let want: Vec<u8> = [if i == 0 { 1 } else if i < 4 { 0 } else { rest } for i in 0..16]
+        assert r.memory.read(fence, 16) == want && r.poll(t)?
+    }
+}
+
+// Compute methods go to subchannel 1 and the channel's own to 0. The model knows no other way, and neither do its sources.
+test "subchannels" {
+    let words = words_of(plan(FIRST, 1, wanted("dequant", 2))?)
+    for i in [0u64, 88, 90, 92, 94, 96] {
+        let odd = words.clone()
+        odd[i] ^= 1 << 13
+        assert outcome(Card {}, odd)? == (false, false)
+    }
+}
+
+test "fault behind a fence" {
+    let (r, t) = armed(Card { trap: true }, wanted("offset", 257))?
+    r.ring(t)?
+    r.settle()
+    assert r.poll(t)?
+    assert (try r.publish(t)) is .Err(Denied.Faulted)
+    assert (try r.publish(t)) is .Err(Denied.TooEarly(Phase.Quarantined(Why.Faulted)))
+    assert (try r.release(t)) is .Err(Denied.TooEarly(Phase.Quarantined(Why.Faulted)))
+}
+
+test "more units than planned" {
+    let (r, t) = armed(Card { units: 15 }, wanted("dequant", 2))?
+    r.ring(t)?
+    r.settle()
+    assert r.engines[0].front == .Hung(.NotMapped(0xde00020000)) && !r.poll(t)?
+}
+
+// The same addresses again, with other code at the entry, another scale and other inputs.
+test "reuse and caches" {
+    let first = wanted("dequant", 33)
+    let second = first.clone()
+    let other = wanted("unsigned_offset", 33)
+    for i in 0..192 { second.code[second.entry + i] = other.code[other.entry + i] }
+    second.scale = -3.0
+    for i in 0..33 { second.q[i] = (255 - i).to_u8() }
+    second.x.reverse()
+    let want = expected("unsigned_offset", second)
+    for right in [true, false] {
+        let (r, t) = armed(Card {}, first)?
+        r.ring(t)?
+        r.settle()
+        assert r.poll(t)?
+        let _ = r.publish(t)?
+        assert (try r.admit(t.owner, second)) is .Err(Denied.Held(Role.Code))
+        r.release(t)?
+
+        let u = r.admit(t.owner, second)?
+        r.fill(u, 7)?
+        r.arm(u)?
+        let words = words_of(r.host.plan_of(u)?)
+        assert words[88] == 0x200125a6
+        // Mesa's own setup flushes only constants. Here that runs the old kernel.
+        if !right { words[89] = FLUSH_CB }
+        ring_with(mut r, u, words)?
+        r.settle()
+        assert r.poll(u)?
+        assert (r.publish(u)?.bytes == want) == right
+    }
+}
+
+// The bytes behind the kernel have to be mapped too, though nothing runs there.
+test "bytes behind the code" {
+    let request = wanted("dequant", 33)
+    let code = request.blocks.code
+    for tail in [0u64, 255, 256] {
+        let (r, t) = armed(Card {}, request)?
+        r.memory.unmap(t.owner, code)
+        r.memory.map(t.owner, Block { bytes: request.entry + 192 + tail, ..code }, false)
+        r.ring(t)?
+        r.settle()
+        assert r.poll(t)? == (tail == 256)
+        if tail < 256 { assert r.engines[0].front == .Hung(.NotMapped(code.at + request.entry)) }
+    }
+}
+
+// Every pair of sizes, so also larger and smaller than before, in the same allocations at the same addresses.
+test "sizes after reuse" {
+    let sizes: Vec<u64> = [1, 33, 2, 257, 1, 257]
+    let r = Rehearsal.new(Card {})
+    let owner = r.attach(0, 1)?
+    for i in 0..sizes.len() {
+        let kernel = NAMES[i % 4]
+        let request = wanted(kernel, sizes[i])
+        let t = completed(mut r, owner, request)?
+        assert r.publish(t)?.bytes == expected(kernel, request)
+        r.release(t)?
+    }
+}
+
+// Every allocation takes over the role of every other one, the stack's on the card too.
+test "roles after reuse" {
+    let first = wanted("dequant", 2)
+    for shift in 1u64..9 {
+        let r = Rehearsal.new(Card {})
+        let owner = r.attach(0, 1)?
+        let t = completed(mut r, owner, first)?
+        let _ = r.publish(t)?
+        r.release(t)?
+        let second = wanted("unsigned_offset", 33)
+        for (role, b) in second.blocks.all() {
+            second.blocks = with_block(second.blocks, role, Block { backing: (b.backing - 1 + shift) % 9 + 1, ..b })
+        }
+        let u = completed(mut r, owner, second)?
+        assert r.publish(u)?.bytes == expected("unsigned_offset", second)
+    }
+}
+
+test "memory keeps its bytes" {
+    let m = Memory.new()
+    let b = wanted("dequant", 2).blocks.q
+    m.back(b)
+    m.write(b.backing, 0, [1, 2])
+    // Larger, on the card, back again and smaller. What was there is still there.
+    m.back(Block { bytes: 4, ..b })
+    assert m.read(b, 4) == [1, 2, 0xa5, 0xa5]
+    m.back(Block { bytes: 100, place: .Video, ..b })
+    m.back(Block { bytes: 1, ..b })
+    assert m.read(b, 4) == [1, 2, 0xa5, 0xa5]
+}
+
+// The fence arrives, and the output is still on its way. This is the one thing the host cannot notice, so it goes all the way
+// to the end: wrong bytes get published, the memory is released, and the old output lands in the next submission's input
+// after that was read back and armed.
+test "late output" {
+    let first = wanted("dequant", 2)
+    let second = apart(wanted("unsigned_offset", 2), 1)
+    second.blocks.q = Block { backing: first.blocks.out.backing, ..second.blocks.q }
+    for ordered in [true, false] {
+        let r = Rehearsal.new(Card { ordered })
+        let owner = r.attach(0, 1)?
+        let t = launched(mut r, owner, first)?
+        rush(mut r, 0)
+        assert r.engines[0].front == .Idle && r.engines[0].pending.len() == (if ordered { 0u64 } else { 2 })
+        assert r.poll(t)?
+        assert r.publish(t)?.bytes == (if ordered { expected("dequant", first) } else { [0xa5 for _ in 0..8] })
+        r.release(t)?
+
+        let u = r.admit(owner, second)?
+        r.fill(u, 7)?
+        r.arm(u)?
+        while r.engines[0].settle(mut r.memory) {}
+        assert (r.memory.read(second.blocks.q, 2) == second.q) == ordered
+        r.ring(u)?
+        r.settle()
+        assert r.poll(u)?
+        assert (r.publish(u)?.bytes == expected("unsigned_offset", second)) == ordered
+    }
+}
+
+// The next kernel starts in the middle of what the card read ahead for the one before.
+test "code at another entry" {
+    let first = wanted("dequant", 33)
+    let second = first.clone()
+    let other = wanted("unsigned_offset", 33)
+    second.entry = 0x100
+    for i in 0..192 { second.code[0x100 + i] = other.code[other.entry + i] }
+    for right in [true, false] {
+        let r = Rehearsal.new(Card {})
+        let owner = r.attach(0, 1)?
+        let t = completed(mut r, owner, first)?
+        let _ = r.publish(t)?
+        r.release(t)?
+        let u = r.admit(owner, second)?
+        r.fill(u, 7)?
+        r.arm(u)?
+        let words = words_of(r.host.plan_of(u)?)
+        if !right { words[89] = 0x1000 }
+        ring_with(mut r, u, words)?
+        r.settle()
+        assert r.poll(u)? == right
+        if right { assert r.publish(u)?.bytes == expected("unsigned_offset", second) } else { assert r.engines[0].front == .Hung(.Code) }
+    }
+}
+
+// A card that ignores the three bits in the descriptor has only the flush command. Then both parts of ours count,
+// and new inputs at old addresses need a third part that neither Mesa nor we send.
+test "flush without the descriptor" {
+    for (flush, code, scale, inputs) in [(0x1001u32, true, true, false), (0x1000, false, true, false), (0x1, true, false, false), (0x1011, true, true, true)] {
+        for change in 0u64..3 {
+            let first = wanted("dequant", 33)
+            let second = first.clone()
+            let kernel = if change == 0 { "unsigned_offset" } else { "dequant" }
+            let from = wanted(kernel, 33)
+            for i in 0..192 { second.code[second.entry + i] = from.code[from.entry + i] }
+            if change == 1 { second.scale = -3.0 }
+            if change == 2 { second.q.reverse() }
+            let r = Rehearsal.new(Card { obeys_descriptor: false })
+            let owner = r.attach(0, 1)?
+            let t = completed(mut r, owner, first)?
+            let _ = r.publish(t)?
+            r.release(t)?
+            let u = r.admit(owner, second)?
+            r.fill(u, 7)?
+            r.arm(u)?
+            let words = words_of(r.host.plan_of(u)?)
+            if words[89] != flush { words[89] = flush }
+            ring_with(mut r, u, words)?
+            r.settle()
+            assert r.poll(u)?
+            assert (r.publish(u)?.bytes == expected(kernel, second)) == (if change == 0 { code } else if change == 1 { scale } else { inputs })
+        }
+    }
+}
+
+priv fn fill_with(mut m: Memory, byte: u8) {
+    let b: Vec<u8> = [byte for _ in 0..300]
+    m.write(1, 0, b.view_of())
+}
+
+test "cached bytes stay" {
+    let m = Memory.new()
+    // 16 bytes before the end of a line.
+    let b = Block { at: 0x7000000070, bytes: 300, backing: 1, place: .System }
+    m.back(b)
+    m.map(FIRST, b, false)
+    let e = Engine.new(FIRST)
+    fill_with(mut m, 1)
+    // One byte brings in the line, from where the block begins.
+    assert cached(mut e, m, .Data, b.at + 3, 1)? == [1]
+    fill_with(mut m, 2)
+    let mixed = cached(mut e, m, .Data, b.at, 300)?
+    assert mixed == [if i < 16 { 1u8 } else { 2 } for i in 0u64..300]
+    // Each cache has its own bytes.
+    assert cached(mut e, m, .Constant, b.at, 300)? == [2 for _ in 0..300]
+    fill_with(mut m, 3)
+    assert cached(mut e, m, .Data, b.at + 10, 20)? == mixed.view_of()[10..30].to_vec()
+    // What is covered already takes no more room.
+    assert e.lines.len() == 2
+    drop_lines(mut e, .Data)
+    assert cached(mut e, m, .Data, b.at, 300)? == [3 for _ in 0..300] && cached(mut e, m, .Constant, b.at, 1)? == [2]
+    assert (try cached(mut e, m, .Data, b.at, 301)) is .Err(Hang.NotMapped(_)) && (try cached(mut e, m, .Data, b.at - 1, 1)) is .Err(Hang.NotMapped(_))
+}
+
+// Numbers nobody would send. They have to stop the card, not this program.
+test "absurd addresses" {
+    let words = words_of(plan(FIRST, 1, wanted("dequant", 2))?)
+    for i in [3u64, 6, 7, 10, 11, 18, 97] {
+        for value in [0xffffffffu32, 0x100] {
+            let w = words.clone()
+            w[i] = value
+            assert !passes(Card {}, w)?
+        }
+    }
+    // The three pointers in the bank.
+    for at in [0x140u64, 0x150, 0x158] {
+        let (r, t) = armed(Card {}, wanted("dequant", 2))?
+        r.memory.write(r.host.plan_of(t)?.blocks.bank.backing, at, [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+        r.ring(t)?
+        r.settle()
+        assert r.poll(t)? && r.engines[0].fault == .Some(.NotMapped(std.u64.MAX))
+        assert (try r.publish(t)) is .Err(Denied.Faulted)
+    }
+}
+
+test "trap with one lane" {
+    let (r, t) = armed(Card { trap: true }, wanted("dequant", 1))?
+    r.ring(t)?
+    r.settle()
+    assert r.engines[0].fault == .Some(.Trap) && r.poll(t)?
+    assert (try r.publish(t)) is .Err(Denied.Faulted)
+}
+
+// The fence arrived, but the card stopped at a command behind it.
+test "stopped behind the fence" {
+    let (r, t) = armed(Card {}, wanted("dequant", 2))?
+    let words = words_of(r.host.plan_of(t)?)
+    // Backed for 102 words, so one more would not fit. Drop the flush and its data, add one word of nonsense.
+    let odd = without(words, 88, 90)
+    odd.push(0xffffffff)
+    ring_with(mut r, t, odd)?
+    r.settle()
+    assert r.poll(t)? && r.engines[0].front is .Hung(_)
+    assert (try r.publish(t)) is .Err(Denied.Faulted)
+}

@@ -1,0 +1,19 @@
+namespace q8worker
+
+// Another package with nothing but the public names. steps.sh adds this file to q8worker for one of its last checks,
+// which has to refuse every function here but `allowed`.
+
+priv const HALF: q8.Slice = q8.Slice { count: 8, from: 0, fours: 512 }
+
+priv fn allowed(whole: [u8]) -> Vec<u8> needs { cuda.Api, q8bind.Api } fails { q8bind.Fault } {
+    provide { q8bind.Partner.Absent } { q8bind.run(0, HALF, whole)? }
+}
+
+// A launch that nobody admitted.
+priv fn launch_directly() -> i32 needs { q8bind.Api } { q8bind.Api.launch_q8(1, 1, 1, 1, 256, 1, 1, 16, 16) }
+
+// A half whose caller never says where the other one is.
+priv fn launch_alone(whole: [u8]) -> Vec<u8> needs { cuda.Api, q8bind.Api } fails { q8bind.Fault } { q8bind.run(0, HALF, whole)? }
+
+// A fault that nobody looks at.
+priv fn forget_the_fault(whole: [u8]) -> Vec<u8> needs { cuda.Api, q8bind.Api, q8bind.Partner } { q8bind.run(0, HALF, whole)? }

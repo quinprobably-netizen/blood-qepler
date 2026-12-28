@@ -1,0 +1,318 @@
+/// One die's share of a request: what it holds, and how it gives that back.
+namespace dual
+
+@derive(Copy, Eq, Show)
+pub enum Step { Traits, Open, Load, Alloc, Write, Launch, Wait, Read, Free, Unload, Close }
+
+@derive(Copy)
+pub struct Fault {
+    pub die: u32
+    pub step: Step
+    pub cause: Cause
+}
+
+/// Only `Driver` carries a number. A driver may answer any `i32`, so none is free to mean something of ours.
+@derive(Copy, Eq, Show)
+pub enum Cause {
+    /// The driver refused, with this code.
+    Driver(i32)
+    /// The deadline had passed when this step was due. At `Wait`, the kernel was still running then.
+    Late
+    /// A buffer did not come back as it was sent. At `Write`, that was so before any kernel started.
+    Damaged
+    /// The buffer or handle does not belong to this side.
+    NotOwned
+    /// The driver returned an address that no buffer of ours can have.
+    BadAddress
+    /// The driver returned a null, or a handle this request already holds.
+    BadHandle
+    /// The die is not a K80's, or too small for the request.
+    Unfit
+    /// The caller asked to stop.
+    Stopped
+    /// Part of the output was never written, or never read back.
+    Unwritten
+    /// Not given back, since the kernel may still be using it. Only the end of the process returns it.
+    Withheld
+}
+
+/// Bytes of known pattern on each side of every buffer. A multiple of 16 keeps float4 loads aligned.
+priv const GUARD: u64 = 256
+
+/// One allocation, guards included, and who made it.
+@derive(Copy, Eq)
+priv struct Span {
+    die: u32
+    serial: u64
+    base: u64
+    bytes: u64
+}
+
+/// What a kernel may be doing to this side's buffers. Nothing can stop one, short of ending the process.
+@derive(Copy, Eq)
+priv enum Activity {
+    /// None was launched, or the context has been idle since.
+    Idle
+    /// One was handed to the driver. Whatever that answered, it may run.
+    MayRun
+    /// The driver could not say whether it ended. Nobody will ever know.
+    Unknown
+}
+
+priv struct Side {
+    die: u32
+    serial: u64
+    /// On the clock of `Watch`. Nothing is started and no result is taken from then on.
+    until: u64
+    context: Option<Context> = .None
+    module: Option<Module> = .None
+    spans: Vec<Span> = []
+    kernel: Activity = Activity.Idle
+    out: Vec<u8> = []
+}
+
+priv fn side_new(die: u32, serial: u64, until: u64) -> Side { Side { die, serial, until } }
+
+/// Every handle the request was given, on both dies.
+priv struct Held {
+    contexts: Vec<Context> = []
+    modules: Vec<Module> = []
+}
+
+/// Lets a buffer be used only by the side that allocated it, and only while it holds it. Two dies can hand
+/// out equal addresses, so a driver may accept a foreign one and touch the wrong memory.
+priv fn own(side: Side, span: Span) -> Place fails { Fault } {
+    if !side.spans.contains(span) { fail Fault { die: side.die, step: .Alloc, cause: .NotOwned } }
+    here(side)?
+}
+
+/// Where this side's calls go. There is no such place before `acquire` or after `release`.
+priv fn here(side: Side) -> Place fails { Fault } {
+    let .Some(context) = side.context else { fail Fault { die: side.die, step: .Open, cause: .NotOwned } }
+    Place { die: side.die, context }
+}
+
+/// Comes last before every call that would take or start something. Giving back never asks. A stop counts
+/// before the deadline, since only that can leave the pair usable.
+priv fn may(side: Side, step: Step) needs { Watch } fails { Fault } {
+    unless_stopped(side, step)?
+    in_time(side, step)?
+}
+
+priv fn unless_stopped(side: Side, step: Step) needs { Watch } fails { Fault } {
+    if Watch.stop() { fail Fault { die: side.die, step, cause: .Stopped } }
+}
+
+priv fn in_time(side: Side, step: Step) needs { Watch } fails { Fault } {
+    if Watch.now() >= side.until { fail Fault { die: side.die, step, cause: .Late } }
+}
+
+/// Asks a die what it is, before it holds anything.
+priv fn inspect(side: Side, piece: Piece) -> Traits needs { Driver, Watch } fails { Fault } {
+    let die = side.die
+    may(side, .Traits)?
+    let traits = Driver.traits(die) catch { Refused { code } => fail Fault { die, step: .Traits, cause: .Driver(code) } }
+    let fits = piece.block <= traits.max_block && piece.grid <= traits.max_grid
+    if traits.major != 3 || traits.minor != 7 || !fits { fail Fault { die, step: .Traits, cause: .Unfit } }
+    traits
+}
+
+/// A null or repeated handle is neither used nor given back. There is nothing behind a null, and the die that
+/// already holds the repeated one gives it back.
+priv fn acquire(mut side: Side, piece: Piece, mut held: Held) needs { Driver, Watch } fails { Fault } {
+    let die = side.die
+    may(side, .Open)?
+    let context = Driver.open(die) catch { Refused { code } => fail Fault { die, step: .Open, cause: .Driver(code) } }
+    if context.id == 0 || held.contexts.contains(context) { fail Fault { die, step: .Open, cause: .BadHandle } }
+    held.contexts.push(context)
+    side.context = .Some(context)
+    let at = Place { die, context }
+    may(side, .Load)?
+    let module = Driver.load(at, piece.kernel) catch { Refused { code } => fail Fault { die, step: .Load, cause: .Driver(code) } }
+    if module.id == 0 || held.modules.contains(module) { fail Fault { die, step: .Load, cause: .BadHandle } }
+    held.modules.push(module)
+    side.module = .Some(module)
+    for i in 0..piece.inputs.len() + 1 {
+        let output = i == piece.inputs.len()
+        let filled = if output { framed(side, i, blank(side, piece)) } else { framed(side, i, piece.inputs[i]) }
+        let bytes = filled.len()
+        may(side, .Alloc)?
+        let base = Driver.alloc(at, bytes) catch { Refused { code } => fail Fault { die, step: .Alloc, cause: .Driver(code) } }
+        // Only a range of its own is held, and so freed. A null, a range past the end of memory or one that
+        // runs into a buffer we hold is not, since that could free the other buffer twice. `close` takes it.
+        let own_range = base != 0 && bytes <= std.u64.MAX - base && !side.spans.any({ s => base < s.base + s.bytes && s.base < base + bytes })
+        let span = Span { die, serial: side.serial, base, bytes }
+        if own_range { side.spans.push(span) }
+        if !own_range || base % 16 != 0 { fail Fault { die, step: .Alloc, cause: .BadAddress } }
+        may(side, .Write)?
+        Driver.write(at, base, filled) catch { Refused { code } => fail Fault { die, step: .Write, cause: .Driver(code) } }
+        if !output { continue }
+        // Where the write did not arrive, the output of an earlier request may lie, and `gap` would take it
+        // for this one's. A bad input needs no such look, because `collect` compares it.
+        let back = flipped(filled)
+        fetch(side, span, mut back)?
+        if back != filled { fail Fault { die, step: .Write, cause: .Damaged } }
+    }
+}
+
+/// The pattern before (`end` 0) or after (`end` 1) a buffer. It spells out the request, the die, the buffer and
+/// the end, 16 bytes at a time under a mask that shows a shift. So no two guards of a pair are ever alike, and
+/// one that was copied over another, or left by any earlier request, shows.
+priv fn guard(side: Side, buffer: u64, end: u64) -> Vec<u8> {
+    let name: Vec<u8> = []
+    name.push_u64_le(side.serial)
+    name.push_u32_le(side.die)
+    name.push_u32_le((2 * buffer + end).to_u32())
+    [name[i % 16] ^ (13 * i % 251).to_u8() for i in 0..GUARD]
+}
+
+/// What an output holds until the kernel writes it, and what no word of a right answer can be. FP32
+/// operations never return a signalling NaN. Swap may return any word, so each one waits for its own opposite:
+/// the word it should get, with some bits of every byte flipped.
+priv fn blank(side: Side, piece: Piece) -> Vec<u8> {
+    let start = side.serial % 0x100000 + 0x100000 * side.die.to_u64()
+    let v: Vec<u8> = Vec.with_capacity(piece.out_bytes)
+    for i in 0..piece.out_bytes / 4 {
+        v.push_u32_le(if piece.kernel is .Swap {
+            std.bytes.load_u32_le(piece.inputs[0], 4 * (i ^ 33)) ^ 0xa5a5a5a5
+        } else {
+            0x7fa00000 + ((40503 * i + start) % 0x200000).to_u32()
+        })
+    }
+    v
+}
+
+/// Whether the kernel left part of `out` as `blank` made it. In a swap every byte tells. In an FP32 word the
+/// upper half does: with that left over, the word is a signalling NaN, whatever the rest holds. A kernel that
+/// writes only the upper half of a word is not noticed. The K80's store instructions write whole words.
+priv fn gap(kernel: Kernel, out: Vec<u8>, blank: Vec<u8>) -> bool {
+    if kernel is .Swap {
+        for i in 0..out.len() { if out[i] == blank[i] { return true } }
+        return false
+    }
+    for i in 0..out.len() / 4 {
+        let w = std.bytes.load_u32_le(out, 4 * i)
+        if w & 0x7fc00000 == 0x7f800000 && w & 0x3fffff != 0 { return true }
+    }
+    false
+}
+
+priv fn framed(side: Side, buffer: u64, data: Vec<u8>) -> Vec<u8> {
+    let all = guard(side, buffer, 0)
+    all.append_copy(data)
+    all.append_copy(guard(side, buffer, 1))
+    all
+}
+
+/// `bytes` with every bit turned over: a host copy in which no byte is right until the driver has read it.
+priv fn flipped(bytes: Vec<u8>) -> Vec<u8> { [b ^ 0xff for b in bytes] }
+
+/// Counts the kernel as running before the driver is asked. A refusal does not say that it never started.
+priv fn start(mut side: Side, piece: Piece, spans: Vec<Span>) needs { Driver, Watch } fails { Fault } {
+    let die = side.die
+    for span in spans { own(side, span)? }
+    let cells: Vec<Cell> = []
+    for arg in piece.args {
+        cells.push(match arg {
+            .Input(i) => Cell.Address(spans[i].base + GUARD)
+            .Output => Cell.Address(spans[spans.len() - 1].base + GUARD)
+            .Word(w) => Cell.Word(w)
+        })
+    }
+    let at = here(side)?
+    let .Some(module) = side.module else { fail Fault { die, step: .Launch, cause: .NotOwned } }
+    may(side, .Launch)?
+    side.kernel = .MayRun
+    Driver.launch(at, Launch { module, grid: piece.grid, block: piece.block, cells }) catch {
+        Refused { code } => fail Fault { die, step: .Launch, cause: .Driver(code) }
+    }
+}
+
+priv fn look(mut side: Side) needs { Driver } fails { Fault } {
+    let die = side.die
+    let at = here(side)?
+    let done = Driver.finished(at) catch {
+        Refused { code } => {
+            side.kernel = .Unknown
+            fail Fault { die, step: .Wait, cause: .Driver(code) }
+        }
+    }
+    if done { side.kernel = .Idle }
+}
+
+priv fn fetch(side: Side, span: Span, mut to: [u8]) needs { Driver, Watch } fails { Fault } {
+    let die = side.die
+    let at = own(side, span)?
+    may(side, .Read)?
+    Driver.read(at, mut to, span.base) catch { Refused { code } => fail Fault { die, step: .Read, cause: .Driver(code) } }
+}
+
+/// Reads every buffer back whole. A result only counts if the kernel wrote all of it, both guards of each buffer
+/// and all inputs are as they were sent, and the deadline has not passed by then. The driver does not say how much
+/// it read, so each host copy starts out wrong in every byte. What an output should be is not known, so that
+/// one is read twice, over opposite copies: a byte left out both times differs between them.
+priv fn collect(mut side: Side, piece: Piece) needs { Driver, Watch } fails { Fault } {
+    let die = side.die
+    for i in 0..piece.inputs.len() {
+        let sent = framed(side, i, piece.inputs[i])
+        let back = flipped(sent)
+        fetch(side, side.spans[i], mut back)?
+        if back != sent { fail Fault { die, step: .Read, cause: .Damaged } }
+    }
+    let last = piece.inputs.len()
+    let empty = blank(side, piece)
+    let again = framed(side, last, empty)
+    let back = flipped(again)
+    fetch(side, side.spans[last], mut back)?
+    let data = back.slice(GUARD, back.len() - GUARD)
+    if back != framed(side, last, data) { fail Fault { die, step: .Read, cause: .Damaged } }
+    fetch(side, side.spans[last], mut again)?
+    if back != again || gap(piece.kernel, data, empty) { fail Fault { die, step: .Read, cause: .Unwritten } }
+    in_time(side, .Read)?
+    side.out = move data
+}
+
+/// After a fault or a stop: waits for every kernel that may still run, on both dies in turn, so that neither
+/// uses up the other's time. Each gets at least one look. One that is still running at the deadline is given up.
+priv fn drain(mut sides: Vec<Side>, mut faults: Vec<Fault>) needs { Driver, Watch } {
+    loop {
+        let late: Vec<u32> = []
+        for i in 0..sides.len() {
+            if sides[i].kernel != .MayRun { continue }
+            look(mut sides[i]) catch { fault => faults.push(fault) }
+            if sides[i].kernel == .MayRun { late.push(sides[i].die) }
+        }
+        if late.is_empty() { return }
+        if Watch.now() >= sides[0].until {
+            for die in late {
+                if !faults.any({ f => f.die == die && f.cause == .Late }) { faults.push(Fault { die, step: .Wait, cause: .Late }) }
+            }
+            return
+        }
+        Watch.pause()
+    }
+}
+
+/// Gives back what this side holds, newest first, each thing once. Later steps still run after a fault.
+/// If the kernel may still run, the die hears nothing more and each thing is listed instead: freeing memory
+/// that is being written to is worse than leaking it, and closing a context is not known to wait.
+priv fn release(mut side: Side, mut faults: Vec<Fault>) needs { Driver } {
+    let die = side.die
+    let .Some(context) = side.context else { return }
+    if side.kernel != .Idle {
+        for _ in side.spans { faults.push(Fault { die, step: .Free, cause: .Withheld }) }
+        if side.module.is_some() { faults.push(Fault { die, step: .Unload, cause: .Withheld }) }
+        faults.push(Fault { die, step: .Close, cause: .Withheld })
+        return
+    }
+    let at = Place { die, context }
+    while (try side.spans.pop()).ok() is .Some(span) {
+        Driver.free(at, span.base) catch { Refused { code } => faults.push(Fault { die, step: .Free, cause: .Driver(code) }) }
+    }
+    if side.module is .Some(module) {
+        Driver.unload(at, module) catch { Refused { code } => faults.push(Fault { die, step: .Unload, cause: .Driver(code) }) }
+    }
+    Driver.close(at) catch { Refused { code } => faults.push(Fault { die, step: .Close, cause: .Driver(code) }) }
+    side.module = .None
+    side.context = .None
+}

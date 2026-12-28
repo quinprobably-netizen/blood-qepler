@@ -1,0 +1,62 @@
+/// The arithmetic of a two-process request. `split` in work.blood, which the dual coordinator uses too, decides where
+/// die 1 begins and which bytes each die gets. This file writes that down for two processes, and puts their
+/// results back together.
+namespace dual
+
+pub struct Unfit { pub why: str }
+
+/// Die 0's half, then die 1's.
+pub fn halves(entry: str, q: Vec<u8>, scale: f32, x: Vec<u8>) -> Vec<wire.Half> fails { Unfit } {
+    let kernel: Kernel = match entry {
+        "dequant" => .Dequant
+        "offset" => .Offset
+        "unsigned_weight" => .UnsignedWeight
+        "unsigned_offset" => .UnsignedOffset
+        _ => fail Unfit { why: "unknown entry" }
+    }
+    let total = q.len()
+    let pieces = split(Job.Pointwise { kernel, q: q.clone(), scale, x: x.clone() }) catch {
+        Error.Invalid { why } => fail Unfit { why }
+        _ => fail Unfit { why: "refused" }
+    }
+    let from: u64 = 0
+    let out: Vec<wire.Half> = []
+    for die in 0..pieces.len() {
+        let piece = pieces[die]
+        let lanes = piece.inputs[0].len()
+        // One block, one thread a lane. The session in the worker launches nothing else, and the images need
+        // nothing else: they read the thread number and four parameters, and no length.
+        if piece.grid != 1 || piece.block != lanes || piece.out_bytes != 4 * lanes { fail Unfit { why: "not one block" } }
+        out.push(wire.Half {
+            die
+            entry: entry.clone()
+            total
+            from
+            lanes
+            scale: scale.to_bits().to_u64()
+            q: std.enc.hex_str(piece.inputs[0])
+            x: std.enc.hex_str(piece.inputs[1])
+        })
+        from += lanes
+    }
+    out
+}
+
+/// The whole result out of both halves, given in die order. Each has to be of this run and exactly its own lanes.
+pub fn join(run: str, plan: Vec<wire.Half>, done: Vec<wire.Done>) -> Vec<u8> fails { Unfit } {
+    if plan.len() != 2 || done.len() != 2 { fail Unfit { why: "expected two halves" } }
+    let out: Vec<u8> = []
+    for die in 0..2 {
+        let half = plan[die]
+        let d = done[die]
+        if d.kind != "DONE" || d.run != run { fail Unfit { why: "a result of another run" } }
+        if half.die != die || d.die != die { fail Unfit { why: "a result of the other die" } }
+        if half.total != plan[0].total || half.from * 4 != out.len() { fail Unfit { why: "the halves do not meet" } }
+        if d.from != half.from || d.lanes != half.lanes { fail Unfit { why: "a result for other lanes" } }
+        let bytes = std.enc.hex_decode_vec(d.out) catch { std.Malformed { .. } => fail Unfit { why: "a result that is not hex" } }
+        if bytes.len() != 4 * half.lanes { fail Unfit { why: "a result of another length" } }
+        out.append_copy(bytes)
+    }
+    if out.len() != 4 * plan[0].total { fail Unfit { why: "the halves do not cover the request" } }
+    out
+}

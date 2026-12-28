@@ -1,0 +1,56 @@
+namespace gpuc
+
+/// out[i] = (f32(q[i]) × scale) op x[i], one block, i = lane.
+pub fn pointwise(input: Elem, add: bool) -> Kernel {
+    Kernel {
+        params: [.Buffer(input), .Scalar, .Buffer(.F32), .Buffer(.F32)],
+        nodes: [
+            .LaneX,
+            .Load { buffer: 0, index: 0 },
+            .ToF32(1),
+            .Scalar(1),
+            .Mul(2, 3),
+            .Load { buffer: 2, index: 0 },
+            if add { .Add(4, 5) } else { .Mul(4, 5) },
+            .Store { buffer: 3, index: 0, value: 6 },
+        ],
+    }
+}
+
+/// out[i] = ((part[i] + part[i + fours]) + part[i + 2 × fours]) + ... for `count` finished Q8 panels of
+/// `fours` vectors of four floats, i = block × 256 + lane. With `guarded`, a lane past the last vector
+/// ends before it touches memory. Without, only a launch of exactly fours / 256 blocks stays inside
+/// the buffers. An offset past 64 bits becomes the largest number, and `check` refuses that.
+pub fn panel_sum(count: u64, fours: u64, guarded: bool) -> Kernel {
+    let nodes: Vec<Node> = [.LaneX, .BlockX, .MulAdd { of: 1, by: 256, plus: 0 }]
+    if guarded { nodes.push(.LeaveFrom { index: 2, limit: fours }) }
+    let first = nodes.len()
+    for k in 0..count { nodes.push(.LoadPlus { buffer: 0, index: 2, plus: k.checked_mul(fours) ?? std.u64.MAX }) }
+    // The order of the two sides is that of the listings. It only decides which NaN comes out.
+    for k in 1..count { nodes.push(if k == 1 { .Add(first, first + 1) } else { .Add(first + k, first + count + k - 2) }) }
+    nodes.push(.Store { buffer: 1, index: 2, value: nodes.len() - 1 })
+    Kernel { params: [.Buffer(.F32x4), .Buffer(.F32x4)], lanes: 256, nodes }
+}
+
+/// out[i] = in[i XOR 33] for blocks of 64 lanes, i = block × 64 + lane. XOR 32 goes through
+/// shared memory and XOR 1 through a shuffle.
+pub fn swap() -> Kernel {
+    Kernel {
+        params: [.Buffer(.U32), .Buffer(.U32)],
+        lanes: 64,
+        shared_words: 64,
+        nodes: [
+            .LaneX,
+            .BlockX,
+            .MulAdd { of: 1, by: 64, plus: 0 },
+            .AsSigned(2),
+            .Load { buffer: 0, index: 3 },
+            .SharedStore { index: 0, value: 4 },
+            .Barrier,
+            .XorImm { of: 0, imm: 32 },
+            .SharedLoad(7),
+            .ShuffleXor1(8),
+            .Store { buffer: 1, index: 3, value: 9 },
+        ],
+    }
+}

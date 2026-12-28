@@ -1,0 +1,45 @@
+namespace swap
+
+/// out[i] = in[i ^ mask] for 32-bit elements, in blocks of 64 lanes. Bit 5 of the mask crosses
+/// between the two warps through shared memory. The low five bits cross lanes with a shuffle.
+pub struct Program {
+    pub symbol: str
+    /// 32 to 63. Without bit 5 the graph has no second shared address and needs another schedule.
+    pub mask: u64
+}
+
+/// The request is outside the checked family. Nothing was emitted.
+@derive(Copy)
+pub struct Unsupported {}
+
+const LANES: u64 = 64
+const TILE_BYTES: u64 = 256
+
+/// 1 to 63 lowercase letters or underscores, the range compared with ptxas. Its own keywords and the name of
+/// the shared variable work as entries there. It rejects "_", and it stores "_param" once where the container
+/// would store it twice.
+priv fn plain_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 63 || name == "_" || name == "_param" { return false }
+    for i in 0..name.len() {
+        let ch = name.byte(i)
+        if ch != '_' && (ch < 'a' || ch > 'z') { return false }
+    }
+    true
+}
+
+/// Write one complete cubin, or fail before producing any bytes.
+pub fn compile(p: Program) -> std.bytes.Bytes fails { Unsupported } {
+    let g = lower(p)?
+    let facts = check_flow(g.view_of(), LANES, TILE_BYTES)?
+    container(Layout {
+        entry: p.symbol.clone(),
+        registers: facts.registers,
+        params: [Param { bytes: 8, pointer: true }, Param { bytes: 8, pointer: true }],
+        shared: .Some(Shared { symbol: "$$__tile__20", bytes: TILE_BYTES }),
+        barriers: facts.barriers,
+        code: assemble(g.view_of())?,
+        exit: facts.exit,
+        block_read: facts.block_read,
+        shuffle: facts.shuffle,
+    })?
+}

@@ -1,0 +1,55 @@
+namespace dispatch
+
+test "command" {
+    // Every write fails here and gives 1, so 2 means nothing tried to write.
+    provide { std.sys.Stdio.Full } {
+        let bad: Vec<Vec<str>> = [
+            [], ["descriptor"], ["descriptor", "dequant"], ["descriptor", "dequant", "257", ""], ["emit", "descriptor", "dequant", "257"],
+            ["Descriptor", "dequant", "257"], ["qmd", "dequant", "257"], ["dequant", "descriptor", "257"], ["descriptor", "swap", "257"],
+            ["read"], ["read", "bank"], ["read", "fields"], ["read", ""], ["read", "descriptor", ""], ["read", "descriptor", "257"],
+        ]
+        for lanes in ["", "0", "1025", "-1", "+1", "01", "1 ", " 1", "0x10", "1.0", "18446744073709551616", "65569"] {
+            for part in ["descriptor", "bank", "methods", "fields"] { bad.push([part.clone(), "dequant", lanes.clone()]) }
+        }
+        for args in bad { assert emit(args.view_of()) == 2 }
+        for part in ["descriptor", "bank", "methods", "fields"] { assert emit([part.clone(), "offset", "1024"]) == 1 }
+    }
+    provide { std.sys.Stdio.Null } {
+        for part in ["descriptor", "bank", "methods", "fields"] { assert emit([part.clone(), "offset", "1"]) == 0 }
+    }
+}
+
+// Captured stdout and fed stdin need the native engine.
+test "command read" {
+    let d = dispatch(fixture("offset", 257)?)?
+    let good = d.descriptor.clone().into_vec()
+    let words = d.methods.clone().into_vec()
+    let bit = good.clone()
+    bit[0] = 1
+    let empty = good.clone()
+    empty[74] = 0
+    empty[75] = 0
+    let both = empty.clone()
+    both[0] = 1
+    // 0x1000000 as the address, then also a wrong first word.
+    let low = words.clone()
+    for i in 0..4 { low[4 + i] = if i == 2 { 1 } else { 0 } }
+    let mixed = low.clone()
+    mixed[0] ^= 1
+    let long = words.clone()
+    long.push(0)
+    for (kind, given, out, why) in [
+        ("descriptor", good.clone(), "lanes 257\nentry 0x180\nbank 0x3456789a00\n", ""), ("methods", words.clone(), "descriptor 0x56789abc00\n", ""),
+        ("descriptor", words.clone(), "", "Refused.WrongLength"), ("methods", good.clone(), "", "Refused.WrongLength"), ("methods", long, "", "Refused.WrongLength"),
+        ("descriptor", d.bank.clone().into_vec(), "", "Refused.WrongLength"), ("descriptor", [], "", "Refused.WrongLength"), ("bank", good.clone(), "", "Refused.Unsupported"),
+        ("descriptor", bit, "", "bit 0 is set, and no field we write covers it"), ("descriptor", empty, "", "Refused.Unsupported"), ("descriptor", both, "", "bit 0 is set, and no field we write covers it"),
+        ("methods", low, "", "Refused.OutOfRange"), ("methods", mixed, "", "bit 0 is not what we would write"),
+    ] {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed(given.view_of())
+            assert emit(["read", kind.clone()]) == (if why.is_empty() { 0 } else { 2 })
+            assert std.sys.Stdio.Capture.stdout_text()? == out
+            assert std.sys.Stdio.Capture.stderr_text()? == (if why.is_empty() { "" } else { "refused: $why\n" })
+        }
+    }
+}

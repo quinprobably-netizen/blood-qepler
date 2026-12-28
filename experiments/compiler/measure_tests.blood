@@ -1,0 +1,492 @@
+namespace gpuc
+
+// Counts, compared with the judge in lanes_tests.blood. A refusal is only useful if the thing
+// refused was really wrong, and an acceptance is only safe if it never was.
+
+/// `missed` is accepted although the result changed. It must stay 0. `strict` is refused
+/// although the judge saw no change.
+@derive(Copy, Eq, std.Show)
+priv struct Tally { tried: u64 = 0, accepted: u64 = 0, caught: u64 = 0, strict: u64 = 0, missed: u64 = 0 }
+
+priv fn count(mut t: Tally, accepted: bool, right: bool) {
+    t.tried += 1
+    if accepted && right { t.accepted += 1 }
+    if accepted && !right { t.missed += 1 }
+    if !accepted && !right { t.caught += 1 }
+    if !accepted && right { t.strict += 1 }
+}
+
+priv fn passes(r: Result<u64, Refused>) -> bool { r is .Ok(_) }
+
+@overflow(wrap)
+priv fn next_random(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state >> 33
+}
+
+/// Every value moved to every register of a 12-register file, everything else left alone.
+priv fn moved_values(which: u64) -> Tally fails { Refused } {
+    let p = as_observed(which)?
+    let t = Tally {}
+    for v in 0..p.regs.len() {
+        if p.code.classes[v] != .Word { continue }
+        for r in 0..12 {
+            if p.regs[v] == r { continue }
+            let regs = p.regs.clone()
+            regs[v] = r
+            let by_range = passes(try { check_allocation(p.code, regs, limits(12))?; 0u64 })
+            let by_replay = passes(try { replay_allocation(p.code, regs, limits(12))?; 0u64 })
+            assert by_range == by_replay
+            // A broken pair cannot be written down. Only the low half would reach the encoder.
+            let whole = p.code.pairs.find_index({ q => regs[q.1] != regs[q.0] + 1 }) is .None
+            let right = whole && passes(try { if computes(words_of(place(p.code, regs)?)?, which) { 0u64 } else { fail Refused { why: .WrongSize } } })
+            count(mut t, by_range, right)
+        }
+    }
+    t
+}
+
+test "measure illegal registers" {
+    assert moved_values(0)? == Tally { tried: 154, accepted: 40, caught: 114 }
+    assert moved_values(4)? == Tally { tried: 165, accepted: 50, caught: 115 }
+}
+
+test "measure checkers agree" {
+    // Random assignments that respect pairs and the stack pointer, so lifetimes decide.
+    let state: u64 = 11
+    let legal: u64 = 0
+    for which in [0u64, 4] {
+        for code in [lower(kernel(which))?, as_observed(which)?.code] {
+            let start = allocate(code, limits(12), 100000)?
+            for _ in 0..400 {
+                let regs = start.clone()
+                for _ in 0..1 + next_random(mut state) % 3 {
+                    let v = next_random(mut state) % regs.len()
+                    if code.classes[v] != .Word || code.pins.contains((v, 1)) { continue }
+                    if code.pairs.find_index({ q => q.0 == v || q.1 == v }) is .Some(at) {
+                        let r = 2 + 2 * (next_random(mut state) % 5)
+                        regs[code.pairs[at].0] = r
+                        regs[code.pairs[at].1] = r + 1
+                    } else {
+                        let r = next_random(mut state) % 11
+                        regs[v] = if r == 0 { 0 } else { r + 1 }
+                    }
+                }
+                let by_range = passes(try { check_allocation(code, regs, limits(12))?; 0u64 })
+                let by_replay = passes(try { replay_allocation(code, regs, limits(12))?; 0u64 })
+                assert by_range == by_replay
+                if by_range {
+                    legal += 1
+                    assert computes(words_of(place(code, regs)?)?, which)
+                }
+            }
+        }
+    }
+    assert legal > 100 && legal < 1500
+}
+
+/// Pin every two values to one register of a large file. Fields are pairs tried, refused as
+/// overlapping, refused because a low half cannot sit in a high half's place, and allowed.
+@derive(Copy, Eq, std.Show)
+priv struct Pinned { tried: u64 = 0, overlap: u64 = 0, parity: u64 = 0, allowed: u64 = 0 }
+
+priv fn shared_pins(which: u64) -> Pinned fails { Refused } {
+    let code = as_observed(which)?.code
+    let all = ranges(code)?
+    let t = Pinned {}
+    for a in 0..all.len() {
+        for b in a + 1..all.len() {
+            if code.classes[a] != .Word || code.classes[b] != .Word || a == code.live_out[0] { continue }
+            let low = code.pairs.find_index({ q => q.0 == a || q.0 == b }) is .Some(_)
+            let high = code.pairs.find_index({ q => q.1 == a || q.1 == b }) is .Some(_)
+            let r: u64 = if high { 21 } else { 20 }
+            let pinned = code.clone()
+            pinned.pins.push((a, r))
+            pinned.pins.push((b, r))
+            let why = refusal(try { allocate(pinned, limits(32), 100000)?.len() })
+            t.tried += 1
+            if low && high {
+                assert why is .Some(.PairBroken { .. })
+                t.parity += 1
+            } else if all[a].overlaps(all[b]) {
+                assert why == .Some(.Overlap { a, b, reg: r })
+                t.overlap += 1
+            } else if why is .None {
+                t.allowed += 1
+            } else {
+                // Two pairs whose other halves overlap.
+                assert why is .Some(.Overlap { reg: 20, .. }) || why is .Some(.Overlap { reg: 21, .. })
+                t.overlap += 1
+            }
+        }
+    }
+    t
+}
+
+test "measure refused conflicts" {
+    assert shared_pins(0)? == Pinned { tried: 78, overlap: 32, parity: 9, allowed: 37 }
+    assert shared_pins(4)? == Pinned { tried: 91, overlap: 41, parity: 4, allowed: 46 }
+}
+
+/// Every exchange of two instructions, then every move of one instruction to another place.
+priv fn changed_orders(which: u64) -> (Tally, Tally) fails { Refused } {
+    let words = listings()[which].words
+    let edges = depends(slots_of(words)?)
+    let n = words.len()
+    let exchanged = Tally {}
+    let moved = Tally {}
+    for i in 0..n {
+        for j in 0..n {
+            if i == j { continue }
+            if i < j {
+                let order = [if k == i { j } else if k == j { i } else { k } for k in 0..n]
+                count(mut exchanged, passes(try { check_order(edges, n, order)?; 0u64 }), computes([words[k] for k in order], which))
+            }
+            let order: Vec<u64> = [k for k in 0..n if k != i]
+            order.insert(j, i) catch { NotFound { .. } => fail Refused { why: .NotAnOrder } }
+            count(mut moved, passes(try { check_order(edges, n, order)?; 0u64 }), computes([words[k] for k in order], which))
+        }
+    }
+    (exchanged, moved)
+}
+
+test "measure unsafe orders" {
+    let (p_exchanged, p_moved) = changed_orders(0)?
+    assert p_exchanged == Tally { tried: 120, accepted: 9, caught: 111 }
+    assert p_moved == Tally { tried: 240, accepted: 42, caught: 198 }
+    let (s_exchanged, s_moved) = changed_orders(4)?
+    assert s_exchanged == Tally { tried: 171, accepted: 14, caught: 157 }
+    assert s_moved == Tally { tried: 342, accepted: 63, caught: 279 }
+}
+
+/// A random order that respects the edges and never sets the flag inside a carry chain. It starts
+/// again if a chain is open and its end waits for another chain.
+priv fn random_legal(edges: Vec<Edge>, chains: Vec<(u64, u64)>, n: u64, mut state: u64) -> Vec<u64> {
+    let done = Vec.filled(n, false)
+    let order: Vec<u64> = []
+    while order.len() < n {
+        let busy = chains.find_index({ c => done[c.0] && !done[c.1] }) is .Some(_)
+        let ready: Vec<u64> = []
+        for i in 0..n {
+            if done[i] || edges.find_index({ e => e.to == i && !done[e.from] }) is .Some(_) { continue }
+            if busy && chains.find_index({ c => c.0 == i }) is .Some(_) { continue }
+            ready.push(i)
+        }
+        if ready.is_empty() {
+            for i in order { done[i] = false }
+            order.clear()
+            continue
+        }
+        let pick = ready[next_random(mut state) % ready.len()]
+        done[pick] = true
+        order.push(pick)
+    }
+    order
+}
+
+test "measure legal orders are safe" {
+    let state: u64 = 29
+    for which in [0u64, 4] {
+        // After allocation, with the reference registers.
+        let words = listings()[which].words
+        let edges = depends(slots_of(words)?)
+        for _ in 0..300 {
+            let order = random_legal(edges, [], words.len(), mut state)
+            check_order(edges, words.len(), order)?
+            assert computes([words[k] for k in order], which)
+        }
+        // Before allocation, then with fresh registers. An order that breaks the carry chain is
+        // refused, and every other one must compute the kernel.
+        let code = lower(kernel(which))?
+        let flow = edges_before(code)
+        let kept: u64 = 0
+        for _ in 0..300 {
+            let order = random_legal(flow, [], words.len(), mut state)
+            let r = refusal(try {
+                let moved = reorder(code, order)?
+                let slots = place(moved, allocate(moved, limits(20), 100000)?)?
+                assert computes(words_of(slots)?, which)
+                0u64
+            })
+            if r is .None { kept += 1 } else { assert r is .Some(.CarryLost { .. }) }
+        }
+        assert kept > 0 && kept < 300
+    }
+}
+
+/// Count orders by trying all of them.
+priv fn try_all(all: Vec<Edge>, chains: Vec<(u64, u64)>, count: u64, mut order: Vec<u64>) -> u64 {
+    if order.len() < count {
+        let n: u64 = 0
+        for i in 0..count {
+            if order.contains(i) { continue }
+            order.push(i)
+            n += try_all(all, chains, count, mut order)
+            order.truncate(order.len() - 1)
+        }
+        return n
+    }
+    if !passes(try { check_order(all, count, order)?; 0u64 }) { return 0 }
+    let holder: Option<u64> = .None
+    for i in order {
+        if chains.find_index({ c => c.1 == i }) is .Some(at) && holder != .Some(chains[at].0) { return 0 }
+        if chains.find_index({ c => c.0 == i }) is .Some(_) { holder = .Some(i) }
+    }
+    1
+}
+
+test "measure order counts" {
+    let state: u64 = 5
+    for _ in 0..12 {
+        let all: Vec<Edge> = []
+        for _ in 0..4 {
+            let to = 1 + next_random(mut state) % 5
+            all.push(Edge { from: next_random(mut state) % to, to, cause: .Memory, on: 0 })
+        }
+        let none: Vec<(u64, u64)> = []
+        assert legal_orders(all, none, 6) == .Some(try_all(all, none, 6, mut []))
+        let chains: Vec<(u64, u64)> = [(0, 2), (3, 5)]
+        for (from, to) in chains { all.push(Edge { from, to, cause: .Data, on: 0 }) }
+        assert legal_orders(all, chains, 6) == .Some(try_all(all, chains, 6, mut []))
+    }
+}
+
+test "built facts match the container" {
+    // Register count, shared bytes, argument bytes and exit offset from the reference cubins.
+    for which in 0..5 {
+        let b = compile(kernel(which))?
+        let r = listings()[which]
+        assert b.section == r.section
+        assert b.registers == r.registers
+        assert b.shared_bytes == (if which == 4 { 256 } else { 0 })
+        assert b.argument_bytes == (if which == 4 { 16 } else { 32 })
+        assert b.exit_at == (if which == 4 { 0xa8 } else { 0x90 })
+    }
+}
+
+/// Is there any assignment at all? Plain search in value order with no memory of dead ends.
+priv fn any_assignment(code: Code, all: Vec<Range>, registers: u64, mut regs: Vec<u64>) -> bool {
+    let v = regs.len()
+    if v == all.len() { return code.pairs.find_index({ p => regs[p.0] % 2 != 0 || regs[p.1] != regs[p.0] + 1 }) is .None }
+    for r in 0..registers {
+        let ok = code.pins.contains((v, r)) || (r != 1 && code.pins.find_index({ p => p.0 == v }) is .None)
+        if !ok { continue }
+        let clash = false
+        for u in 0..v { if regs[u] == r && all[u].overlaps(all[v]) { clash = true } }
+        if clash { continue }
+        regs.push(r)
+        if any_assignment(code, all, registers, mut regs) { return true }
+        regs.truncate(v)
+    }
+    false
+}
+
+test "measure allocator against brute force" {
+    // Small random code with random pairs, high halves written first included.
+    let state: u64 = 77
+    let fits: u64 = 0
+    let ruled_out: u64 = 0
+    let beyond_live: u64 = 0
+    for turn in 0..400 {
+        let code = Code { insts: [Inst { op: .StackTop, d: .Val(0), b: .Bank(0x44) }], classes: [.Word], pairs: [], pins: [(0, 1)], live_out: [0] }
+        for v in 1..9 {
+            code.insts.push(if v < 3 { Inst { op: .LaneX, d: .Val(v) } } else {
+                Inst { op: .MulF32, d: .Val(v), a: .Val(1 + next_random(mut state) % (v - 1)), b: .Val(1 + next_random(mut state) % (v - 1)) }
+            })
+            code.classes.push(.Word)
+        }
+        code.insts.push(Inst { op: .Exit })
+        let left: Vec<u64> = [v for v in 1..9]
+        for _ in 0..1 + next_random(mut state) % 3 {
+            let lo = left.swap_remove(next_random(mut state) % left.len())?
+            let hi = left.swap_remove(next_random(mut state) % left.len())?
+            code.pairs.push((lo, hi))
+        }
+        // Every other code has values fixed to R2 or R3, often against each other.
+        let pinned = turn % 2 == 1
+        if pinned {
+            for _ in 0..3 {
+                let v = 1 + next_random(mut state) % 8
+                if code.pins.find_index({ p => p.0 == v }) is .None { code.pins.push((v, 2 + next_random(mut state) % 2)) }
+            }
+        }
+        let all = ranges(code)?
+        let live = most_live(code)?
+        for n in live..live + 3 {
+            let truth = any_assignment(code, all, n, mut [])
+            let got = refusal(try { allocate(code, limits(n), 100000)?.len() })
+            assert truth == (got is .None) && got != .Some(.SearchLimit)
+            if !truth && !pinned { assert got == .Some(.NoCapacity { registers: n, live }) }
+            if truth { fits += 1 } else { ruled_out += 1 }
+            if !truth && n > live { beyond_live += 1 }
+        }
+    }
+    assert (fits, ruled_out, beyond_live) == (516, 684, 396)
+}
+
+priv fn why_not(code: Code, regs: Vec<u64>, limits: Limits) -> (Option<Why>, Option<Why>) {
+    (refusal(try { check_allocation(code, regs, limits)?; 0u64 }), refusal(try { replay_allocation(code, regs, limits)?; 0u64 }))
+}
+
+test "measure pair and reserved rules" {
+    // A pair moved whole to an odd register, a value in R1 and a pin ignored. Each would read
+    // back its own values, so only the rule itself can refuse it.
+    let p = as_observed(0)?
+    let (lo, hi) = p.code.pairs[0]
+    let odd = p.regs.clone()
+    odd[lo] = 21
+    odd[hi] = 22
+    let broken: Option<Why> = .Some(.PairBroken { low: lo, high: hi })
+    assert why_not(p.code, odd, limits(32)) == (broken, broken)
+    let free = p.code.clone()
+    free.pins = []
+    let taken: Option<Why> = .Some(.Reserved { value: 0, reg: 1 })
+    assert why_not(free, p.regs, limits(32)) == (taken, taken)
+    let away = p.regs.clone()
+    away[0] = 20
+    let ignored: Option<Why> = .Some(.PinIgnored { value: 0, reg: 1 })
+    assert why_not(p.code, away, limits(32)) == (ignored, ignored)
+    let outside: Option<Why> = .Some(.OutOfRange { value: 0, reg: 40 })
+    away[0] = 40
+    assert why_not(p.code, away, limits(32)) == (outside, outside)
+
+    // The search keeps out of reserved registers that nothing holds.
+    let picky = Limits { registers: 16, reserved: [0, 1, 2, 5] }
+    let regs = allocate(p.code, picky, 100000)?
+    for v in 1..regs.len() { assert !picky.reserved.contains(regs[v]) }
+}
+
+test "measure values that leave the code" {
+    // Value 1 is never read, only wanted at the end. Nothing may take its register.
+    let code = Code {
+        insts: [Inst { op: .LaneX, d: .Val(0) }, Inst { op: .BlockX, d: .Val(1) }, Inst { op: .MulF32, d: .Val(2), a: .Val(0), b: .Val(0) }, Inst { op: .Exit }],
+        classes: [.Word, .Word, .Word],
+        pairs: [],
+        pins: [],
+        live_out: [1],
+    }
+    let clash = why_not(code, [0, 3, 3], limits(8))
+    assert clash.0 is .Some(.Overlap { reg: 3, .. }) && clash.1 is .Some(.Overlap { reg: 3, .. })
+    assert why_not(code, [0, 3, 0], limits(8)) == (Option<Why>.None, Option<Why>.None)
+}
+
+priv fn must_stay(a: Slot, b: Slot) -> bool { !depends([a, b]).is_empty() }
+
+test "measure write after write" {
+    // Nobody reads the first result, so only the overwrite orders these two.
+    let a = Slot { op: .LaneX, d: .Reg(5) }
+    let b = Slot { op: .BlockX, d: .Reg(5) }
+    assert depends([a, b]) == [Edge { from: 0, to: 1, cause: .Overwrite, on: 5 }]
+    assert !must_stay(a, Slot { op: .BlockX, d: .Reg(6) })
+    // Two carry producers share the flag even with different registers.
+    let c = Slot { op: .ScaleAddLow, d: .Reg(2), a: .Reg(0), b: .Bank(0x140) }
+    assert depends([c, Slot { d: .Reg(4), ..c }]) == [Edge { from: 0, to: 1, cause: .Overwrite, on: CARRY }]
+}
+
+test "measure memory rules" {
+    // Registers never meet here, so memory alone decides.
+    let load = Slot { op: .Load32, d: .Reg(10), a: .Reg(2) }
+    let store = Slot { op: .Store32, d: .Reg(11), a: .Reg(4) }
+    let shared_load = Slot { op: .SharedLoad32, d: .Reg(12), a: .Reg(6) }
+    let shared_store = Slot { op: .SharedStore32, d: .Reg(13), a: .Reg(7) }
+    let shuffle = Slot { op: .ShuffleXor1, d: .Reg(14), a: .Reg(8) }
+    let barrier = Slot { op: .Barrier }
+    let exit = Slot { op: .Exit }
+    let all = [load, store, shared_load, shared_store, shuffle, barrier, exit]
+    let want: [[bool; 7]; 7] = [
+        [false, true, false, false, false, true, true],
+        [true, true, false, false, false, true, true],
+        [false, false, false, true, false, true, true],
+        [false, false, true, true, false, true, true],
+        [false, false, false, false, false, true, true],
+        [true, true, true, true, true, true, true],
+        [true, true, true, true, true, true, true],
+    ]
+    for i in 0..7 {
+        for j in 0..7 {
+            let a = all[i]
+            let b = all[j]
+            // Two loads into one register would depend on each other for that reason.
+            if i == j && a.d is .Reg(r) && shape(a.op).d == .Def { b.d = .Reg(r + 20) }
+            assert must_stay(a, b) == want[i][j]
+        }
+    }
+}
+
+test "measure field limits" {
+    let load = Slot { op: .Load32, d: .Reg(4), a: .Reg(2) }
+    let _ = encode(load)?
+    let bad: Vec<Slot> = [
+        Slot { a: .Reg(3), ..load },
+        Slot { a: .Reg(254), ..load },
+        Slot { a: .Reg(255), ..load },
+        Slot { a: .Reg(256), ..load },
+        Slot { a: .Bank(0x140), ..load },
+        Slot { a: .Absent, ..load },
+        Slot { b: .Reg(0), ..load },
+        Slot { d: .Reg(255), ..load },
+        Slot { d: .Reg(256), ..load },
+        Slot { op: .StackTop, d: .Reg(1), b: .Bank(0x46) },
+        Slot { op: .StackTop, d: .Reg(1), b: .Bank(0x10000) },
+        Slot { op: .StackTop, d: .Reg(1), b: .Imm(0x44) },
+        Slot { op: .MovImm, d: .Reg(1), b: .Imm(8) },
+        Slot { op: .AddHigh, d: .Reg(3), a: .Reg(2), b: .Bank(0x144) },
+    ]
+    for x in bad { assert refusal(try { encode(x)? }) == .Some(.NoEncoding(x.op)) }
+}
+
+priv fn from_lane(v: u64) -> Inst { Inst { op: .LaneX, d: .Val(v) } }
+
+priv fn product(v: u64, a: u64, b: u64) -> Inst { Inst { op: .MulF32, d: .Val(v), a: .Val(a), b: .Val(b) } }
+
+test "measure two futures in one register" {
+    // Pairs (1, 3) and (2, 4) wait for their high halves while value 6 is already fixed to R3 for
+    // later. Value 9 comes and goes meanwhile. Only one way round leaves room for value 5, and it is not the way tried first.
+    let code = Code {
+        insts: [
+            Inst { op: .StackTop, d: .Val(0), b: .Bank(0x44) }, from_lane(1), from_lane(2), from_lane(9), from_lane(3), from_lane(4),
+            product(5, 3, 3), product(6, 4, 4), product(7, 5, 6), product(8, 1, 2), Inst { op: .Exit },
+        ],
+        classes: Vec.filled(10, .Word),
+        pairs: [(1, 3), (2, 4)],
+        pins: [(0, 1), (6, 3)],
+        live_out: [0],
+    }
+    let regs = allocate(code, Limits { registers: 6, reserved: [0, 1] }, 1000)?
+    assert regs[1] == 4 && regs[2] == 2 && regs[5] == 5
+}
+
+test "measure twins" {
+    // The same element loaded twice. The placed code computes the second address first, so the
+    // recogniser has to undo its first guess for both halves.
+    let code = lower(Kernel {
+        params: [.Buffer(.F32), .Scalar, .Buffer(.F32)],
+        nodes: [.LaneX, .Load { buffer: 0, index: 0 }, .Load { buffer: 0, index: 0 }, .Scalar(1), .Mul(1, 3), .Add(4, 2), .Store { buffer: 2, index: 0, value: 5 }],
+    })?
+    // Stack, lane, stride, first address and load, second address and load, then the rest.
+    let order: Vec<u64> = [0, 1, 2, 6, 7, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14]
+    let moved = reorder(code, order)?
+    let slots = place(moved, allocate(moved, limits(20), 100000)?)?
+    let found = recognise(code, slots)?
+    assert place(found.code, found.regs)? == slots
+}
+
+test "measure shared bounds" {
+    assert refusal(try { compile(Kernel { shared_words: 64, ..swap() })?.registers }) is .None
+    for words in [1u64, 32, 63] {
+        assert refusal(try { compile(Kernel { shared_words: words, ..swap() })?.registers }) == .Some(.OutOfBounds(5))
+    }
+    // The same words with a wider block, or no block at all.
+    assert compile(swap())?.lanes == 64
+    for lanes in [65u64, 1024] { assert refusal(try { check(Kernel { lanes, ..swap() })?.len() }) == .Some(.OutOfBounds(5)) }
+    for lanes in [0u64, 1025] { assert refusal(try { check(Kernel { lanes, ..swap() })?.len() }) == .Some(.WrongSize) }
+    // 33 lanes store below word 33, but lane 0 still reads word 32 and lane 31 reads word 63.
+    assert refusal(try { check(Kernel { lanes: 33, shared_words: 33, ..swap() })?.len() }) == .Some(.OutOfBounds(8))
+    // An index with no known limit is refused, whatever the block holds.
+    let loose: Vec<Node> = [.BlockX, .SharedLoad(0)]
+    assert refusal(try { check(Kernel { params: [], shared_words: 0x40000000, nodes: loose })?.len() }) == .Some(.OutOfBounds(1))
+    let scaled: Vec<Node> = [.LaneX, .MulAdd { of: 0, by: 3, plus: 0 }, .SharedLoad(1)]
+    // Inside, and then nobody has stored there.
+    assert refusal(try { check(Kernel { params: [], lanes: 16, shared_words: 61, nodes: scaled.clone() })?.len() }) == .Some(.Unwritten(2))
+    assert refusal(try { check(Kernel { params: [], lanes: 16, shared_words: 60, nodes: scaled })?.len() }) == .Some(.OutOfBounds(2))
+}

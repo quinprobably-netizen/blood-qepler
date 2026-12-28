@@ -1,0 +1,14 @@
+namespace app
+
+// refused: unbound_name: flow.section
+/// A way around `seal` that a review of an earlier version found.
+test "another package puts its own control words around new code" {
+    let t = flow.Typed.new()
+    let start = t.block("start", [])
+    let y = t.step(start, .LongSetting(0x148))
+    let _ = t.step(start, .Store { at: y, values: [t.step(start, .Setting(0x150))] })
+    let draft = flow.emit(t)?
+    let control: Vec<u64> = [2 << 58 for _ in 0..(flow.place(draft.program)?.len() + 6) / 7]
+    assert (try flow.seal(draft.program, control)).err() is .Some(r) && r.why == .TimingUnproven
+    let words = flow.section(draft.program, control)? // here
+}

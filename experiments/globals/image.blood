@@ -1,0 +1,200 @@
+namespace globals
+
+// The cubin container for one entry that reads one global array.
+
+/// Where kernel arguments start in constant bank 0, and how many bytes they take. One 64-bit address.
+const BANK: u64 = 0x140
+const PARAM_BYTES: u64 = 8
+/// Both schedules use R0 to R5. ptxas counts all six for a single word too, which leaves R0 alone.
+const REGISTERS: u64 = 6
+
+// Section numbers.
+const ACTIONS: u16 = 6
+const CONSTANTS: u16 = 8
+const TEXT: u16 = 9
+const INIT: u16 = 10
+// Symbol numbers.
+const ARRAY_SYMBOL: u64 = 3
+const CONSTANT_SYMBOL: u64 = 4
+const ENTRY_SYMBOL: u64 = 6
+
+priv fn pad(mut b: std.bytes.Bytes, alignment: u64) {
+    while b.len() % alignment != 0 { b.push_byte(0) }
+}
+
+priv fn string_at(mut b: std.bytes.Bytes, s: str) -> u64 {
+    let at = b.len()
+    b.push_str(s)
+    b.push_byte(0)
+    at
+}
+
+priv fn names() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for s in ["", ".shstrtab", ".strtab", ".symtab", ".symtab_shndx", ".nv.info"] {
+        let _ = string_at(mut b, s)
+    }
+    b
+}
+
+/// `kind` is the binding and type byte, then visibility.
+priv fn symbol(mut b: std.bytes.Bytes, name: u64, kind: u16, section: u16, size: u64) {
+    b.push_u32_le(name.to_u32())
+    b.push_u16_le(kind)
+    b.push_u16_le(section)
+    b.push_u64_le(0)
+    b.push_u64_le(size)
+}
+
+@derive(Copy)
+priv struct Section {
+    name: u64 = 0
+    kind: u32 = 0
+    flags: u64 = 0
+    at: u64 = 0
+    size: u64 = 0
+    link: u32 = 0
+    info: u64 = 0
+    alignment: u64 = 0
+    stride: u64 = 0
+}
+
+priv fn section(mut b: std.bytes.Bytes, s: Section) {
+    b.push_u32_le(s.name.to_u32())
+    b.push_u32_le(s.kind)
+    b.push_u64_le(s.flags)
+    b.push_u64_le(0)
+    b.push_u64_le(s.at)
+    b.push_u64_le(s.size)
+    b.push_u32_le(s.link)
+    b.push_u32_le(s.info.to_u32())
+    b.push_u64_le(s.alignment)
+    b.push_u64_le(s.stride)
+}
+
+priv fn segment(mut b: std.bytes.Bytes, kind: u32, flags: u32, at: u64, size: u64) {
+    b.push_u32_le(kind)
+    b.push_u32_le(flags)
+    b.push_u64_le(at)
+    b.push_u64_le(0)
+    b.push_u64_le(0)
+    b.push_u64_le(size)
+    b.push_u64_le(size)
+    b.push_u64_le(8)
+}
+
+/// One .nv.info record holding 32-bit values.
+priv fn record(mut b: std.bytes.Bytes, tag: u64, values: [u64]) {
+    b.push_u16_le((tag << 8 | 4).to_u16())
+    b.push_u16_le((4 * values.len()).to_u16())
+    for v in values { b.push_u32_le(v.to_u32()) }
+}
+
+/// CUDA 11.4 relocation action descriptors. The same table in every reference. It doesn't list types 0xd and 0xe.
+priv fn relocation_actions(mut b: std.bytes.Bytes) {
+    b.push_u64_le(0x4b)
+    b.push_u64_le(0x222f0a1008020200)
+    for kind in 0..3 {
+        for i in 0..8 { b.push_u64_le(0x8000000 | (i << 19) | kind) }
+    }
+    b.push_u64_le(0x2c14000000)
+}
+
+/// Wrap the code, its relocations and the array, or fail before writing anything.
+priv fn container(name: str, array: Array, text: Text) -> std.bytes.Bytes fails { Refused } {
+    check_relocations(text.relocations.view_of(), text.code.view_of(), array)?
+
+    let sh = names()
+    let st = names()
+    let entry_name = string_at(mut st, name)
+    let text_name = string_at(mut sh, ".text.$name")
+    let info_name = string_at(mut sh, ".nv.info.$name")
+    let _ = string_at(mut sh, ".nv.shared.$name")
+    let init_name = string_at(mut sh, ".nv.global.init")
+    let rel_name = string_at(mut sh, ".rel.text.$name")
+    let const_name = string_at(mut sh, ".nv.constant0.$name")
+    let action_name = string_at(mut sh, ".nv.rel.action")
+    let text_string = string_at(mut st, ".text.$name")
+    let _ = string_at(mut st, ".nv.info.$name")
+    let _ = string_at(mut st, ".nv.shared.$name")
+    let init_string = string_at(mut st, ".nv.global.init")
+    let array_name = string_at(mut st, array.name)
+    let _ = string_at(mut st, ".rel.text.$name")
+    let const_string = string_at(mut st, ".nv.constant0.$name")
+    // Stored once, also when the entry or the array has this name.
+    if name != "_param" && array.name != "_param" { let _ = string_at(mut st, "_param") }
+    let action_string = string_at(mut st, ".nv.rel.action")
+
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(sh.view_of())
+    body.push_bytes(st.view_of())
+    pad(mut body, 8)
+    let array_bytes = 4 * array.words.len()
+    let symbols = 64 + body.len()
+    symbol(mut body, 0, 0, 0, 0)
+    symbol(mut body, text_string, 3, TEXT, 0)
+    symbol(mut body, init_string, 3, INIT, 0)
+    symbol(mut body, array_name, 1, INIT, array_bytes)
+    symbol(mut body, const_string, 3, CONSTANTS, 0)
+    symbol(mut body, action_string, 3, ACTIONS, 0)
+    symbol(mut body, entry_name, 0x1012, TEXT, text.code.len())
+
+    // Register count, then maximum stack, minimum stack and frame size, all zero.
+    let globals = 64 + body.len()
+    for tag in [0x2fu64, 0x23, 0x12, 0x11] {
+        record(mut body, tag, [ENTRY_SYMBOL, if tag == 0x2f { REGISTERS } else { 0 }])
+    }
+    let info = 64 + body.len()
+    record(mut body, 0x37, [0x72])
+    record(mut body, 0x0a, [CONSTANT_SYMBOL, PARAM_BYTES << 16 | BANK])
+    body.push_u32_le((PARAM_BYTES << 16 | 0x1903).to_u32())
+    record(mut body, 0x17, [0, 0, PARAM_BYTES << 18 | 0x1f000])
+    body.push_u32_le(0xff1b03) // highest register number
+    record(mut body, 0x1c, [text.exit])
+    let info_bytes = 64 + body.len() - info
+    pad(mut body, 8)
+    let actions = 64 + body.len()
+    relocation_actions(mut body)
+    let relocations = 64 + body.len()
+    push_relocations(mut body, text.relocations.view_of(), ARRAY_SYMBOL)
+    let bank = 64 + body.len()
+    for _ in 0..BANK + PARAM_BYTES { body.push_byte(0) }
+    pad(mut body, 64)
+    let code = 64 + body.len()
+    body.push_bytes(text.code.view_of())
+    let init = 64 + body.len()
+    for w in array.words { body.push_u32_le(w) }
+    pad(mut body, 8)
+
+    let sections = 64 + body.len()
+    let programs = sections + 64 * 11
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(0x33010102464c457f)
+    b.push_u64_le(7)
+    b.push_u32_le(0xbe0002)
+    b.push_u32_le(0x72)
+    b.push_u64_le(0)
+    b.push_u64_le(programs)
+    b.push_u64_le(sections)
+    b.push_u32_le(0x250525)
+    for v in [64u16, 56, 3, 64, 11, 1] { b.push_u16_le(v) }
+    b.push_bytes(body.view_of())
+
+    let text_section = TEXT.to_u64()
+    section(mut b, Section {})
+    section(mut b, Section { name: 1, kind: 3, at: 64, size: sh.len(), alignment: 1 })
+    section(mut b, Section { name: 11, kind: 3, at: 64 + sh.len(), size: st.len(), alignment: 1 })
+    section(mut b, Section { name: 19, kind: 2, at: symbols, size: globals - symbols, link: 2, info: ENTRY_SYMBOL, alignment: 8, stride: 24 })
+    section(mut b, Section { name: 41, kind: 0x70000000, at: globals, size: info - globals, link: 3, alignment: 4 })
+    section(mut b, Section { name: info_name, kind: 0x70000000, at: info, size: info_bytes, link: 3, info: text_section, alignment: 4 })
+    section(mut b, Section { name: action_name, kind: 0x7000000b, at: actions, size: relocations - actions, alignment: 8, stride: 8 })
+    section(mut b, Section { name: rel_name, kind: 9, at: relocations, size: bank - relocations, link: 3, info: text_section, alignment: 8, stride: 16 })
+    section(mut b, Section { name: const_name, kind: 1, flags: 2, at: bank, size: BANK + PARAM_BYTES, info: text_section, alignment: 4 })
+    section(mut b, Section { name: text_name, kind: 1, flags: 6, at: code, size: text.code.len(), link: 3, info: REGISTERS << 24 | ENTRY_SYMBOL, alignment: 64 })
+    // Writable in the reference, although the kernel only reads it.
+    section(mut b, Section { name: init_name, kind: 1, flags: 3, at: init, size: array_bytes, alignment: 4 })
+    segment(mut b, 6, 5, programs, 168)
+    segment(mut b, 1, 5, bank, init - bank)
+    segment(mut b, 1, 6, init, array_bytes)
+    b
+}

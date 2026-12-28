@@ -1,0 +1,680 @@
+namespace flow
+
+// Writes machine code with branches for a typed program, and proves it before giving it out. The code
+// is a draft: it has every instruction word and address, but no control words, so nothing says how
+// long the card would have to wait between two instructions. Instructions stand in the typed order.
+
+/// Code with its proof, and where `prove` finds every typed block and its parameters in it. Only `emit` makes one, and
+/// nobody else can put another program beside the proof, though anybody can read it.
+pub struct Draft { priv program: Program, priv places: Vec<Place>, priv proven: Proven }
+
+/// Registers get a number from here on until they have a place. Groups of one, two or four that have
+/// to lie side by side start at a multiple of four.
+const FRESH: u64 = 1024
+/// The same for predicates.
+const FRESH_FLAG: u64 = 1 << 32
+const STOP: u64 = std.u64.MAX
+
+@derive(Copy)
+priv enum Exits { Always(u64), Split { on: Flag, yes: u64, no: u64 } }
+
+/// Code that has no addresses yet. Blocks name each other by label. The label of a typed block is its
+/// number.
+priv struct Piece { label: u64, insts: Vec<Inst>, end: Exits }
+
+priv struct Writer {
+    t: Typed
+    /// The act that gives a value, None for a parameter.
+    from: Vec<Option<Act>>
+    used: Vec<bool>
+    /// First register or the predicate of every value that has one.
+    regs: Vec<u64>
+    flags: Vec<Flag>
+    /// How many registers of each group are in use.
+    sizes: Vec<u64>
+    flag_count: u64
+    now: Vec<Inst>
+    step: u64
+}
+
+/// A proven draft of the whole typed program.
+pub fn emit(t: Typed) -> Draft fails { Refused } {
+    check_typed(t)?
+    let w = Writer { t: t.clone(), from: acts_of(t), used: used_values(t), regs: Vec.filled(t.types.len(), 0), flags: Vec.filled(t.types.len(), ALWAYS), sizes: [], flag_count: 0, now: [], step: 0 }
+    for r in t.regions { for v in r.params { give_place(mut w, v) } }
+    let parts: Vec<Piece> = []
+    let label = t.regions.len()
+    for b in 0..t.regions.len() {
+        for s in t.regions[b].steps {
+            write_step(mut w, s)?
+            w.step += 1
+        }
+        match t.regions[b].end {
+            .Outside => fail Refused { why: .NoEnd(b) },
+            .Go(to) => {
+                let next = write_edge(mut w, to)
+                parts.push(Piece { label: b, insts: std.mem.take(mut w.now), end: .Always(next) })
+            }
+            .Branch { on, yes, no } => {
+                let flag = flag_of(w, on)
+                // Both ways stay in the code, even if one is never taken.
+                if flag.index == TRUE_FLAG {
+                    let kept = fresh_flag(mut w)
+                    copy_flag(mut w, kept, flag)
+                    flag = Flag { index: kept }
+                }
+                parts.push(Piece { label: b, insts: std.mem.take(mut w.now), end: .Split { on: flag, yes: label + 1, no: label } })
+                for to in [no.clone(), yes.clone()] {
+                    let next = write_edge(mut w, to)
+                    parts.push(Piece { label, insts: std.mem.take(mut w.now), end: .Always(next) })
+                    label += 1
+                }
+            }
+        }
+        w.step += 1
+    }
+    let homes_of: Vec<Vec<u64>> = [[if t.types[v] == .Flag { FLAGS_AT + w.flags[v].index } else { w.regs[v] } for v in r.params] for r in t.regions]
+    let wide: Vec<Vec<bool>> = [[t.types[v] == .Long for v in r.params] for r in t.regions]
+    for b in 0..homes_of.len() { for k in 0..homes_of[b].len() { if wide[b][k] { homes_of[b].push(homes_of[b][k] + 1) } } }
+    let real = colour(mut parts, homes_of, w.sizes, w.flag_count)?
+    let places: Vec<Place> = []
+    for r in t.regions {
+        let homes: Vec<Home> = []
+        for v in r.params {
+            homes.push(match t.types[v] {
+                .Flag => .Flag(Flag { index: real.flags[w.flags[v].index - FRESH_FLAG] }),
+                .Long => .Two { low: real.regs[w.regs[v] - FRESH], high: real.regs[w.regs[v] - FRESH] + 1 },
+                _ => .Reg(real.regs[w.regs[v] - FRESH]),
+            })
+        }
+        places.push(Place { at: .None, homes })
+    }
+    for p in mut parts { p.insts = settle(p.insts, real) }
+    for p in mut parts { if p.end is .Split { on, yes, no } { p.end = .Split { on: settled_flag(on, real), yes, no } } }
+    let program = lay_out(parts, mut places)
+    let proven = prove(program, t, places)?
+    Draft { program, places, proven }
+}
+
+priv fn acts_of(t: Typed) -> Vec<Option<Act>> {
+    let out: Vec<Option<Act>> = Vec.filled(t.types.len(), .None)
+    for r in t.regions { for s in r.steps { if s.count > 0 { for v in s.first..s.first + s.count { out[v] = .Some(s.act.clone()) } } } }
+    out
+}
+
+/// Values that a store, a branch or an edge depends on.
+priv fn used_values(t: Typed) -> Vec<bool> {
+    let out = Vec.filled(t.types.len(), false)
+    for r in t.regions {
+        if r.end is .Branch { on, .. } { out[on] = true }
+        for to in edges(r.end) { if to is .Next { args, .. } { for a in args { out[a] = true } } }
+    }
+    let again = true
+    while again {
+        again = false
+        for r in t.regions { for s in r.steps {
+            let wanted = s.count == 0
+            if s.count > 0 { for v in s.first..s.first + s.count { if out[v] { wanted = true } } }
+            if wanted { for (v, _) in operands(t, s.act) { if !out[v] {
+                out[v] = true
+                again = true
+            } } }
+        } }
+    }
+    out
+}
+
+// Registers without a place
+
+priv fn fresh(mut w: Writer, size: u64) -> u64 {
+    w.sizes.push(size)
+    FRESH + 4 * (w.sizes.len() - 1)
+}
+
+priv fn fresh_flag(mut w: Writer) -> u64 {
+    w.flag_count += 1
+    FRESH_FLAG + w.flag_count - 1
+}
+
+priv fn give_place(mut w: Writer, v: u64) {
+    match w.t.types[v] {
+        .Flag => w.flags[v] = Flag { index: fresh_flag(mut w) },
+        .Long => w.regs[v] = fresh(mut w, 2),
+        _ => w.regs[v] = fresh(mut w, 1),
+    }
+}
+
+priv fn put_when(mut w: Writer, when: Flag, op: Op, args: Vec<Arg>) { w.now.push(Inst { op, when, args: args.clone() }) }
+priv fn write(mut w: Writer, op: Op, args: Vec<Arg>) { put_when(mut w, ALWAYS, op, args) }
+
+/// Whether some listing has these literals in this form.
+priv fn fits(op: Op, args: Vec<Arg>) -> bool { encode(Inst { op, args: args.clone() }).is_some() }
+
+// Operands
+
+priv fn number_of(w: Writer, v: u64) -> Option<u64> {
+    let .Some(act) = w.from[v].clone() else { return .None }
+    match act { .Number(x) | .FloatBits(x) => .Some(x), _ => .None }
+}
+
+/// A register with a known number.
+priv fn constant(mut w: Writer, x: u64) -> u64 {
+    if x == 0 { return ZERO_REG }
+    let r = fresh(mut w, 1)
+    if fits(.MovImm, [.Reg(0), .Imm(x)]) { write(mut w, .MovImm, [.Reg(r), .Imm(x)]) } else { write(mut w, .AddImm, [.Reg(r), .Reg(ZERO_REG), .Imm(x)]) }
+    r
+}
+
+priv fn word_of(mut w: Writer, v: u64) -> u64 { if number_of(w, v) is .Some(x) { constant(mut w, x) } else { w.regs[v] } }
+
+@derive(Copy)
+priv struct Halves { low: u64, high: u64 }
+
+/// Two registers with a 64-bit value, not always side by side.
+priv fn halves_of(mut w: Writer, v: u64) -> Halves {
+    let .Some(.Widen { of, signed }) = w.from[v].clone() else { return Halves { low: w.regs[v], high: w.regs[v] + 1 } }
+    let low = word_of(mut w, of)
+    if !signed { return Halves { low, high: ZERO_REG } }
+    let high = fresh(mut w, 1)
+    write(mut w, .ShiftRight, [.Reg(high), .Reg(low), .Imm(31)])
+    Halves { low, high }
+}
+
+/// The same side by side, as an address.
+priv fn address_in(mut w: Writer, v: u64) -> u64 {
+    let x = halves_of(mut w, v)
+    if x.high == x.low + 1 && x.low >= FRESH { return x.low }
+    let r = fresh(mut w, 2)
+    write(mut w, .MovReg, [.Reg(r), .Reg(x.low)])
+    write(mut w, .MovReg, [.Reg(r + 1), .Reg(x.high)])
+    r
+}
+
+priv fn flag_of(w: Writer, v: u64) -> Flag {
+    match w.from[v] {
+        .Some(.Known(x)) => Flag { index: TRUE_FLAG, not: !x },
+        .Some(.Not(a)) => opposite(flag_of(w, a)),
+        _ => w.flags[v],
+    }
+}
+
+priv fn opposite(f: Flag) -> Flag { Flag { index: f.index, not: !f.not } }
+
+/// Several values in one group.
+priv fn group_of(mut w: Writer, values: Vec<u64>) -> u64 {
+    let r = fresh(mut w, values.len())
+    for k in 0..values.len() {
+        let from = word_of(mut w, values[k])
+        write(mut w, .MovReg, [.Reg(r + k), .Reg(from)])
+    }
+    r
+}
+
+// Steps
+
+priv fn write_step(mut w: Writer, s: Step) fails { Refused } {
+    if s.count > 0 {
+        let wanted = false
+        for v in s.first..s.first + s.count { if w.used[v] { wanted = true } }
+        if !wanted { return }
+    }
+    let v = s.first
+    match s.act {
+        // These are written where they are used.
+        .Number(_) | .FloatBits(_) | .Known(_) | .Not(_) | .Widen { .. } => {}
+        .Load { at, words, when, .. } => {
+            let from = address_in(mut w, at)
+            let r = fresh(mut w, words)
+            for k in 0..words { w.regs[v + k] = r + k }
+            let on = if when is .Some(f) { flag_of(w, f) } else { ALWAYS }
+            // Lanes that do not load go on with zero, and not with whatever was there.
+            if on != ALWAYS { for k in 0..words { write(mut w, .MovReg, [.Reg(r + k), .Reg(ZERO_REG)]) } }
+            put_when(mut w, on, match words { 1 => .Load32, 2 => .Tex64, _ => .Load128 }, [.Reg(r), .At { reg: from, plus: 0 }])
+            if words == 2 { write(mut w, .WaitTex, [.Imm(0)]) }
+        }
+        .SharedLoad { at, plus, words, .. } => {
+            let op: Op = if words == 1 { .SharedLoad32 } else { .SharedLoad64 }
+            let from = near_in(mut w, op, at, plus)
+            let r = fresh(mut w, words)
+            for k in 0..words { w.regs[v + k] = r + k }
+            write(mut w, op, [.Reg(r), from])
+        }
+        .Store { at, values } => {
+            let to = address_in(mut w, at)
+            let r = if values.len() == 1 { word_of(mut w, values[0]) } else { group_of(mut w, values) }
+            write(mut w, if values.len() == 1 { .Store32 } else { .Store128 }, [.At { reg: to, plus: 0 }, .Reg(r)])
+        }
+        .SharedStore { at, plus, values } => {
+            let op: Op = if values.len() == 1 { .SharedStore32 } else { .SharedStore64 }
+            let to = near_out(mut w, op, at, plus)
+            let r = if values.len() == 1 { word_of(mut w, values[0]) } else { group_of(mut w, values) }
+            write(mut w, op, [to, .Reg(r)])
+        }
+        .Barrier { when } => put_when(mut w, if when is .Some(f) { flag_of(w, f) } else { ALWAYS }, .Barrier, []),
+        _ => {
+            give_place(mut w, v)
+            if w.t.types[v] == .Flag { write_flag(mut w, v, s.act)? } else if w.t.types[v] == .Long { write_long(mut w, w.regs[v], s.act) } else { write_word(mut w, w.regs[v], s.act)? }
+        }
+    }
+}
+
+/// A shared address with an offset, if a listing has the offset in this form.
+priv fn near_in(mut w: Writer, op: Op, at: u64, plus: u64) -> Arg {
+    if fits(op, [.Reg(0), .At { reg: 0, plus }]) { .At { reg: word_of(mut w, at), plus } } else { near_sum(mut w, at, plus) }
+}
+
+priv fn near_out(mut w: Writer, op: Op, at: u64, plus: u64) -> Arg {
+    if fits(op, [.At { reg: 0, plus }, .Reg(0)]) { .At { reg: word_of(mut w, at), plus } } else { near_sum(mut w, at, plus) }
+}
+
+priv fn near_sum(mut w: Writer, at: u64, plus: u64) -> Arg {
+    let base = word_of(mut w, at)
+    let r = fresh(mut w, 1)
+    write(mut w, .AddImm, [.Reg(r), .Reg(base), .Imm(plus)])
+    .At { reg: r, plus: 0 }
+}
+
+priv fn write_word(mut w: Writer, d: u64, act: Act) fails { Refused } {
+    let refused = Refused { why: .NoEncoding(w.step) }
+    match act {
+        .LaneX => write(mut w, .ReadSpecial, [.Reg(d), .Imm(0x21)]),
+        .BlockX => write(mut w, .ReadSpecial, [.Reg(d), .Imm(0x25)]),
+        .BlockY => write(mut w, .ReadSpecial, [.Reg(d), .Imm(0x26)]),
+        .Setting(x) => write(mut w, .MovBank, [.Reg(d), .Bank { bank: 0, offset: x }]),
+        .Add(a, b) => {
+            let first = if number_of(w, a).is_some() { b } else { a }
+            let second = if number_of(w, a).is_some() { a } else { b }
+            let x = word_of(mut w, first)
+            if number_of(w, second) is .Some(n) { write(mut w, .AddImm, [.Reg(d), .Reg(x), .Imm(n)]) } else {
+                let y = word_of(mut w, second)
+                write(mut w, .Add, [.Reg(d), .Reg(x), .Reg(y)])
+            }
+        }
+        // No listing subtracts two registers, but -1 is a factor they have.
+        .Minus(a, b) => {
+            let x = word_of(mut w, a)
+            let y = word_of(mut w, b)
+            write(mut w, .MulImmAdd, [.Reg(d), .Reg(y), .Imm(LOW), .Reg(x)])
+        }
+        .Scaled { of, factor, plus } => {
+            if !fits(.MulImmAdd, [.Reg(0), .Reg(0), .Imm(factor), .Reg(0)]) { fail refused }
+            let x = word_of(mut w, of)
+            let y = word_of(mut w, plus)
+            write(mut w, .MulImmAdd, [.Reg(d), .Reg(x), .Imm(factor), .Reg(y)])
+        }
+        // One factor has to be in the constant bank or in the instruction.
+        .Product(a, b) => {
+            for (x, y) in [(a, b), (b, a)] {
+                let factor: Arg = if number_of(w, y) is .Some(n) { .Imm(n) } else if w.from[y] is .Some(.Setting(offset)) { .Bank { bank: 0, offset } } else { continue }
+                let op: Op = if factor is .Imm(_) { .MulImmAdd } else { .MulBankAdd }
+                if !fits(op, [.Reg(0), .Reg(0), factor, .Reg(ZERO_REG)]) { continue }
+                let r = word_of(mut w, x)
+                write(mut w, op, [.Reg(d), .Reg(r), factor, .Reg(ZERO_REG)])
+                return
+            }
+            fail refused
+        }
+        .Field { of, at, size } => {
+            let x = word_of(mut w, of)
+            if fits(.Extract, [.Reg(0), .Reg(0), .Imm(size << 8 | at)]) {
+                write(mut w, .Extract, [.Reg(d), .Reg(x), .Imm(size << 8 | at)])
+                return
+            }
+            if at + size == 32 {
+                write(mut w, .UShiftRight, [.Reg(d), .Reg(x), .Imm(at)])
+                return
+            }
+            let from = x
+            if at > 0 {
+                from = fresh(mut w, 1)
+                write(mut w, .UShiftRight, [.Reg(from), .Reg(x), .Imm(at)])
+            }
+            write(mut w, .AndImm, [.Reg(d), .Reg(from), .Imm((1 << size) - 1)])
+        }
+        .Insert { from, at, size, over } => {
+            if !fits(.Insert, [.Reg(0), .Reg(0), .Imm(size << 8 | at), .Reg(0)]) { fail refused }
+            let x = word_of(mut w, from)
+            let y = word_of(mut w, over)
+            write(mut w, .Insert, [.Reg(d), .Reg(x), .Imm(size << 8 | at), .Reg(y)])
+        }
+        .ShiftBy(a, b) => {
+            let x = word_of(mut w, a)
+            if number_of(w, b) is .Some(n) {
+                if n >= 32 { fail refused }
+                write(mut w, .UShiftRight, [.Reg(d), .Reg(x), .Imm(n)])
+            } else {
+                let y = word_of(mut w, b)
+                write(mut w, .ShiftRightPair, [.Reg(d), .Reg(x), .Reg(y), .Reg(ZERO_REG)])
+            }
+        }
+        .Pick { on, a, b } => {
+            let x = word_of(mut w, a)
+            let y = word_of(mut w, b)
+            write(mut w, .MovReg, [.Reg(d), .Reg(y)])
+            put_when(mut w, flag_of(w, on), .MovReg, [.Reg(d), .Reg(x)])
+        }
+        .Fp { f, of } => {
+            let args: Vec<Arg> = [.Reg(d)]
+            for x in of {
+                let r = word_of(mut w, x)
+                args.push(.Reg(r))
+            }
+            let op: Op = match f {
+                .Add => .FAdd, .AddFlush => .FAddFlush, .Mul => .FMul, .MulFlush => .FMulFlush, .FmaFlush => .FFmaFlush,
+                .FromF16 => .F32FromF16, .FromS16 => .F32FromS16, .FromU16 => .F32FromU16, .FromS32 => .F32FromS32,
+                .Fma => .FFma, .FromS8 => .F32FromS8,
+            }
+            write(mut w, op, args)
+        }
+        .Lookup { of, index } => {
+            let x = word_of(mut w, of)
+            let y = word_of(mut w, index)
+            write(mut w, .ShuffleIndex, [.Reg(d), .Reg(x), .Reg(y)])
+        }
+        .Above { of, by } => {
+            let x = word_of(mut w, of)
+            write(mut w, .ShuffleDown, [.Reg(d), .Reg(x), .Imm(by)])
+        }
+        _ => fail refused,
+    }
+}
+
+priv fn write_flag(mut w: Writer, v: u64, act: Act) fails { Refused } {
+    let d = w.flags[v].index
+    match act {
+        .Test { rel, signed, a, b } => write_test(mut w, d, rel, signed, a, b),
+        // Copy one, then change it for the lanes where the other decides.
+        .Both(a, b) => {
+            copy_flag(mut w, d, flag_of(w, a))
+            set_flag(mut w, opposite(flag_of(w, b)), d, false)
+        }
+        .Either(a, b) => {
+            copy_flag(mut w, d, flag_of(w, a))
+            set_flag(mut w, flag_of(w, b), d, true)
+        }
+        _ => fail Refused { why: .NoEncoding(w.step) },
+    }
+}
+
+priv fn set_flag(mut w: Writer, when: Flag, d: u64, to: bool) { put_when(mut w, when, .SetFlag, [.Flag(Flag { index: d }), .Flag(Flag { index: TRUE_FLAG, not: !to })]) }
+
+/// Zero is not zero, or the predicate. The listings copy no predicate, but they have this comparison.
+priv const COPY_FLAG: Op = .Test { rel: .Ne, signed: true, with: .Reg, either: true }
+
+priv fn copy_flag(mut w: Writer, d: u64, from: Flag) {
+    if from.index == TRUE_FLAG { set_flag(mut w, ALWAYS, d, !from.not) } else { write(mut w, COPY_FLAG, [.Flag(Flag { index: d }), .Reg(ZERO_REG), .Reg(ZERO_REG), .Flag(from)]) }
+}
+
+/// The predicate that this instruction copies as it is.
+priv fn copied_flag(i: Inst) -> Option<Flag> {
+    if i.op == COPY_FLAG && i.when == ALWAYS && i.args[1] == .Reg(ZERO_REG) && i.args[2] == .Reg(ZERO_REG) && i.args[3] is .Flag(f) && !f.not { .Some(f) } else { .None }
+}
+
+/// Uses a literal if a listing has this comparison with one, or swaps the sides if only that is known.
+priv fn write_test(mut w: Writer, d: u64, rel: Relation, signed: bool, a: u64, b: u64) {
+    let x = word_of(mut w, a)
+    if number_of(w, b) is .Some(n) && n != 0 {
+        let op: Op = .Test { rel, signed, with: .Literal, either: false }
+        if fits(op, [.Flag(Flag { index: 0 }), .Reg(0), .Imm(n), .Flag(ALWAYS)]) {
+            write(mut w, op, [.Flag(Flag { index: d }), .Reg(x), .Imm(n), .Flag(ALWAYS)])
+            return
+        }
+    }
+    let y = word_of(mut w, b)
+    let swapped: Relation = match rel { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => rel }
+    let direct = test_seen(rel, signed, .Reg, false)
+    write(mut w, .Test { rel: if direct { rel } else { swapped }, signed, with: .Reg, either: false }, [
+        .Flag(Flag { index: d }), .Reg(if direct { x } else { y }), .Reg(if direct { y } else { x }), .Flag(ALWAYS),
+    ])
+}
+
+priv fn write_long(mut w: Writer, d: u64, act: Act) {
+    if act is .LongSetting(x) {
+        write(mut w, .MovBank, [.Reg(d), .Bank { bank: 0, offset: x }])
+        write(mut w, .MovBank, [.Reg(d + 1), .Bank { bank: 0, offset: x + 4 }])
+    }
+    let .AddLong { a, b, factor } = act else { return }
+    let base = halves_of(mut w, a)
+    if w.from[b] is .Some(.Widen { of, signed }) {
+        if number_of(w, of) is .Some(n) && n >> 31 == 0 && n > 0 && factor < 1 << 32 {
+            let all = n * factor
+            let high = constant(mut w, all >> 32)
+            if fits(.AddImmCarry, [.Reg(0), .Reg(0), .Imm(all & LOW)]) { write(mut w, .AddImmCarry, [.Reg(d), .Reg(base.low), .Imm(all & LOW)]) } else {
+                let low = constant(mut w, all & LOW)
+                write(mut w, .AddCarry, [.Reg(d), .Reg(base.low), .Reg(low)])
+            }
+            write(mut w, .AddHigh, [.Reg(d + 1), .Reg(base.high), .Reg(high)])
+            return
+        }
+        let low_op: Op = if signed { .MulImmAddCarry } else { .UMulImmAddCarry }
+        let high_op: Op = if signed { .MulHighImm } else { .UMulHighImm }
+        let shape: Vec<Arg> = [.Reg(0), .Reg(0), .Imm(factor), .Reg(0)]
+        if factor < 0x80000 && fits(low_op, shape) && fits(high_op, shape) {
+            let x = word_of(mut w, of)
+            write(mut w, low_op, [.Reg(d), .Reg(x), .Imm(factor), .Reg(base.low)])
+            write(mut w, high_op, [.Reg(d + 1), .Reg(x), .Imm(factor), .Reg(base.high)])
+            return
+        }
+    }
+    // One shifted copy for every bit of the factor. Listings shift a pair by at most seven at once.
+    let copy = halves_of(mut w, b)
+    let shifted: u64 = 0
+    let sum = base
+    for j in 0..64 {
+        if (factor >> j) & 1 == 0 { continue }
+        while shifted < j {
+            let by = std.num.min(j - shifted, 7)
+            let low = fresh(mut w, 1)
+            let high = fresh(mut w, 1)
+            write(mut w, .ShiftLeft, [.Reg(low), .Reg(copy.low), .Imm(by)])
+            write(mut w, .ShiftLeftPair, [.Reg(high), .Reg(copy.low), .Imm(by), .Reg(copy.high)])
+            copy = Halves { low, high }
+            shifted += by
+        }
+        let next = Halves { low: fresh(mut w, 1), high: fresh(mut w, 1) }
+        write(mut w, .AddCarry, [.Reg(next.low), .Reg(sum.low), .Reg(copy.low)])
+        write(mut w, .AddHigh, [.Reg(next.high), .Reg(sum.high), .Reg(copy.high)])
+        sum = next
+    }
+    write(mut w, .MovReg, [.Reg(d), .Reg(sum.low)])
+    write(mut w, .MovReg, [.Reg(d + 1), .Reg(sum.high)])
+}
+
+/// Hand the values of an edge over, all at once, and give the label it leads to.
+priv fn write_edge(mut w: Writer, to: To) -> u64 {
+    let .Next { block, args } = to else { return STOP }
+    let moves: Vec<(u64, u64)> = []
+    let flags: Vec<(u64, u64)> = []
+    for k in 0..args.len() {
+        let p = w.t.regions[block].params[k]
+        if p == args[k] { continue }
+        match w.t.types[p] {
+            .Flag => {
+                let kept = fresh_flag(mut w)
+                copy_flag(mut w, kept, flag_of(w, args[k]))
+                flags.push((w.flags[p].index, kept))
+            }
+            .Long => {
+                let x = halves_of(mut w, args[k])
+                let kept = fresh(mut w, 2)
+                write(mut w, .MovReg, [.Reg(kept), .Reg(x.low)])
+                write(mut w, .MovReg, [.Reg(kept + 1), .Reg(x.high)])
+                moves.push((w.regs[p], kept))
+                moves.push((w.regs[p] + 1, kept + 1))
+            }
+            _ => {
+                let x = word_of(mut w, args[k])
+                let kept = fresh(mut w, 1)
+                write(mut w, .MovReg, [.Reg(kept), .Reg(x)])
+                moves.push((w.regs[p], kept))
+            }
+        }
+    }
+    for (d, x) in moves { write(mut w, .MovReg, [.Reg(d), .Reg(x)]) }
+    for (d, x) in flags { copy_flag(mut w, d, Flag { index: x }) }
+    block
+}
+
+// Places for registers
+
+priv struct Real { regs: Vec<u64>, flags: Vec<u64> }
+
+priv fn labels_after(end: Exits) -> Vec<u64> { match end { .Always(x) => [x], .Split { yes, no, .. } => [yes, no] } }
+
+/// Dense numbers: registers, then predicates.
+priv fn dense(n: u64, regs: u64) -> Option<u64> {
+    if n >= FLAGS_AT + FRESH_FLAG { .Some(regs + n - FLAGS_AT - FRESH_FLAG) } else if n >= FRESH && n < FRESH_FLAG { .Some(n - FRESH) } else { .None }
+}
+
+/// A register can share its place with another one if neither is written while the other is still
+/// needed. Larger groups choose first, and each tries the places of everything it is copied from or
+/// to, over any number of copies. Instructions with a result that nothing reads are dropped.
+priv fn colour(mut parts: Vec<Piece>, homes: Vec<Vec<u64>>, sizes: Vec<u64>, flag_count: u64) -> Real fails { Refused } {
+    let regs = 4 * sizes.len()
+    let count = regs + flag_count
+    let entry: Vec<Vec<bool>> = [Vec.filled(count, false) for _ in parts]
+    let clash: Vec<Set<u64>> = [Set.new() for _ in 0..count]
+    // Registers that copies connect have the same family.
+    let family: Vec<u64> = [n for n in 0..count]
+    let again = true
+    let last = false
+    while again || !last {
+        last = !again
+        again = false
+        for back in 0..parts.len() {
+            let k = parts.len() - 1 - back
+            let state = Vec.filled(count, false)
+            for l in labels_after(parts[k].end) { if parts.find_index({ p => p.label == l }) is .Some(at) { for n in 0..count { if entry[at][n] { state[n] = true } } } }
+            if parts[k].end is .Split { on, .. } { if on.index != TRUE_FLAG { state[regs + on.index - FRESH_FLAG] = true } }
+            let kept: Vec<Inst> = []
+            for j in 0..parts[k].insts.len() {
+                let i = parts[k].insts[parts[k].insts.len() - 1 - j].clone()
+                let t = touches(i)
+                if last {
+                    if idle(i, t.writes, state, regs) { continue }
+                    kept.push(i.clone())
+                }
+                let copied: Option<u64> = if ((i.when == ALWAYS && i.op == .MovReg) || copied_flag(i).is_some()) && !t.reads.is_empty() { dense(t.reads[0], regs) } else { .None }
+                let writes: Vec<u64> = []
+                for x in t.writes { if dense(x, regs) is .Some(d) { writes.push(d) } }
+                if last { for d in writes {
+                    for n in 0..count { if (state[n] || writes.contains(n)) && n != d && (n < regs) == (d < regs) && copied != .Some(n) {
+                        let _ = clash[d].insert(n)
+                        let _ = clash[n].insert(d)
+                    } }
+                    if copied is .Some(from) {
+                        let old = family[d]
+                        for n in 0..count { if family[n] == old { family[n] = family[from] } }
+                    }
+                } }
+                if i.when == ALWAYS { for d in writes { state[d] = false } }
+                for x in t.reads { if dense(x, regs) is .Some(d) { state[d] = true } }
+            }
+            if last {
+                kept.reverse()
+                parts[k].insts = kept
+            }
+            if parts[k].label < homes.len() { for h in homes[parts[k].label] { if dense(h, regs) is .Some(d) { state[d] = true } } }
+            if state != entry[k] {
+                entry[k] = state
+                again = true
+            }
+        }
+        if again { last = false }
+    }
+    let real: Vec<Option<u64>> = Vec.filled(count, .None)
+    for size in [4u64, 2, 1] { for g in 0..sizes.len() { if sizes[g] == size { settle_group(mut real, clash, family, 4 * g, size, size, ZERO_REG)? } } }
+    for f in 0..flag_count { settle_group(mut real, clash, family, regs + f, 1, 1, TRUE_FLAG)? }
+    Real { regs: [real[n] ?? 0 for n in 0..regs], flags: [real[regs + f] ?? 0 for f in 0..flag_count] }
+}
+
+/// Whether nothing would miss this instruction.
+priv fn idle(i: Inst, writes: Vec<u64>, state: Vec<bool>, regs: u64) -> bool {
+    if kind(i.op) != .Plain || writes.is_empty() || writes.contains(CARRY_AT) || form(i.op).takes_carry { return false }
+    for x in writes { if dense(x, regs) is .Some(d) && state[d] { return false } }
+    true
+}
+
+priv fn settle_group(mut real: Vec<Option<u64>>, clash: Vec<Set<u64>>, family: Vec<u64>, first: u64, size: u64, step: u64, limit: u64) fails { Refused } {
+    let tries: Vec<u64> = []
+    for k in 0..size { for n in 0..real.len() {
+        if family[n] == family[first + k] && real[n] is .Some(there) && there >= k { tries.push(there - k) }
+    } }
+    for n in 0..limit { if n % step == 0 { tries.push(n) } }
+    for base in tries {
+        if base % step != 0 || base + size > limit { continue }
+        let free = true
+        for k in 0..size { for n in clash[first + k].items_view() { if real[n] == .Some(base + k) { free = false } } }
+        if !free { continue }
+        for k in 0..size { real[first + k] = .Some(base + k) }
+        return
+    }
+    fail Refused { why: .NoCapacity }
+}
+
+// Putting it together
+
+priv fn settled_reg(r: u64, real: Real) -> u64 { if r >= FRESH { real.regs[r - FRESH] } else { r } }
+priv fn settled_flag(f: Flag, real: Real) -> Flag { if f.index >= FRESH_FLAG { Flag { index: real.flags[f.index - FRESH_FLAG], not: f.not } } else { f } }
+
+/// Real registers, without copies onto themselves.
+priv fn settle(insts: Vec<Inst>, real: Real) -> Vec<Inst> {
+    let out: Vec<Inst> = []
+    for i in insts {
+        let args: Vec<Arg> = []
+        for a in i.args {
+            args.push(match a {
+                .Reg(r) => .Reg(settled_reg(r, real)),
+                .At { reg, plus } => .At { reg: settled_reg(reg, real), plus },
+                .Flag(f) => .Flag(settled_flag(f, real)),
+                _ => a,
+            })
+        }
+        if i.op == .MovReg && args[0] == args[1] { continue }
+        let done = Inst { op: i.op, when: settled_flag(i.when, real), args }
+        if copied_flag(done) is .Some(f) && done.args[0] == .Flag(f) { continue }
+        out.push(done)
+    }
+    out
+}
+
+/// Blocks in order with real branches. Parts that turned out empty disappear, except typed blocks.
+priv fn lay_out(parts: Vec<Piece>, mut places: Vec<Place>) -> Program {
+    let goes_to: Map<u64, u64> = Map.new()
+    let kept: Vec<Piece> = []
+    for p in parts { if p.label >= places.len() && p.insts.is_empty() && p.end is .Always(x) { goes_to.insert(p.label, x) } else { kept.push(p.clone()) } }
+    // First with labels as targets. A branch to STOP is an EXIT.
+    let blocks: Vec<Block> = []
+    let at: Map<u64, u64> = Map.new()
+    for k in 0..kept.len() {
+        let next = if k + 1 < kept.len() { kept[k + 1].label } else { STOP }
+        at.insert(kept[k].label, blocks.len())
+        if kept[k].label < places.len() { places[kept[k].label].at = .Some(blocks.len()) }
+        let insts = kept[k].insts.clone()
+        match kept[k].end {
+            .Always(x) => {
+                let x = real_label(goes_to, x)
+                if x != next || x == STOP || insts.is_empty() { insts.push(jump(ALWAYS, x)) }
+                blocks.push(Block { insts })
+            }
+            .Split { on, yes, no } => {
+                let yes = real_label(goes_to, yes)
+                let no = real_label(goes_to, no)
+                let turned = yes == next && yes != STOP
+                insts.push(jump(if turned { opposite(on) } else { on }, if turned { no } else { yes }))
+                blocks.push(Block { insts })
+                if !turned && (no != next || no == STOP) { blocks.push(Block { insts: [jump(ALWAYS, no)] }) }
+            }
+        }
+    }
+    for k in 0..blocks.len() {
+        let n = blocks[k].insts.len() - 1
+        let i = blocks[k].insts[n].clone()
+        if i.op == .Branch && i.args[0] is .To(x) { blocks[k].insts[n] = Inst { op: i.op, when: i.when, args: [.To(at.get_cloned(x) ?? 0)] } }
+    }
+    Program { blocks }
+}
+
+priv fn real_label(goes_to: Map<u64, u64>, x: u64) -> u64 { goes_to.get_cloned(x) ?? x }
+
+priv fn jump(when: Flag, to: u64) -> Inst { if to == STOP { Inst { op: .Exit, when, args: [] } } else { Inst { op: .Branch, when, args: [.To(to)] } } }

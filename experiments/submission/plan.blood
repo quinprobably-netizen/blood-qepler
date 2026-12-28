@@ -1,0 +1,213 @@
+namespace submission
+
+// What has to surround the six launch words of dispatch/ so that the CPU can learn of the end and read
+// the output. Setup words, then those six unchanged, then a fence. README.md names the source of every
+// number and lists what nobody has checked on a card.
+
+/// One life of one context on one die of the card. `Host.attach` never gives a generation out twice.
+@derive(Copy, Eq, Hash, Show)
+pub struct Owner {
+    pub die: u64
+    pub context: u64
+    pub generation: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Role { Code, Bank, Descriptor, Q, X, Out, Stack, Commands, Fence }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Place {
+    /// Pinned host memory. Card and CPU see each other's writes without an explicit cache flush by the CPU.
+    System
+    /// Memory on the card.
+    Video
+}
+
+/// A range of the card's addresses, and the allocation it leads to. One allocation can be mapped at two
+/// addresses or on both dies, and the addresses alone don't show it. `backing` names it for as long as a
+/// submission holds it. After that the name may stand for another one, of another size or in another place.
+@derive(Copy, Eq, Hash)
+pub struct Block {
+    pub at: u64
+    pub bytes: u64
+    pub backing: u64
+    pub place: Place
+}
+
+@derive(Eq, Hash)
+pub struct Blocks {
+    pub code: Block
+    pub bank: Block
+    pub descriptor: Block
+    pub q: Block
+    pub x: Block
+    pub out: Block
+    pub stack: Block
+    pub commands: Block
+    pub fence: Block
+}
+
+/// All of them have to stay mapped and resident from the doorbell until the fence.
+pub fn Blocks.all(b: Blocks) -> [(Role, Block); 9] {
+    [
+        (.Code, b.code), (.Bank, b.bank), (.Descriptor, b.descriptor), (.Q, b.q), (.X, b.x),
+        (.Out, b.out), (.Stack, b.stack), (.Commands, b.commands), (.Fence, b.fence),
+    ]
+}
+
+pub fn Blocks.of(b: Blocks, role: Role) -> Block {
+    match role {
+        .Code => b.code, .Bank => b.bank, .Descriptor => b.descriptor, .Q => b.q, .X => b.x
+        .Out => b.out, .Stack => b.stack, .Commands => b.commands, .Fence => b.fence
+    }
+}
+
+/// The card writes these and only reads the others.
+pub fn Role.card_writes(r: Role) -> bool { r is .Out | .Stack | .Fence }
+
+pub struct Request {
+    pub lanes: u64
+    pub scale: f32
+    /// First instruction, in bytes from the start of the code block.
+    pub entry: u64
+    /// The whole code block.
+    pub code: Vec<u8>
+    pub q: Vec<u8>
+    pub x: Vec<f32>
+    pub blocks: Blocks
+    /// Shader units the stack has to serve. The kernel driver reports it.
+    pub units: u64
+}
+
+/// Bytes the CPU puts at the start of a block.
+@derive(Eq, Hash)
+pub struct Write {
+    pub role: Role
+    pub bytes: Vec<u8>
+}
+
+@derive(Eq, Hash)
+pub struct Plan {
+    pub owner: Owner
+    /// Also what the card writes to the fence. Never 0, which stands for "not yet".
+    pub submission: u32
+    pub lanes: u64
+    pub blocks: Blocks
+    /// Everything the card will read, and the zero in the fence. Empty once the submission is released.
+    pub writes: Vec<Write>
+}
+
+@derive(Copy, Eq, Show)
+pub enum BadPlan {
+    /// dispatch/ refuses the launch itself.
+    Launch(dispatch.Refused)
+    /// An input is not as long as `lanes` or its block says.
+    WrongLength(Role)
+    Misaligned(Role)
+    /// Below 4 GiB or past 40 bits, as in dispatch/address.blood.
+    OutOfRange(Role)
+    TooSmall(Role)
+    WrongPlace(Role)
+    /// Two blocks share a page or an allocation.
+    Shared(Role, Role)
+    /// No shader units, or more than any card of this kind has.
+    Units
+    /// 1 MiB or more for 32 threads and their call stack.
+    StackTooLarge
+    /// 0 is no submission.
+    Zero
+}
+
+const FLOOR: u64 = 0x100000000
+const TOP: u64 = 0x10000000000
+const PAGE: u64 = 0x1000
+/// What Mesa assumes where the driver cannot say (nvc0_screen.c:1342). A guard against nonsense, not a
+/// known limit of a GK210.
+const MOST_UNITS: u64 = 16
+/// Where a stack may start, and the steps in which Mesa sizes it (nvc0_screen.c:921-923).
+const STACK_STEP: u64 = 0x20000
+/// Mesa refuses this much and more for one warp of 32 threads (nvc0_screen.c:910-915). The card may well take it.
+const STACK_LIMIT: u64 = 0x100000
+
+/// Checks one launch and writes everything it needs. Nothing is allocated, mapped or sent.
+pub fn plan(owner: Owner, submission: u32, r: Request) -> Plan fails { BadPlan } {
+    if submission == 0 { fail .Zero }
+    let b: view Blocks = r.blocks
+    let made = dispatch.dispatch(dispatch.Request {
+        lanes: r.lanes, scale: r.scale, q: span(b.q), x: span(b.x), out: span(b.out)
+        code: span(b.code), entry: r.entry, bank: span(b.bank), descriptor: span(b.descriptor)
+    }) catch { e => fail .Launch(e) }
+    if r.code.len() != b.code.bytes { fail .WrongLength(.Code) }
+    if r.q.len() != r.lanes { fail .WrongLength(.Q) }
+    if r.x.len() != r.lanes { fail .WrongLength(.X) }
+
+    if r.units == 0 || r.units > MOST_UNITS { fail .Units }
+    let each = stack_per_unit(made.descriptor.view_of())?
+    let words = setup(b, r.units, each)
+    for i in 0..6 { words.push(std.bytes.load_u32_le(made.methods.view_of(), 4 * i)) }
+    // SEMAPHORE_ACT is the method that acts on the three before it. The interrupt behind it is for a driver that waits.
+    send(mut words, SEMAPHORE_ADDRESS_HIGH, [high(b.fence.at), low(b.fence.at), submission, RELEASE, 0])
+
+    for (role, needed, alignment) in [
+        (Role.Stack, stack_total(r.units, each), STACK_STEP), (.Commands, 4 * words.len(), 4),
+        // The card writes all 16. Ours is the first word, nouveau reads no more than that either.
+        (.Fence, 16, 16),
+    ] {
+        let block = match role { .Stack => b.stack, .Commands => b.commands, _ => b.fence }
+        if block.at % alignment != 0 { fail .Misaligned(role) }
+        if block.at < FLOOR || block.at >= TOP || block.bytes > TOP - block.at { fail .OutOfRange(role) }
+        if block.bytes < needed { fail .TooSmall(role) }
+    }
+    let all = b.all()
+    for i in 0..all.len() {
+        let (role, block) = all[i]
+        if block.place != (if role is .Stack { Place.Video } else { .System }) { fail .WrongPlace(role) }
+        for j in 0..i {
+            let (other, earlier) = all[j]
+            if block.backing == earlier.backing || share_page(block, earlier) { fail .Shared(other, role) }
+        }
+    }
+
+    let x = std.bytes.Bytes.with_capacity(4 * r.lanes)
+    for v in r.x { x.push_u32_le(v.to_bits()) }
+    let commands = std.bytes.Bytes.with_capacity(4 * words.len())
+    for w in words { commands.push_u32_le(w) }
+    Plan {
+        owner, submission, lanes: r.lanes, blocks: r.blocks.clone()
+        writes: [
+            Write { role: .Code, bytes: r.code.clone() }, Write { role: .Bank, bytes: made.bank.view_of().to_vec() },
+            Write { role: .Descriptor, bytes: made.descriptor.view_of().to_vec() }, Write { role: .Q, bytes: r.q.clone() },
+            Write { role: .X, bytes: x.into_vec() }, Write { role: .Commands, bytes: commands.into_vec() },
+            Write { role: .Fence, bytes: [0, 0, 0, 0] },
+        ]
+    }
+}
+
+priv fn span(b: Block) -> dispatch.Span { dispatch.Span { base: b.at, bytes: b.bytes } }
+
+/// Unmapping and reuse work on whole pages, so blocks with different lives may not share one.
+/// Only for ranges that are known to end within 40 bits.
+priv fn share_page(a: Block, b: Block) -> bool {
+    a.at / PAGE <= (b.at + b.bytes - 1) / PAGE && b.at / PAGE <= (a.at + a.bytes - 1) / PAGE
+}
+
+/// What the descriptor itself asks for, so the two cannot drift apart: local memory of 32 threads and
+/// one call stack, for each of 64 warps, rounded up to 0x8000 (nvc0_screen.c:910-918).
+priv fn stack_per_unit(descriptor: [u8]) -> u64 fails { BadPlan } {
+    let low: u64 = field(descriptor, 45)
+    let high = field(descriptor, 46)
+    let all = 64 * (32 * (low + high) + field(descriptor, 47))
+    // Before the rounding, which would already lift the largest sizes that Mesa takes to the limit.
+    if all >= 64 * STACK_LIMIT { fail .StackTooLarge }
+    (all + 0x7fff) / 0x8000 * 0x8000
+}
+
+/// For all units, rounded up once more (nvc0_screen.c:919-921). For our kernels `each` is one whole step already.
+priv fn stack_total(units: u64, each: u64) -> u64 { (units * each + STACK_STEP - 1) / STACK_STEP * STACK_STEP }
+
+/// What one unit is told it has: its part of the total, rounded down (nve4_compute.c:101-102, 106-107). For one, two or
+/// three units the last rounding of the total can come back in it, so it is never less than `each` and sometimes more.
+priv fn stack_share(units: u64, each: u64) -> u64 { stack_total(units, each) / units / 0x8000 * 0x8000 }
+
+/// The lower 24 bits of one word. All three sizes sit there.
+priv fn field(descriptor: [u8], word: u64) -> u64 { (std.bytes.load_u32_le(descriptor, 4 * word) & 0xffffff).to_u64() }

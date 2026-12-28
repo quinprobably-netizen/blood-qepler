@@ -1,0 +1,280 @@
+/// One die's half of a request, in a process of its own: one context, one request, then the end.
+///
+/// The session in session.blood is compiled unchanged. It decides every step and every release, and hands out one
+/// driver call at a time. That is where this file comes in:
+///
+/// - `carry_out` makes the call. Some get driver calls of this file's own right behind them: the die's PCI address,
+///   the look at everything staged, a second copy of the output. Their errors count as the call's own, so the session
+///   sees the driver's code and decides what it leaves uncertain.
+/// - `barrier` stands before the launch. If it holds the kernel back, the driver never hears of it, and `withdraw`
+///   tells the session so. Once the launch call was made, whatever it answered, only a synchronize can end it.
+namespace launch
+
+/// The fake library exports this and NVIDIA's driver does not, so this program doesn't start with it by
+/// accident. The lock stops accidents, not somebody who means to.
+priv extern service Lock {
+    fn fake() -> i32 = "k80_fake_driver"
+}
+
+priv extern service Boot {
+    /// `to` is a `struct timespec`: seconds, then nanoseconds.
+    fn read(clock: i32, @ptr mut to: [i64]) -> i32 = "clock_gettime"
+}
+
+priv const CLOCK_BOOTTIME: i32 = 7
+
+/// `CUdevice_attribute` values from CUDA 11.4: domain, bus, device.
+priv const PCI_ADDRESS: [i32; 3] = [50, 33, 34]
+
+/// What stopped the request here, in this file's own words. The session has none for it.
+priv struct Held { step: str, cause: str }
+
+/// What lies on the die, guards included.
+priv struct Sent { to: u64, bytes: Vec<u8> }
+
+priv struct Desk {
+    run: str
+    half: wire.Half
+    /// From then on no kernel starts.
+    until: u64
+    /// What the output holds before the launch.
+    blank: Vec<u8>
+    inbox: std.bytes.Bytes
+    sent: Vec<Sent> = []
+    pci: str = ""
+    digest: str = ""
+    checked: u64 = 0
+    held: Option<Held> = .None
+    /// The first trouble has been told.
+    told: bool = false
+}
+
+/// `worker IMAGE`. The rest comes on stdin. Exit status 0 after DONE, 1 if nobody took it, 3 after FAULT, 4 without the
+/// fake library, 2 if the request makes no sense and nothing was called.
+pub fn main() -> u8 {
+    provide { std.sys.Host, cuda.Api, Lock, Boot, Driver.Native } {
+        // A parent that dies closes our stdout. That may not end this process while it holds a context.
+        std.sys.Process.ignore_sigpipe()
+        if Lock.fake() != 1 { return 4 }
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        let inbox = std.bytes.Bytes.new()
+        let .Some(line) = wire.next_line(mut inbox) else { return 2 }
+        let p = std.json.decode<wire.Prepare>(line) catch { std.json.Bad { .. } => return 2 }
+        let image = std.sys.Fs.read(args[0]) catch { std.sys.IoError { .. } => return 2 }
+        let (case, blank) = case_of(p, move image) catch { Refusal { why } => {
+            std.sys.Stdio.eprintln(why)
+            return 2
+        } }
+        work(case, Desk { run: p.run.clone(), half: p.half.clone(), until: p.until, blank: move blank, inbox: move inbox })
+    }
+}
+
+/// The request for the session, and the blank output.
+priv fn case_of(p: wire.Prepare, move image: Vec<u8>) -> (Case, Vec<u8>) fails { Refusal } {
+    let h = p.half
+    if p.kind != "PREPARE" || p.run.len() != 32 { fail Refusal { why: "expected PREPARE" } }
+    if h.die > 1 || h.scale > std.u32.MAX { fail Refusal { why: "no such die or scale" } }
+    let (manifest, _) = fixture(h.entry) catch { UnknownEntry {} => fail Refusal { why: "unknown entry" } }
+    let q = std.enc.hex_decode_vec(h.q) catch { std.Malformed { .. } => fail Refusal { why: "malformed q" } }
+    let x = std.enc.hex_decode_vec(h.x) catch { std.Malformed { .. } => fail Refusal { why: "malformed x" } }
+    let blank = std.enc.hex_decode_vec(p.blank) catch { std.Malformed { .. } => fail Refusal { why: "malformed blank" } }
+    if q.len() != h.lanes || x.len() != 4 * h.lanes || blank.len() != 4 * h.lanes { fail Refusal { why: "another number of lanes" } }
+    let case = Case {
+        ordinal: h.die.to_i32()
+        manifest: move manifest
+        image: move image
+        q: move q
+        scale: std.f32.from_bits(h.scale.to_u32())
+        x: [std.f32.from_bits(std.bytes.load_u32_le(x, 4 * i)) for i in 0..h.lanes]
+    }
+    (move case, move blank)
+}
+
+/// CLOCK_BOOTTIME, the parent's clock. `std.sys.Clock` stands still while the machine sleeps.
+priv fn boottime() -> u64 needs { Boot } {
+    let time: Vec<i64> = [0, 0]
+    // This cannot fail for a clock that exists. If it does, it is too late for everything.
+    if Boot.read(CLOCK_BOOTTIME, mut time) != 0 { return std.u64.MAX }
+    time[0].to_u64() * 1_000_000_000 + time[1].to_u64()
+}
+
+/// `run` in session.blood, with the stop before the launch.
+priv fn work(case: Case, move desk: Desk) -> u8 needs { Driver, cuda.Api, Boot, std.sys.Stdio } {
+    let s = Session.begin(case)
+    loop {
+        if s.m.troubles.len() > 0 { tell(mut desk, s.m.troubles[0]) }
+        match move Session.next(move s) {
+            .Ask { call, pending } => {
+                let held = call is .Launch { .. } && (try barrier(mut desk)).is_err()
+                s = if held { withdraw(move pending) } else { Pending.settle(move pending, try carry_out(mut desk, call)) }
+            }
+            .Finished(result) => return finish(mut desk, result)
+        }
+    }
+}
+
+/// The launch was asked for and not made. The session counts a kernel as running from the moment it asks, since after
+/// the call nobody could tell. Here it is certain that none started, so there is nothing to synchronize with, and
+/// everything can be given back.
+priv fn withdraw(move p: Pending) -> Session {
+    let Pending { m, step } = move p
+    m.kernel = .Ended
+    Pending.settle(Pending { m: move m, step }, .Err(DriverError { code: NOT_CALLED }))
+}
+
+/// Makes the session's call, and right behind it what this file adds.
+priv fn carry_out(mut desk: Desk, call: Call) -> Reply needs { Driver, cuda.Api } fails { DriverError } {
+    match call {
+        .Attribute { which: .MaxThreadsPerBlock, device } => {
+            let reply = Driver.call(call)?
+            identify(mut desk, device)?
+            reply
+        }
+        .CopyIn { to, bytes } => {
+            let output = bytes[0] == mark(.Out)
+            let filled = bytes.clone()
+            if output { filled.copy_from_slice(GUARD, desk.blank, 0, desk.blank.len()) }
+            let reply = Driver.call(.CopyIn { to, bytes: filled.clone() })?
+            desk.sent.push(Sent { to, bytes: move filled })
+            // The output comes last, so now everything is there.
+            if output { compare(mut desk)? }
+            reply
+        }
+        .CopyOut { from, .. } => .Bytes(collect(mut desk, from)?)
+        _ => Driver.call(call)?
+    }
+}
+
+/// A driver call of this file's own failed. The parent hears which, the session gets the code.
+priv fn Desk.failed(mut desk: Desk, step: str, code: i32) -> DriverError {
+    desk.held = .Some(Held { step: step.clone(), cause: "Driver $code" })
+    DriverError { code }
+}
+
+/// This file will not go on, although no call has failed. With this code the session gives everything back and does
+/// not take the process for damaged.
+priv fn Desk.refused(mut desk: Desk, step: str, cause: str) -> DriverError {
+    desk.held = .Some(Held { step: step.clone(), cause: cause.clone() })
+    DriverError { code: NOT_CALLED }
+}
+
+/// Asked before the die holds anything. The parent compares the two answers.
+priv fn identify(mut desk: Desk, device: i32) needs { cuda.Api } fails { DriverError } {
+    for i in 0..3 {
+        let part = cuda.attribute(device, PCI_ADDRESS[i]) catch { cuda.Refused { code } => fail desk.failed("Identify", code) }
+        if part < 0 { fail desk.refused("Identify", "no PCI address") }
+        if i > 0 { desk.pci.push(":") }
+        desk.pci.push("$part")
+    }
+}
+
+/// One whole allocation, copied over the opposite of `like`. The driver does not say how much it wrote, but a byte that
+/// it left out cannot look like the one in `like`.
+priv fn fetch(from: u64, like: [u8]) -> Vec<u8> needs { Driver, cuda.Api } fails { DriverError } {
+    if Driver.quarantined() { fail DriverError { code: NOT_CALLED } }
+    let copy = flipped(like)
+    cuda.copy_out(mut copy, from) catch { cuda.Refused { code } => fail DriverError { code } }
+    copy
+}
+
+priv fn flipped(bytes: [u8]) -> Vec<u8> { [b ^ 0xff for b in bytes] }
+
+/// Reads every staged buffer back, guards included, and compares it with what was sent. A copy that never arrived
+/// could otherwise leave an earlier request's answer where this one's is expected.
+priv fn compare(mut desk: Desk) needs { Driver, cuda.Api } fails { DriverError } {
+    let staged = std.bytes.Bytes.new()
+    for i in 0..desk.sent.len() {
+        let back = fetch(desk.sent[i].to, desk.sent[i].bytes.view_of()) catch { DriverError { code } => fail desk.failed("Compare", code) }
+        if back != desk.sent[i].bytes { fail desk.refused("Compare", "a staged buffer or its guard is not as sent") }
+        staged.push_bytes(back.view_of()[GUARD..back.len() - GUARD])
+        desk.checked += back.len()
+    }
+    desk.digest = std.enc.hex_32(std.crypto.sha256(staged))
+}
+
+/// A buffer after the kernel, for the session to check. An input has to be as it was sent, so one copy shows all. What
+/// the output should be is not known here, but no byte of it is the one in `blank` or its opposite. It is copied twice.
+/// The first copy goes over the opposite of what was sent. The second goes over the opposite of the first, guards
+/// included, so a byte that it leaves out differs from the first copy, whatever that one holds. Where both agree, both
+/// have what is on the die.
+///
+/// So every byte that gets through has changed on the die since `compare`, and has really been read. That is no proof
+/// that the kernel did it, or that it is right. For the second there is the parent's oracle.
+priv fn collect(mut desk: Desk, from: u64) -> Vec<u8> needs { Driver, cuda.Api } fails { DriverError } {
+    for i in 0..desk.sent.len() {
+        if desk.sent[i].to != from { continue }
+        let back = fetch(from, desk.sent[i].bytes.view_of())?
+        if desk.sent[i].bytes[0] != mark(.Out) { return back }
+        let again = fetch(from, back.view_of())?
+        if back != again { fail desk.refused("Collect", "a copy came back short") }
+        for j in 0..desk.blank.len() {
+            if back[GUARD + j] == desk.blank[j] { fail desk.refused("Collect", "a byte of the output was never written") }
+        }
+        return back
+    }
+    fail desk.refused("Collect", "nothing was sent there")
+}
+
+/// READY, then nothing until the parent has decided for both dies. The clock comes last, with only the launch behind it.
+priv fn barrier(mut desk: Desk) needs { Boot, std.sys.Stdio } fails { DriverError } {
+    let ready = wire.Ready {
+        kind: "READY"
+        run: desk.run.clone()
+        die: desk.half.die
+        pci: desk.pci.clone()
+        digest: desk.digest.clone()
+        checked: desk.checked
+        simulated: true
+        at: boottime()
+    }
+    if !wire.say(std.json.encode(ready)) { fail desk.refused("Barrier", "nobody reads") }
+    let .Some(line) = wire.next_line(mut desk.inbox) else { fail desk.refused("Barrier", "the parent is gone") }
+    let order = std.json.decode<wire.Order>(line) catch { std.json.Bad { .. } => fail desk.refused("Barrier", "malformed order") }
+    if order.run != desk.run || order.die != desk.half.die { fail desk.refused("Barrier", "an order for another run") }
+    if order.kind != "GO" { fail desk.refused("Barrier", "told to stop") }
+    if boottime() >= desk.until { fail desk.refused("Barrier", "too late to start") }
+}
+
+/// Says what went wrong first, once, before the session goes on to release things. A release may hang.
+priv fn tell(mut desk: Desk, first: Trouble) needs { Boot, std.sys.Stdio } {
+    if desk.told { return }
+    desk.told = true
+    let (step, cause) = if desk.held is .Some(h) { (h.step.clone(), h.cause.clone()) } else { ("${first.step}", "${first.cause}") }
+    let _ = wire.say(std.json.encode(wire.Trouble {
+        kind: "TROUBLE", run: desk.run.clone(), die: desk.half.die, step, cause, at: boottime()
+    }))
+}
+
+priv fn finish(mut desk: Desk, result: Result<Vec<f32>, Fault>) -> u8 needs { Driver, Boot, std.sys.Stdio } {
+    match result {
+        .Ok(values) => {
+            let out = std.bytes.Bytes.with_capacity(4 * values.len())
+            for v in values { out.push_u32_le(v.to_bits()) }
+            let done = wire.Done {
+                kind: "DONE"
+                run: desk.run.clone()
+                die: desk.half.die
+                from: desk.half.from
+                lanes: values.len()
+                out: std.enc.hex_str(out)
+                at: boottime()
+            }
+            if wire.say(std.json.encode(done)) { 0 } else { 1 }
+        }
+        .Err(fault) => {
+            tell(mut desk, fault.first)
+            // This process ends now, so nothing can follow. The latch is for form.
+            if fault.quarantined { Driver.quarantine() }
+            let _ = wire.say(std.json.encode(wire.Fault {
+                kind: "FAULT"
+                run: desk.run.clone()
+                die: desk.half.die
+                cleanup: ["$t" for t in fault.cleanup]
+                quarantined: fault.quarantined || Driver.quarantined()
+                at: boottime()
+            }))
+            3
+        }
+    }
+}

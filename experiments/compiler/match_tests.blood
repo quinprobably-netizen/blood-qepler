@@ -1,0 +1,1040 @@
+namespace gpuc
+
+// The recogniser against an oracle that knows nothing about matching. It tries every order and
+// asks only `reorder`, `check_allocation` and `place`.
+
+/// The registers the slots write, by value, for instructions in this order.
+priv fn regs_from(code: Code, slots: Vec<Slot>, order: Vec<u64>) -> Vec<u64> {
+    let regs = [flag_of(c) for c in code.classes]
+    for k in 0..slots.len() {
+        let role = shape(slots[k].op).d
+        let .Reg(r) = slots[k].d else { continue }
+        if role == .Def && code.insts[order[k]].d is .Val(v) { regs[v] = r }
+        if role == .DefFour && code.insts[order[k]].d is .Four(v) { for i in 0..4 { regs[v + i] = r + i } }
+    }
+    regs
+}
+
+priv fn turns_into(code: Code, slots: Vec<Slot>, order: Vec<u64>) -> bool {
+    passes(try {
+        let moved = reorder(code, order)?
+        let regs = regs_from(code, slots, order)
+        check_allocation(moved, regs, limits(ZERO_REG))?
+        if place(moved, regs)? == slots { 0u64 } else { fail Refused { why: .WrongSize } }
+    })
+}
+
+priv fn any_match(code: Code, slots: Vec<Slot>, mut order: Vec<u64>) -> bool {
+    let k = order.len()
+    if k == slots.len() { return turns_into(code, slots, order) }
+    for i in 0..slots.len() {
+        if order.contains(i) || code.insts[i].op != slots[k].op { continue }
+        order.push(i)
+        if any_match(code, slots, mut order) { return true }
+        order.truncate(k)
+    }
+    false
+}
+
+priv fn one_word(op: Op, v: u64) -> Inst { Inst { op, d: .Val(v) } }
+
+/// Six instructions between the stack pointer and EXIT, few forms, so most have an equal
+/// twin. Any value may be pinned, half of a pair or wanted at the end, read or not.
+priv fn small_code(mut state: u64) -> Code {
+    let c = Code { insts: [Inst { op: .StackTop, d: .Val(0), b: .Bank(0x44) }, one_word(.LaneX, 1)], classes: [.Word, .Word], pairs: [], pins: [(0, 1)], live_out: [0] }
+    let words: Vec<u64> = [1]
+    let flag: Option<u64> = .None
+    while c.insts.len() < 7 {
+        let v = c.classes.len()
+        let x = choose(words, mut state)
+        let y = choose(words, mut state)
+        let pick = next_random(mut state) % 15
+        let addresses = c.pairs.clone()
+        if pick < 2 { c.insts.push(one_word(.LaneX, v)) }
+        else if pick > 12 { c.insts.push(Inst { op: if pick == 13 { .SharedLoad32 } else { .ShuffleXor1 }, d: .Val(v), a: .Val(x) }) }
+        else if pick < 4 { c.insts.push(product(v, x, y)) }
+        else if pick < 6 {
+            c.insts.push(Inst { op: .AddLow, d: .Val(v), a: .Val(x), b: .Bank(0x140), carry: .Some(v + 1) })
+            flag = .Some(v + 1)
+        } else if pick < 8 {
+            let .Some(f) = flag else { continue }
+            c.insts.push(Inst { op: .AddHigh, d: .Val(v), a: .Zero, b: .Bank(0x144), carry: .Some(f) })
+        } else if pick < 11 {
+            if addresses.is_empty() || next_random(mut state) % 3 == 0 {
+                if x == y || addresses.find_index({ p => p.0 == x || p.1 == x || p.0 == y || p.1 == y }) is .Some(_) { continue }
+                c.pairs.push((x, y))
+                // Some pairs are never read as one.
+                if next_random(mut state) % 3 == 0 { continue }
+            }
+            let (lo, hi) = c.pairs[c.pairs.len() - 1]
+            if pick == 10 {
+                c.insts.push(Inst { op: .Store32, d: .Val(x), a: .Pair(lo, hi) })
+                continue
+            }
+            c.insts.push(Inst { op: .Load32, d: .Val(v), a: .Pair(lo, hi) })
+        } else {
+            c.insts.push(if pick == 11 { Inst { op: .Barrier } } else { Inst { op: .SharedStore32, d: .Val(x), a: .Val(y) } })
+            continue
+        }
+        words.push(v)
+        c.classes.push(.Word)
+        if pick == 4 || pick == 5 { c.classes.push(.Carry) }
+    }
+    c.insts.push(Inst { op: .Exit })
+    for v in words {
+        if next_random(mut state) % 8 == 0 { c.live_out.push(v) }
+        if next_random(mut state) % 8 == 0 { c.pins.push((v, 1 + next_random(mut state) % 5)) }
+    }
+    c
+}
+
+/// Random registers below 7 that pass the checker, if a few tries find any.
+priv fn small_registers(code: Code, mut state: u64) -> Option<Vec<u64>> {
+    for _ in 0..300 {
+        let regs = [if c == .Word { next_random(mut state) % 7 } else { flag_of(c) } for c in code.classes]
+        for (v, r) in code.pins { regs[v] = r }
+        for (lo, hi) in code.pairs { regs[hi] = regs[lo] + 1 }
+        if passes(try { check_allocation(code, regs, limits(8))?; 0u64 }) { return .Some(regs) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, std.Show)
+priv struct Matched { found: u64 = 0, damaged_found: u64 = 0, damaged_refused: u64 = 0 }
+
+/// One slot given another register below `span`, or two of them exchanged.
+priv fn damaged(slots: Vec<Slot>, span: u64, mut state: u64) -> Vec<Slot> {
+    let out = slots.clone()
+    let k = next_random(mut state) % (out.len() - 1)
+    let r: Field = .Reg(next_random(mut state) % span)
+    match next_random(mut state) % 4 {
+        0 => if out[k].d is .Reg(_) { out[k].d = r },
+        1 => if out[k].a is .Reg(x) && x != ZERO_REG { out[k].a = r },
+        2 => if out[k].b is .Reg(_) { out[k].b = r },
+        _ => {
+            let j = next_random(mut state) % (out.len() - 1)
+            let kept = out[k]
+            out[k] = out[j]
+            out[j] = kept
+        }
+    }
+    out
+}
+
+/// Ask about random small codes, and about three damaged versions of each.
+priv fn small_matches(seed: u64, codes: u64) -> Matched fails { Refused } {
+    let state = seed
+    let seen = Matched {}
+    for _ in 0..codes {
+        let code = small_code(mut state)
+        let moved = reorder(code, random_legal(edges_before(code), carry_chains(code), code.insts.len(), mut state))?
+        let .Some(regs) = small_registers(moved, mut state) else { continue }
+        let slots = place(moved, regs)?
+        let found = recognise(code, slots)?
+        assert place(found.code, found.regs)? == slots
+        seen.found += 1
+        for _ in 0..3 {
+            let bad = damaged(slots, 7, mut state)
+            if bad == slots { continue }
+            let why = refusal(try { recognise(code, bad)?.regs.len() })
+            assert (why is .None) == any_match(code, bad, mut []) && why != .Some(.SearchLimit)
+            if why is .None { seen.damaged_found += 1 } else { seen.damaged_refused += 1 }
+        }
+    }
+    seen
+}
+
+test "match agrees with trying every order" {
+    assert small_matches(2412, 1500)? == Matched { found: 1273, damaged_found: 379, damaged_refused: 1727 }
+}
+
+test "match every order of equal carry chains" {
+    // The setter whose flag nobody reads looks like the other two.
+    let code = three_setters()
+    let regs: Vec<u64> = [0, 2, CARRY, 3, 4, CARRY, 5, 6, CARRY]
+    let orders: Vec<Vec<u64>> = [
+        [0, 1, 2, 3, 4, 5, 6], [0, 1, 2, 5, 3, 4, 6], [0, 3, 4, 1, 2, 5, 6],
+        [0, 3, 4, 5, 1, 2, 6], [0, 5, 1, 2, 3, 4, 6], [0, 5, 3, 4, 1, 2, 6],
+    ]
+    for order in orders {
+        let slots = place(reorder(code, order)?, regs)?
+        let found = recognise(code, slots)?
+        assert place(found.code, found.regs)? == slots
+    }
+    let slots = place(code, regs)?
+    // The third setter inside a chain only changes which of the three is unread.
+    let _ = recognise(code, [slots[k] for k in [0u64, 1, 5, 2, 3, 4, 6]])?
+    // One flag read twice is other code.
+    assert refusal(try { recognise(code, [slots[k] for k in [0u64, 1, 2, 4, 3, 5, 6]])?.regs.len() }) is .Some(.Unmatched(_))
+}
+
+/// Two equal lane reads, written to registers `x` and `y` in this order. Whether some order of
+/// the two values fits, and that nothing else is ever answered.
+priv fn two_reads(pins: Vec<(u64, u64)>, pairs: Vec<(u64, u64)>, live_out: Vec<u64>, x: u64, y: u64) -> bool {
+    let code = Code {
+        insts: [from_lane(0), from_lane(1), Inst { op: .Exit }],
+        classes: [.Word, .Word],
+        pairs: pairs.clone(),
+        pins: pins.clone(),
+        live_out: live_out.clone(),
+    }
+    let slots: Vec<Slot> = [Slot { op: .LaneX, d: .Reg(x) }, Slot { op: .LaneX, d: .Reg(y) }, Slot { op: .Exit }]
+    let why = refusal(try {
+        let found = recognise(code, slots)?
+        assert place(found.code, found.regs)? == slots
+        found.regs.len()
+    })
+    assert why is .None || why is .Some(.Unmatched(_))
+    why is .None
+}
+
+test "match keeps pins, pairs and lasting values" {
+    // With a pin on either value. The matcher gets no second chance after the checkers, so it has
+    // to know every rule they have.
+    assert two_reads([(0, 4)], [], [], 4, 2) && two_reads([(0, 4)], [], [], 2, 4) && two_reads([(1, 4)], [], [], 4, 2)
+    assert two_reads([(0, 4)], [], [], 4, 4) && !two_reads([(0, 4)], [], [], 2, 5)
+    assert two_reads([(0, 4), (1, 5)], [], [], 5, 4) && !two_reads([(0, 4), (1, 4)], [], [], 4, 5)
+    // R1 is only for a value pinned to it.
+    assert !two_reads([], [], [], 1, 2) && two_reads([(1, 1)], [], [], 1, 2) && two_reads([(1, 1)], [], [], 2, 1)
+    // A value kept to the end is the last one in its register.
+    assert two_reads([], [], [0], 3, 3) && two_reads([], [], [1], 3, 3) && !two_reads([], [], [0, 1], 3, 3) && two_reads([], [], [0, 1], 3, 2)
+    // A pair keeps its place even if nothing reads it.
+    assert two_reads([], [(0, 1)], [], 2, 3) && two_reads([], [(0, 1)], [], 3, 2)
+    assert !two_reads([], [(0, 1)], [], 3, 4) && !two_reads([], [(0, 1)], [], 2, 5) && !two_reads([], [(0, 1)], [], 2, 2)
+}
+
+test "match keeps a pair among equal values" {
+    // Three equal reads, two of them a pair. R7 could hold the upper half if R3 did not have to.
+    let code = Code {
+        insts: [from_lane(0), from_lane(1), from_lane(2), Inst { op: .Exit }],
+        classes: [.Word, .Word, .Word],
+        pairs: [(0, 1)],
+        pins: [],
+        live_out: [],
+    }
+    for order in [[2u64, 3, 7], [2, 7, 3], [3, 2, 7], [3, 7, 2], [7, 2, 3], [7, 3, 2]] {
+        let slots: Vec<Slot> = [Slot { op: .LaneX, d: .Reg(r) } for r in order]
+        slots.push(Slot { op: .Exit })
+        let found = recognise(code, slots)?
+        assert place(found.code, found.regs)? == slots
+    }
+}
+
+test "match refuses malformed input" {
+    // A value number past the end trapped.
+    let slots: Vec<Slot> = [Slot { op: .LaneX, d: .Reg(2) }, Slot { op: .Exit }]
+    let good = Code { insts: [from_lane(0), Inst { op: .Exit }], classes: [.Word], pairs: [], pins: [], live_out: [] }
+    let _ = recognise(good, slots)?
+    let bad: Vec<Code> = [
+        Code { insts: [from_lane(99), Inst { op: .Exit }], ..good.clone() },
+        Code { insts: [from_lane(std.u64.MAX), Inst { op: .Exit }], ..good.clone() },
+        Code { insts: [Inst { op: .LaneX }, Inst { op: .Exit }], ..good.clone() },
+        Code { insts: [Inst { op: .LaneX, d: .Val(0), carry: .Some(7) }, Inst { op: .Exit }], ..good.clone() },
+        Code { insts: [Inst { op: .Exit }, from_lane(0)], ..good.clone() },
+        Code { classes: [], ..good.clone() },
+        Code { classes: [.Word, .Word], ..good.clone() },
+        Code { classes: [.Carry], ..good.clone() },
+        Code { pairs: [(0, 9)], ..good.clone() },
+        Code { pins: [(9, 2)], ..good.clone() },
+        Code { live_out: [9], ..good.clone() },
+    ]
+    for code in bad { assert refusal(try { recognise(code, slots)?.regs.len() }) is .Some(.Malformed(_)) }
+    let unread = Code { insts: [product(0, 3, 4), Inst { op: .Exit }], ..good.clone() }
+    assert refusal(try { recognise(unread, slots)?.regs.len() }) == .Some(.Undefined { at: 0, value: 3 })
+    let empty: Vec<Slot> = []
+    assert refusal(try { recognise(Code { insts: [], classes: [], ..good.clone() }, empty)?.regs.len() }) == .Some(.Malformed(0))
+    assert refusal(try { recognise(good, empty)?.regs.len() }) == .Some(.WrongSize)
+
+    // Fields that this form cannot have, and registers that do not exist.
+    let wrong: Vec<Slot> = [
+        Slot { op: .LaneX }, Slot { op: .LaneX, d: .Bank(0) }, Slot { op: .LaneX, d: .Reg(2), a: .Reg(2) },
+        Slot { op: .LaneX, d: .Reg(ZERO_REG) }, Slot { op: .LaneX, d: .Reg(CARRY) }, Slot { op: .LaneX, d: .Reg(std.u64.MAX) },
+        Slot { op: .Load32, d: .Reg(2), a: .Reg(ZERO_REG - 1) }, Slot { op: .Load32, d: .Reg(2), a: .Reg(std.u64.MAX) },
+        Slot { op: .Load32, d: .Reg(2), a: .Reg(4) }, Slot { op: .AddHigh, d: .Reg(2), a: .Reg(ZERO_REG), b: .Bank(0) },
+    ]
+    for x in wrong { assert refusal(try { recognise(good, [x, slots[1]])?.regs.len() }) == .Some(.Unmatched(0)) }
+    // The right form, reading a register that nothing has written yet.
+    let square = Code { insts: [from_lane(0), product(1, 0, 0), Inst { op: .Exit }], classes: [.Word, .Word], ..good.clone() }
+    let early: Vec<Slot> = [slots[0], Slot { op: .MulF32, d: .Reg(3), a: .Reg(2), b: .Reg(9) }, slots[1]]
+    assert refusal(try { recognise(square, early)?.regs.len() }) == .Some(.Unmatched(1))
+}
+
+test "match names the slot that differs" {
+    let code = lower(swap())?
+    let p = as_observed(4)?
+    let slots = place(p.code, p.regs)?
+    for at in 0..slots.len() {
+        let bad = slots.clone()
+        if bad[at].b is .Bank(offset) { bad[at].b = .Bank(offset + 8) }
+        else if bad[at].b is .Imm(x) { bad[at].b = .Imm(x + 1) }
+        else { continue }
+        assert refusal(try { recognise(code, bad)?.regs.len() }) == .Some(.Unmatched(at))
+    }
+}
+
+priv struct Builder { insts: Vec<Inst> = [], words: u64 = 0 }
+
+priv fn Builder.add(mut b: Builder, i: Inst) -> u64 {
+    b.insts.push(Inst { d: .Val(b.words), ..i })
+    b.words += 1
+    b.words - 1
+}
+
+priv fn Builder.pair(mut b: Builder, op: Op, x: u64, y: u64) -> u64 { b.add(Inst { op, a: .Val(x), b: .Val(y) }) }
+
+/// `n` equal shifts of `x`, each multiplied with the next one round.
+priv fn Builder.ring(mut b: Builder, x: u64, n: u64) {
+    let shifts: Vec<u64> = []
+    for _ in 0..n { shifts.push(b.add(Inst { op: .ShlImm, a: .Val(x), b: .Imm(2) })) }
+    for i in 0..n { let _ = b.pair(.MulF32, shifts[i], shifts[(i + 1) % n]) }
+}
+
+/// Two unused readers of `x`, `sums` of them additions.
+priv fn Builder.readers(mut b: Builder, x: u64, sums: u64) {
+    for i in 0..2 { let _ = b.pair(if i < sums { .AddF32 } else { .MulF32 }, x, x) }
+}
+
+const HARD_SHAPES: u64 = 6
+/// Has no near version.
+const PINNED_SHAPE: u64 = 5
+
+/// Unused results in groups where a wrong first guess looks right, because every instruction is
+/// like its twin until its readers are compared. With `near`, one group has the same forms and the
+/// same number of readers and is still different. Registers come with the values.
+priv fn hard_code(shape: u64, groups: u64, near: bool) -> (Code, Vec<u64>) {
+    let b = Builder {}
+    let pins: Vec<(u64, u64)> = []
+    let regs: Vec<u64> = []
+    let root = b.add(Inst { op: .BlockX })
+    // Readers per value, two values per group.
+    let sums: [u64; 4] = if near { [2, 0, 0, 0] } else { [1, 0, 1, 0] }
+    match shape {
+        0 => for g in 0..groups * 2 {
+            let x = b.add(Inst { op: .LaneX })
+            b.readers(x, if g < 4 { sums[g] } else { 1 - g % 2 })
+        },
+        // The same groups under one value.
+        1 => for g in 0..groups * 2 {
+            let x = b.add(Inst { op: .ShlImm, a: .Val(root), b: .Imm(2) })
+            b.readers(x, if g < 4 { sums[g] } else { 1 - g % 2 })
+        },
+        // Every shift is read twice in a ring of six and in two rings of three.
+        2 => for g in 0..groups {
+            b.ring(root, 6)
+            if near && g == 0 { b.ring(root, 6) } else {
+                b.ring(root, 3)
+                b.ring(root, 3)
+            }
+        },
+        // The difference comes first and many equal reads follow.
+        3 => {
+            if near {
+                b.ring(root, 3)
+                b.ring(root, 3)
+            } else { b.ring(root, 6) }
+            for _ in 0..groups * 3 { let _ = b.add(Inst { op: .LaneX }) }
+        }
+        // Two equal unused values with equal arms, and a difference at the end of four of them.
+        4 => {
+            let hubs = [b.add(Inst { op: .LaneX }), b.add(Inst { op: .LaneX })]
+            for g in 0..groups * 2 {
+                let x = b.add(Inst { op: .LaneX })
+                let _ = b.pair(.MulF32, hubs[g / 2 % 2], x)
+                if g < 4 { b.readers(x, sums[g]) }
+            }
+        }
+        // Equal reads. The first third is in R4 by chance, and the last third has to be there.
+        _ => {
+            regs.push(2)
+            for g in 0..groups * 3 {
+                let x = b.add(Inst { op: .LaneX })
+                if g >= groups * 2 { pins.push((x, 4)) }
+                regs.push(if g < groups || g >= groups * 2 { 4 } else { 10 + g })
+            }
+        }
+    }
+    b.insts.push(Inst { op: .Exit })
+    if regs.is_empty() { regs = [v + 2 for v in 0..b.words] }
+    (Code { classes: Vec.filled(b.words, .Word), insts: b.insts, pairs: [], pins, live_out: [] }, regs)
+}
+
+/// Placed in a random legal order.
+priv fn hard_slots(shape: u64, groups: u64, near: bool, mut state: u64) -> Vec<Slot> fails { Refused } {
+    let (code, regs) = hard_code(shape, groups, near)
+    place(reorder(code, random_legal(edges_before(code), [], code.insts.len(), mut state))?, regs)?
+}
+
+test "match hard groups" {
+    let state: u64 = 5
+    for shape in 0..HARD_SHAPES {
+        for groups in [2u64, 3, 5, 8, 14] {
+            // Rings take 24 registers per group.
+            if shape == 2 && groups > 8 { continue }
+            let (code, _) = hard_code(shape, groups, false)
+            let slots = hard_slots(shape, groups, false, mut state)?
+            assert matches_within(code, slots, 12 * groups + 16)
+            // Counting the parts is enough for a no.
+            if shape != PINNED_SHAPE { assert !matches_within(code, hard_slots(shape, groups, true, mut state)?, 2) }
+        }
+    }
+}
+
+test "match pinned reads before free ones" {
+    // Taking any read for a write to R4 can leave a pinned one without a place. With 48 equal
+    // reads, trying the rest in turn would never end.
+    let state: u64 = 6
+    let (code, _) = hard_code(PINNED_SHAPE, 16, false)
+    for _ in 0..4 { let _ = recognise(code, hard_slots(PINNED_SHAPE, 16, false, mut state)?)? }
+}
+
+/// Whether the matcher answers yes within `budget` steps. A yes has to be the slots themselves, and giving up is a failure.
+priv fn matches_within(code: Code, slots: Vec<Slot>, budget: u64) -> bool {
+    let left = budget
+    let why = refusal(try {
+        let found = recognise_within(code, slots, mut left)?
+        assert place(found.code, found.regs)? == slots
+        0u64
+    })
+    assert why is .None || why is .Some(.Unmatched(_))
+    why is .None
+}
+
+/// Equal lane reads, one for each register and written in that order. Among the values are first
+/// `pairs` pairs that nothing reads as one, and then values without a rule. `pins` go to the last ones.
+priv fn lane_reads(pairs: u64, pins: Vec<u64>, regs: Vec<u64>) -> (Code, Vec<Slot>) {
+    let n = regs.len()
+    let slots: Vec<Slot> = [Slot { op: .LaneX, d: .Reg(r) } for r in regs]
+    slots.push(Slot { op: .Exit })
+    let insts = [from_lane(v) for v in 0..n]
+    insts.push(Inst { op: .Exit })
+    let code = Code {
+        insts,
+        classes: Vec.filled(n, .Word),
+        pairs: [(2 * g, 2 * g + 1) for g in 0..pairs],
+        pins: [(n - 1 - at, pins[at]) for at in 0..pins.len()],
+        live_out: [],
+    }
+    (code, slots)
+}
+
+test "match pairs that nothing reads" {
+    // Trying the pairs first on every write to R4, which has no R5 beside
+    // it, took 9! turns.
+    let regs: Vec<u64> = []
+    for _ in 0..9 { regs.append_copy([2, 3]) }
+    regs.append_copy(Vec.filled(9, 4))
+    let (code, slots) = lane_reads(9, [], regs)
+    assert matches_within(code, slots, 100)
+    // One upper half less, with a write to R7 that has no R6.
+    regs[17] = 7
+    assert !matches_within(code, lane_reads(9, [], regs).1, 100)
+
+    // R2 to R5, where every half has a place and still not every pair has one.
+    for (low, high) in [(8u64, 9u64), (9, 8), (4, 13), (13, 4)] {
+        let tight: Vec<u64> = []
+        for _ in 0..low { tight.append_copy([2, 3]) }
+        for _ in 0..high { tight.append_copy([4, 5]) }
+        let (pairs, whole) = lane_reads(17, [], tight)
+        assert matches_within(pairs, whole, 50)
+        // Another R2 for an R4. The halves still find places one by one.
+        tight[tight.len() - 2] = 2
+        assert !matches_within(pairs, lane_reads(17, [], tight).1, 50)
+    }
+}
+
+/// Lane reads, each with an unused shift. A third is in R4 by chance, a third in registers of its
+/// own, and the last third has to be in R4. With `near`, too few are.
+priv fn pinned_with_readers(n: u64, near: bool) -> (Code, Vec<Slot>) fails { Refused } {
+    let b = Builder {}
+    let pins: Vec<(u64, u64)> = []
+    let regs: Vec<u64> = []
+    for g in 0..3 * n {
+        let x = b.add(Inst { op: .LaneX })
+        if g >= 2 * n { pins.push((x, 4)) }
+        regs.push(if g < n || g >= 2 * n { 4 } else { 10 + g })
+        let _ = b.add(Inst { op: .ShlImm, a: .Val(x), b: .Imm(2) })
+        regs.push(60 + g)
+    }
+    b.insts.push(Inst { op: .Exit })
+    let code = Code { classes: Vec.filled(b.words, .Word), insts: b.insts, pairs: [], pins, live_out: [] }
+    // The reads that need no R4 first, so the search meets the others first.
+    let order: Vec<u64> = []
+    for from in [n, 0, 2 * n] { for g in from..from + n { order.append_copy([2 * g, 2 * g + 1]) } }
+    order.push(6 * n)
+    let slots = place(reorder(code, order)?, regs)?
+    if near { for at in 2 * n..4 * n + 2 { if at % 2 == 0 { slots[at].d = .Reg(6) } else { slots[at].a = .Reg(6) } } }
+    (code, slots)
+}
+
+test "match pinned values that are read" {
+    // The shifts are free, but the reads behind them are not.
+    for n in [3u64, 10, 16] {
+        let (code, slots) = pinned_with_readers(n, false)?
+        assert matches_within(code, slots, 4 * n)
+        assert !matches_within(code, pinned_with_readers(n, true)?.1, 4 * n)
+    }
+}
+
+/// Two equal reads with `n` unused shifts each. So many under the first read and under the second go to
+/// R4. In the code a pin says so.
+priv fn shifts_in_r4(n: u64, first: u64, second: u64) -> (Code, Vec<Slot>) {
+    let b = Builder {}
+    let pins: Vec<(u64, u64)> = []
+    let slots: Vec<Slot> = [Slot { op: .LaneX, d: .Reg(2) }, Slot { op: .LaneX, d: .Reg(3) }]
+    let reads = [b.add(Inst { op: .LaneX }), b.add(Inst { op: .LaneX })]
+    for i in 0..n { for side in 0..2 {
+        let v = b.add(Inst { op: .ShlImm, a: .Val(reads[side]), b: .Imm(2) })
+        let in_r4 = i < (if side == 0 { first } else { second })
+        if in_r4 { pins.push((v, 4)) }
+        slots.push(Slot { op: .ShlImm, d: .Reg(if in_r4 { 4 } else { 10 + i }), a: .Reg(2 + side), b: .Imm(2) })
+    } }
+    b.insts.push(Inst { op: .Exit })
+    slots.push(Slot { op: .Exit })
+    (Code { classes: Vec.filled(b.words, .Word), insts: b.insts, pairs: [], pins, live_out: [] }, slots)
+}
+
+test "match pinned readers of equal values" {
+    // Which read is which only shows once their shifts are counted. Then 12 of each still compete.
+    let (code, _) = shifts_in_r4(12, 6, 3)
+    for (first, second, yes) in [(6u64, 3u64, true), (3, 6, true), (4, 9, true), (12, 3, true), (5, 5, false), (12, 2, false), (2, 12, false)] {
+        assert matches_within(code, shifts_in_r4(12, first, second).1, 400) == yes
+    }
+}
+
+/// Unused rings of products, then unused loads of one element.
+priv fn rings_and_loads(sizes: Vec<u64>, loads: u64) -> Kernel {
+    let nodes: Vec<Node> = [.LaneX, .Load { buffer: 0, index: 0 }, .Scalar(1)]
+    for size in sizes {
+        let first = nodes.len()
+        for _ in 0..size { nodes.push(.Mul(1, 2)) }
+        for i in 0..size { nodes.push(.Add(first + i, first + (i + 1) % size)) }
+    }
+    for _ in 0..loads { nodes.push(.Load { buffer: 0, index: 0 }) }
+    Kernel { params: [.Buffer(.F32), .Scalar], lanes: 64, nodes }
+}
+
+test "match unused loads beside a difference" {
+    // The address of a load is a pair written by two instructions. That
+    // says nothing about the rings, and a load that nobody reads must not hide that they differ.
+    let one = lower(rings_and_loads([6], 9))?
+    let two = lower(rings_and_loads([3, 3], 9))?
+    let state: u64 = 7
+    for (code, other) in [(one.clone(), two.clone()), (two, one)] {
+        for _ in 0..3 {
+            let same = reorder(code, random_legal(edges_before(code), carry_chains(code), code.insts.len(), mut state))?
+            assert matches_within(code, place(same, allocate(same, limits(64), 200000)?)?, 200)
+            let near = reorder(other, random_legal(edges_before(other), carry_chains(other), code.insts.len(), mut state))?
+            assert !matches_within(code, place(near, allocate(near, limits(64), 200000)?)?, 200)
+        }
+    }
+}
+
+/// Equal lane reads. Some are in pairs or fours that nothing reads as one, some have an unused shift,
+/// a pin or a use at the end. They come with slots that fit, in a random order. Groups start in the
+/// first `starts` places from R4 on.
+priv fn loose_code(mut state: u64, groups: u64, starts: u64, singles: u64, readers: bool) -> (Code, Vec<Slot>) {
+    let b = Builder {}
+    let pairs: Vec<(u64, u64)> = []
+    let fours: Vec<u64> = []
+    let pins: Vec<(u64, u64)> = []
+    let regs: Vec<u64> = []
+    for _ in 0..groups {
+        let size: u64 = if next_random(mut state) % 4 == 0 { 4 } else { 2 }
+        let start = 4 + size * (next_random(mut state) % starts)
+        if size == 2 { pairs.push((b.words, b.words + 1)) } else { fours.push(b.words) }
+        for i in 0..size {
+            let _ = b.add(Inst { op: .LaneX })
+            regs.push(start + i)
+        }
+    }
+    for _ in 0..singles {
+        let _ = b.add(Inst { op: .LaneX })
+        regs.push(4 + next_random(mut state) % (2 * starts))
+    }
+    let reads = b.words
+    // The shift of each read, if it has one.
+    let shift: Vec<Option<u64>> = [if readers && next_random(mut state) % 3 == 0 { .Some(b.add(Inst { op: .ShlImm, a: .Val(v), b: .Imm(2) })) } else { .None } for v in 0..reads]
+    b.insts.push(Inst { op: .Exit })
+    for v in 0..reads { if next_random(mut state) % 6 == 0 {
+        pins.push((v, regs[v]))
+        if next_random(mut state) % 4 == 0 { pins.push((v, regs[v])) }
+    } }
+    // A shift directly behind its read, so no two values ever meet in one register.
+    let left: Vec<u64> = [v for v in 0..reads]
+    let slots: Vec<Slot> = []
+    let last = Vec.filled(ZERO_REG, FREE)
+    for _ in 0..reads {
+        let v = left.swap_remove(next_random(mut state) % left.len()) catch { NotFound { .. } => break }
+        slots.push(Slot { op: .LaneX, d: .Reg(regs[v]) })
+        last[regs[v]] = v
+        if shift[v] is .Some(_) { slots.push(Slot { op: .ShlImm, d: .Reg(40 + v), a: .Reg(regs[v]), b: .Imm(2) }) }
+    }
+    slots.push(Slot { op: .Exit })
+    let live_out = [v for v in last if v != FREE && next_random(mut state) % 4 == 0]
+    (Code { classes: Vec.filled(b.words, .Word), insts: b.insts, pairs, fours, pins, live_out }, slots)
+}
+
+/// Another register for one lane read and for its shift.
+priv fn moved_read(slots: Vec<Slot>, span: u64, mut state: u64) -> Vec<Slot> {
+    let out = slots.clone()
+    let k = next_random(mut state) % (slots.len() - 1)
+    if out[k].op == .ShlImm { k -= 1 }
+    out[k].d = .Reg(4 + next_random(mut state) % span)
+    if out[k + 1].op == .ShlImm { out[k + 1].a = out[k].d }
+    out
+}
+
+/// Ask about small loose codes and two changed versions of each, and try every order as well.
+priv fn loose_matches(seed: u64, codes: u64) -> Matched {
+    let state = seed
+    let seen = Matched {}
+    for _ in 0..codes {
+        let (code, slots) = loose_code(mut state, 1 + next_random(mut state) % 2, 2, next_random(mut state) % 3, true)
+        if slots.len() <= 8 { ask_twice_more(code, slots, mut state, mut seen) }
+    }
+    seen
+}
+
+/// Slots that fit, and two changed versions of them, which every order decides.
+priv fn ask_twice_more(code: Code, slots: Vec<Slot>, mut state: u64, mut seen: Matched) {
+    assert matches_within(code, slots, 1000)
+    seen.found += 1
+    for _ in 0..2 {
+        let bad = moved_read(slots, 6, mut state)
+        if bad == slots { continue }
+        let yes = matches_within(code, bad, 1000)
+        assert yes == any_match(code, bad, mut [])
+        if yes { seen.damaged_found += 1 } else { seen.damaged_refused += 1 }
+    }
+}
+
+test "match loose groups against every order" {
+    assert loose_matches(7, 150) == Matched { found: 109, damaged_found: 44, damaged_refused: 136 }
+}
+
+/// Larger ones, far too many orders to try. The slots fit, so a no is wrong. How many were found, how
+/// many were given up after `budget` steps, and the most steps for one of those found.
+priv fn loose_answers(seed: u64, codes: u64, groups: u64, budget: u64) -> (u64, u64, u64) {
+    let state = seed
+    let (found, gave_up, most): (u64, u64, u64) = (0, 0, 0)
+    for turn in 0..codes {
+        let (code, slots) = loose_code(mut state, groups, 2 + turn % 5, groups / 2, turn % 2 == 1)
+        let left = budget
+        let why = refusal(try {
+            let p = recognise_within(code, slots, mut left)?
+            assert place(p.code, p.regs)? == slots
+            0u64
+        })
+        assert why is .None || why == .Some(.SearchLimit)
+        if why is .None {
+            found += 1
+            most = std.num.max(most, budget - left)
+        } else { gave_up += 1 }
+    }
+    (found, gave_up, most)
+}
+
+test "match many loose groups" {
+    // With a tenth of the steps that `recognise` allows. Pins and lasting values can still make the
+    // search try one group after the other. The larger tests have some on which it gives up.
+    assert loose_answers(4, 20, 4, 10000) == (20, 0, 52)
+    assert loose_answers(12, 20, 12, 10000) == (20, 0, 1005)
+    assert loose_answers(24, 20, 24, 10000) == (20, 0, 3550)
+}
+
+/// Unread results of three forms, some in pairs or fours, with slots that fit in a random order. Groups
+/// start in the first `starts` places from R4 on, so groups of different forms want the same registers.
+priv fn mixed_code(mut state: u64, groups: u64, starts: u64, singles: u64) -> (Code, Vec<Slot>) {
+    let forms: [(Op, u64); 4] = [(.LaneX, 0), (.BlockX, 0), (.MovImm, 4), (.LaneX, 0)]
+    let b = Builder {}
+    let pairs: Vec<(u64, u64)> = []
+    let fours: Vec<u64> = []
+    let slots: Vec<Slot> = []
+    for g in 0..groups + singles {
+        let size: u64 = if g >= groups { 1 } else if next_random(mut state) % 4 == 0 { 4 } else { 2 }
+        let start = 4 + size * (next_random(mut state) % (starts * 4 / size))
+        if size == 2 { pairs.push((b.words, b.words + 1)) }
+        if size == 4 { fours.push(b.words) }
+        for i in 0..size {
+            let (op, x) = forms[next_random(mut state) % 4]
+            let _ = b.add(if op == .MovImm { Inst { op, b: .Imm(x) } } else { Inst { op } })
+            slots.push(Slot { op, d: .Reg(start + i), b: if op == .MovImm { .Imm(x) } else { .Absent } })
+        }
+    }
+    b.insts.push(Inst { op: .Exit })
+    let mixed = [slots[i] for i in shuffled(slots.len(), mut state)]
+    mixed.push(Slot { op: .Exit })
+    (Code { classes: Vec.filled(b.words, .Word), insts: b.insts, pairs, fours, pins: [], live_out: [] }, mixed)
+}
+
+priv fn mixed_matches(seed: u64, codes: u64) -> Matched {
+    let state = seed
+    let seen = Matched {}
+    for _ in 0..codes {
+        let (code, slots) = mixed_code(mut state, 1 + next_random(mut state) % 3, 1, next_random(mut state) % 3)
+        if slots.len() <= 8 { ask_twice_more(code, slots, mut state, mut seen) }
+    }
+    seen
+}
+
+/// Pairs of two forms with the same lower half and other upper halves. Each of `shared` places has one
+/// of all three, and each form has a place of its own for `own` pairs, with more lower halves than that.
+priv fn two_forms(pairs: u64, shared: u64, own: u64, more: u64) -> (Code, Vec<Slot>) {
+    let (low, high, other) = (Inst { op: .LaneX }, Inst { op: .BlockX }, Inst { op: .MovImm, b: .Imm(4) })
+    let b = Builder {}
+    for upper in [high, other] { for _ in 0..pairs {
+        let _ = b.add(low)
+        let _ = b.add(upper)
+    } }
+    let slots: Vec<Slot> = []
+    let write = [Slot { op: .LaneX }, Slot { op: .BlockX }, Slot { op: .MovImm, b: .Imm(4) }]
+    for at in 0..shared { for i in 0..3 { slots.push(Slot { d: .Reg(4 + 2 * at + std.num.min(i, 1)), ..write[i] }) } }
+    for i in 1u64..3 {
+        for _ in 0..own + more { slots.push(Slot { d: .Reg(40 + 2 * i), ..write[0] }) }
+        for _ in 0..own { slots.push(Slot { d: .Reg(41 + 2 * i), ..write[i] }) }
+    }
+    // Whatever is left over belongs to no pair.
+    for (upper, count) in [(low, shared + 2 * (own + more) - 2 * pairs), (high, shared + own - pairs), (other, shared + own - pairs)] { for _ in 0..count { let _ = b.add(upper) } }
+    b.insts.push(Inst { op: .Exit })
+    slots.push(Slot { op: .Exit })
+    (Code { classes: Vec.filled(b.words, .Word), insts: b.insts, pairs: [(2 * g, 2 * g + 1) for g in 0..2 * pairs], pins: [], live_out: [] }, slots)
+}
+
+test "match pairs of two forms in the same places" {
+    // Either form alone has 13 places for its 10 pairs. Together they have 18 for 20, and
+    // no register shows it alone: 20 lower halves have 20 places. 47 instructions, and 500 steps were not enough.
+    let (code, slots) = two_forms(10, 8, 5, 1)
+    assert code.insts.len() == 47 && !matches_within(code, slots, 5)
+    // With one place more for each form it just fits.
+    for (pairs, shared, own, yes) in [(10u64, 8u64, 6u64, true), (10, 8, 5, false), (10, 9, 5, false), (10, 10, 5, true), (20, 16, 12, true), (20, 16, 11, false), (24, 6, 20, false), (23, 6, 20, true)] {
+        let (code, slots) = two_forms(pairs, shared, own, 1)
+        assert matches_within(code, slots, 300) == yes
+    }
+}
+
+/// Groups by the forms of their values, and slots by form and register. What the groups leave over are lone
+/// reads. Every form reads another argument.
+priv fn formed(groups: Vec<Vec<u64>>, writes: Vec<(u64, u64)>) -> (Code, Vec<Slot>) {
+    let b = Builder {}
+    let pairs: Vec<(u64, u64)> = []
+    let fours: Vec<u64> = []
+    let left: Vec<u64> = [f for (f, _) in writes]
+    for g in groups {
+        if g.len() == 2 { pairs.push((b.words, b.words + 1)) } else { fours.push(b.words) }
+        for f in g {
+            let _ = b.add(Inst { op: .StackTop, b: .Bank(0x44 + 4 * f) })
+            let _ = left.swap_remove(left.find_index({ x => x == f }) ?? 0) catch { NotFound { .. } => 0 }
+        }
+    }
+    for f in left { let _ = b.add(Inst { op: .StackTop, b: .Bank(0x44 + 4 * f) }) }
+    b.insts.push(Inst { op: .Exit })
+    let slots: Vec<Slot> = [Slot { op: .StackTop, d: .Reg(r), b: .Bank(0x44 + 4 * f) } for (f, r) in writes]
+    slots.push(Slot { op: .Exit })
+    (Code { classes: Vec.filled(b.words, .Word), insts: b.insts, pairs, fours, pins: [], live_out: [] }, slots)
+}
+
+/// Pairs of the forms 1, 2 and 3 below form 0. Of the pairs of registers, `two` have one slot each for the
+/// forms 1 and 2 and two for form 0, and `one` have the forms 1 and 3 and one slot for form 0.
+priv fn shared_upper_half(pairs: [u64; 3], two: u64, one: u64) -> (Code, Vec<Slot>) {
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..3 { for _ in 0..pairs[i] { groups.push([i + 1, 0]) } }
+    let writes: Vec<(u64, u64)> = []
+    for at in 0..two { writes.append_copy([(1, 4 + 2 * at), (2, 4 + 2 * at), (0, 5 + 2 * at), (0, 5 + 2 * at)]) }
+    for at in two..two + one { writes.append_copy([(1, 4 + 2 * at), (3, 4 + 2 * at), (0, 5 + 2 * at)]) }
+    formed(groups, writes)
+}
+
+test "match pairs that share the upper half" {
+    // The pairs of form 3 fill three of the last four places. That leaves seven for the ten
+    // pairs of form 1, and each form alone has room. 37 instructions, and 100,000 steps were not enough.
+    let (code, slots) = shared_upper_half([10, 2, 3], 6, 4)
+    assert code.insts.len() == 37 && !matches_within(code, slots, 5)
+    for (pairs, two, one, yes) in [([7u64, 2, 3], 6u64, 4u64, true), ([8, 2, 3], 6, 4, false), ([7, 6, 3], 6, 4, true), ([10, 6, 0], 6, 4, true), ([9, 6, 1], 6, 4, true), ([10, 5, 1], 6, 4, false), ([31, 20, 9], 20, 20, true), ([32, 20, 9], 20, 20, false)] {
+        let (code, slots) = shared_upper_half(pairs, two, one)
+        assert matches_within(code, slots, 400) == yes
+    }
+}
+
+test "match without looks for room" {
+    // Then the flow over all sorts has to do. It proves what it proved before, and no more.
+    for (pairs, shared, own, yes) in [(10u64, 8u64, 5u64, false), (10, 9, 5, false), (20, 16, 11, false), (10, 8, 6, true), (23, 6, 20, true)] {
+        let (code, slots) = two_forms(pairs, shared, own, 1)
+        let m = start_match(code, slots, 100)?
+        m.looks = 0
+        assert with_room(code, mut m) is .Some(_) == yes
+    }
+}
+
+/// Reads of the argument area, one form for each offset. Fours have the forms 0, 1, 2 and 4, and pairs have
+/// form 0 and another one. The slots come by form, which gives the kinds the same numbers.
+priv fn fours_and_pairs(fours: Vec<u64>, pairs: Vec<(u64, u64)>, rest: Vec<(u64, u64)>) -> (Code, Vec<Slot>) {
+    let reads: Vec<(u64, u64)> = []
+    for r in fours { reads.append_copy([(0, r), (1, r + 1), (2, r + 2), (4, r + 3)]) }
+    for (form, r) in pairs { reads.append_copy([(0, r), (form, r + 1)]) }
+    reads.append_copy(rest)
+    let b = Builder {}
+    for (form, _) in reads { let _ = b.add(Inst { op: .StackTop, b: .Bank(0x44 + 4 * form) }) }
+    b.insts.push(Inst { op: .Exit })
+    let sorted: Vec<Slot> = []
+    for form in 0..5 { for (of, r) in reads { if of == form { sorted.push(Slot { op: .StackTop, d: .Reg(r), b: .Bank(0x44 + 4 * form) }) } } }
+    sorted.push(Slot { op: .Exit })
+    let first = 4 * fours.len()
+    (Code {
+        classes: Vec.filled(b.words, .Word),
+        insts: b.insts,
+        pairs: [(first + 2 * g, first + 2 * g + 1) for g in 0..pairs.len()],
+        fours: [4 * g for g in 0..fours.len()],
+        pins: [],
+        live_out: [],
+    }, sorted)
+}
+
+test "match fours and pairs with the same numbers" {
+    // The fours have kinds 0, 1, 2 and 4 and start at R8 or R12. The pairs have kinds 0 and 1
+    // and start at R2, R4, R8 or R12. Written one after the other, both lists are the same.
+    let (code, slots) = fours_and_pairs([8, 12], [(1, 2), (1, 4)], [(3, 20)])
+    let m = start_match(code, slots, 100)?
+    let lists = [[m.kind[code.insts.len() + m.writer[v].node] for v in g.values] for g in m.groups]
+    for at in 0..lists.len() { lists[at].append_copy(m.groups[at].starts) }
+    for list in lists { assert list == [0u64, 1, 2, 4, 8, 12] }
+    assert sort_of(m, m.groups[0]) != sort_of(m, m.groups[2])
+    assert matches_within(code, slots, 100)
+}
+
+test "match mixed groups against every order" {
+    assert mixed_matches(7, 200) == Matched { found: 128, damaged_found: 55, damaged_refused: 159 }
+    // Larger ones, where the slots fit, so a no is wrong.
+    let state: u64 = 11
+    let (gave_up, most): (u64, u64) = (0, 0)
+    for turn in 0..60 {
+        let (code, slots) = mixed_code(mut state, 4 + turn % 9, 1 + turn % 3, turn % 7)
+        let left: u64 = 2000
+        let why = refusal(try { recognise_within(code, slots, mut left)?.regs.len() })
+        assert why is .None || why == .Some(.SearchLimit)
+        if why is .Some(_) { gave_up += 1 }
+        most = std.num.max(most, 2000 - left)
+    }
+    assert (gave_up, most) == (0, 95)
+}
+
+/// Rings, and pairs and lone reads that have nothing to do with them.
+priv fn rings_beside(sizes: Vec<u64>, pairs: u64, regs: Vec<u64>) -> (Code, Vec<Slot>) {
+    let b = Builder {}
+    let root = b.add(Inst { op: .BlockX })
+    for n in sizes { b.ring(root, n) }
+    let first = b.words
+    let slots: Vec<Slot> = []
+    for i in b.insts { slots.push(Slot { op: i.op, d: moved_up(i.d), a: moved_up(i.a), b: moved_up(i.b) }) }
+    for r in regs {
+        let _ = b.add(Inst { op: .LaneX })
+        slots.push(Slot { op: .LaneX, d: .Reg(r) })
+    }
+    b.insts.push(Inst { op: .Exit })
+    slots.push(Slot { op: .Exit })
+    (Code { classes: Vec.filled(b.words, .Word), insts: b.insts, pairs: [(first + 2 * g, first + 2 * g + 1) for g in 0..pairs], pins: [], live_out: [] }, slots)
+}
+
+priv fn moved_up(a: Arg) -> Field {
+    match a {
+        .Val(v) => .Reg(100 + v),
+        .Imm(x) => .Imm(x),
+        _ => .Absent,
+    }
+}
+
+test "match groups beside pins and lasting values" {
+    // Groups of equal reads that nothing reads as one, with everything that can rule a register out.
+    let lanes = Code { insts: [], classes: [], pairs: [(0, 1)], pins: [], live_out: [] }
+    let cases: Vec<(Code, Vec<u64>, bool)> = [
+        (lanes.clone(), [0, 1], false), // R1 is for the stack pointer
+        (Code { pins: [(1, 1)], ..lanes.clone() }, [0, 1], true),
+        (Code { pins: [(0, 2), (0, 4)], ..lanes.clone() }, [2, 3], false),
+        (Code { pins: [(0, 2), (0, 4)], pairs: [], ..lanes.clone() }, [2, 4], false),
+        (Code { pins: [(0, 2), (1, 5)], ..lanes.clone() }, [2, 3], false),
+        (Code { pins: [(0, 2), (0, 2)], live_out: [0], ..lanes.clone() }, [2, 3], true),
+        (lanes.clone(), [252, 253], true),
+        (lanes.clone(), [254, 2], false),
+        (lanes.clone(), [3, 4], false),
+        (Code { pairs: [], fours: [0], ..lanes.clone() }, [248, 249, 250, 251], true),
+        (Code { pairs: [], fours: [0], ..lanes.clone() }, [251, 252, 253, 254], false),
+        // Only the last write to R2 lasts.
+        (Code { pairs: [(0, 1), (2, 3)], live_out: [0], ..lanes.clone() }, [2, 3, 2, 3], true),
+        (Code { pairs: [(0, 1), (2, 3)], live_out: [0, 2], ..lanes.clone() }, [2, 3, 2, 3], false),
+    ]
+    for (rules, regs, yes) in cases {
+        let (plain, slots) = lane_reads(0, [], regs)
+        let code = Code { insts: plain.insts.clone(), classes: plain.classes.clone(), ..rules.clone() }
+        assert matches_within(code, slots, 100) == yes && any_match(code, slots, mut []) == yes
+    }
+}
+
+test "match groups whose values are read apart" {
+    // The store reads the first value, so its register is known. The second is an unused read.
+    let half = Code {
+        insts: [
+            from_lane(0), from_lane(1), from_lane(2), from_lane(3), Inst { op: .Load32, d: .Val(4), a: .Pair(2, 3) },
+            Inst { op: .Store32, d: .Val(0), a: .Pair(2, 3) }, Inst { op: .Exit },
+        ],
+        classes: Vec.filled(5, .Word),
+        pairs: [(2, 3), (0, 1)],
+        pins: [],
+        live_out: [],
+    }
+    for (low, high, first, turned) in [(4u64, 5u64, true, false), (4, 7, false, false), (5, 4, false, true), (6, 7, true, false), (5, 6, false, false)] {
+        let slots = place(half, [low, high, 8, 9, 10])?
+        assert matches_within(half, slots, 100) == first && any_match(half, slots, mut []) == first
+        let other = Code { pairs: [(2, 3), (1, 0)], ..half.clone() }
+        assert matches_within(other, slots, 100) == turned && any_match(other, slots, mut []) == turned
+    }
+    // Both are read, by a shift and by another instruction or by a second shift. In the last two, one value of
+    // the pair is the shift of the other, and the shift in R5 has to be the one of R4.
+    let shift = Inst { op: .ShlImm, b: .Imm(2) }
+    let read = Code { insts: [from_lane(0), from_lane(1), Inst { d: .Val(2), a: .Val(0), ..shift }, Inst { op: .XorImm, d: .Val(3), a: .Val(1), b: .Imm(32) }, Inst { op: .Exit }], classes: Vec.filled(4, .Word), pairs: [(0, 1)], pins: [], live_out: [] }
+    let same = Code { insts: [from_lane(0), Inst { d: .Val(1), a: .Val(0), ..shift }, from_lane(2), Inst { d: .Val(3), a: .Val(2), ..shift }, Inst { op: .Exit }], ..read.clone() }
+    for (code, regs, yes) in [(read.clone(), [4u64, 5, 10, 11], true), (read, [4, 7, 10, 11], false), (same.clone(), [2, 7, 4, 5], true), (same, [2, 5, 4, 3], false)] {
+        let slots = place(code, [r for r in regs])?
+        assert matches_within(code, slots, 100) == yes && any_match(code, slots, mut []) == yes
+    }
+}
+
+test "match parts that share nothing" {
+    // Two loose pairs written crosswise, two lone reads and a ring. Each part alone decides whether
+    // it fits, and one that does not is never hidden by one that does.
+    let fits: Vec<u64> = [3, 6, 9, 2, 7, 8]
+    let cases: Vec<(Vec<u64>, Vec<u64>, bool)> = [
+        ([6u64], fits.clone(), true),
+        ([6], [3, 6, 9, 2, 9, 8], true),        // the pairs are R2 and R8 now, and R6 and a second R9 are alone
+        ([6], [3, 6, 9, 2, 5, 9], false),       // only R2 has a partner
+        ([3, 3], fits.clone(), false),
+        ([3, 3], [3, 6, 9, 2, 5, 9], false),
+    ]
+    for (sizes, regs, yes) in cases {
+        let (code, _) = rings_beside([6], 2, fits)
+        assert matches_within(code, rings_beside(sizes, 2, regs).1, 200) == yes
+    }
+}
+
+test "match keeps equal accesses on their side" {
+    // Two equal reads, then something that no read may cross, then a third. The second read has to be in R7.
+    // It comes first in the slots, and the third is in R7 as well. A matcher that does not know the sides
+    // takes the wrong two, and `reorder` refuses what it found.
+    let cases: Vec<(Inst, Inst)> = [
+        (Inst { op: .Load32, a: .Pair(0, 1) }, Inst { op: .Store32, d: .Val(0), a: .Pair(0, 1) }),
+        (Inst { op: .Load32, a: .Pair(0, 1) }, Inst { op: .Barrier }),
+        (Inst { op: .SharedLoad32, a: .Val(0) }, Inst { op: .SharedStore32, d: .Val(0), a: .Val(1) }),
+        (Inst { op: .SharedLoad32, a: .Val(0) }, Inst { op: .Barrier }),
+        (Inst { op: .ShuffleXor1, a: .Val(0) }, Inst { op: .Barrier }),
+        (Inst { op: .BlockX }, Inst { op: .ExitIf, pred: .Some(5) }),
+    ]
+    for (read, middle) in cases {
+        // A test has to be read, so only the exit gets one. The others have a shift in its place.
+        let tests = middle.op == .ExitIf
+        let code = Code {
+            insts: [
+                from_lane(0), from_lane(1),
+                if tests { Inst { op: .TestAtLeast, a: .Val(0), b: .Imm(7), pred: .Some(5) } } else { Inst { op: .ShlImm, d: .Val(5), a: .Val(0), b: .Imm(7) } },
+                Inst { d: .Val(2), ..read }, Inst { d: .Val(3), ..read }, middle, Inst { d: .Val(4), ..read }, Inst { op: .Exit },
+            ],
+            classes: [.Word, .Word, .Word, .Word, .Word, if tests { .Pred } else { .Word }],
+            pairs: [(0, 1)],
+            pins: [(3, 7)],
+            live_out: [],
+        }
+        let slots = place(reorder(code, [0, 1, 2, 4, 3, 5, 6, 7])?, [2, 3, 5, 7, 7, if tests { PRED } else { 9 }])?
+        assert matches_within(code, slots, 20)
+        // With R7 only in the second slot, and then in none.
+        slots[4].d = .Reg(7)
+        slots[6].d = .Reg(5)
+        slots[3].d = .Reg(5)
+        assert matches_within(code, slots, 20)
+        slots[4].d = .Reg(6)
+        assert !matches_within(code, slots, 20)
+    }
+}
+
+/// The numbers below n in any order.
+priv fn shuffled(n: u64, mut state: u64) -> Vec<u64> {
+    let out = [i for i in 0..n]
+    for i in 0..n {
+        let j = i + next_random(mut state) % (n - i)
+        let kept = out[i]
+        out[i] = out[j]
+        out[j] = kept
+    }
+    out
+}
+
+/// `n` equal shifts, products of each with the one that `products` names, and sums the same way. Every
+/// shift is read four times in the same places, so no count tells one from another. One value in
+/// `rare` has to keep its register, none if that is 0. Registers go by value.
+priv fn woven(products: Vec<u64>, sums: Vec<u64>, rare: u64, mut state: u64) -> (Code, Vec<Slot>) fails { Refused } {
+    let b = Builder {}
+    let root = b.add(Inst { op: .BlockX })
+    let shifts = [b.add(Inst { op: .ShlImm, a: .Val(root), b: .Imm(2) }) for _ in products]
+    for i in 0..products.len() { let _ = b.pair(.MulF32, shifts[i], shifts[products[i]]) }
+    for i in 0..sums.len() { let _ = b.pair(.AddF32, shifts[i], shifts[sums[i]]) }
+    b.insts.push(Inst { op: .Exit })
+    let pins: Vec<(u64, u64)> = [(v, v + 2) for v in 0..b.words if rare > 0 && next_random(mut state) % rare == 0]
+    let code = Code { classes: Vec.filled(b.words, .Word), insts: b.insts, pairs: [], pins, live_out: [] }
+    let moved = reorder(code, random_legal(edges_before(code), [], code.insts.len(), mut state))?
+    (code, place(moved, [v + 2 for v in 0..b.words])?)
+}
+
+priv fn exchanged(f: Field, x: u64, y: u64) -> Field { if f == .Reg(x) { .Reg(y) } else if f == .Reg(y) { .Reg(x) } else { f } }
+
+/// Ask about small ones and one changed version of each, and try every order as well.
+priv fn woven_matches(seed: u64, codes: u64) -> Matched fails { Refused } {
+    let state = seed
+    let seen = Matched {}
+    for turn in 0..codes {
+        let (products, sums) = (shuffled(3, mut state), shuffled(3, mut state))
+        let (code, slots) = woven(products, sums, 4 * (turn % 2), mut state)?
+        assert matches_within(code, slots, 100)
+        seen.found += 1
+        // The same with the registers of two values exchanged, or with another product or sum.
+        if turn % 4 < 2 {
+            let (x, y) = (2 + next_random(mut state) % 10, 2 + next_random(mut state) % 10)
+            slots = [Slot { op: s.op, d: exchanged(s.d, x, y), a: exchanged(s.a, x, y), b: exchanged(s.b, x, y) } for s in slots]
+        } else { slots = woven(shuffled(3, mut state), shuffled(3, mut state), 0, mut state)?.1 }
+        let yes = matches_within(code, slots, 100)
+        assert yes == any_match(code, slots, mut [])
+        if yes { seen.damaged_found += 1 } else { seen.damaged_refused += 1 }
+    }
+    seen
+}
+
+test "match woven codes against every order" {
+    assert woven_matches(11, 120)? == Matched { found: 120, damaged_found: 54, damaged_refused: 66 }
+}
+
+test "match woven results" {
+    // Up to 120 unused results in one piece. A wrong start shows only on the way through, and then all of
+    // it has to be taken back. In every second code a fifth of the values are pinned.
+    let state: u64 = 12
+    for n in [8u64, 16, 40] { for turn in 0u64..12 {
+        let (products, sums) = (shuffled(n, mut state), shuffled(n, mut state))
+        let (code, slots) = woven(products, sums, 5 * (turn % 2), mut state)?
+        assert matches_within(code, slots, 6 * n)
+        // Two sums read each other's value. Everything else still fits.
+        let i = next_random(mut state) % (n - 1)
+        let kept = sums[i]
+        sums[i] = sums[i + 1]
+        sums[i + 1] = kept
+        assert !matches_within(code, woven(products, sums, 0, mut state)?.1, 6 * n)
+    } }
+}
+
+test "match keeps the frozen sections" {
+    // SHA-256 of `gpuc section NAME`, as in ../compiler_check/words.sha256.
+    let frozen: [str; 5] = [
+        "004fe9fa88ef1d84d7d3ca8d19e499f8658aa487f2a0a7c0696294f8facb7196",
+        "de6fe41338561ee3aff91b3537971f541d00fb71e82e210b2f181cb1d9db9f94",
+        "ef96e538fa154ebe66fc9ebc40ca7e234db7c2e3f89ee9f8aa340f850548a9c6",
+        "b169dfe08aa8a86105a36564217b735856365dc2c51c1947aa12e0fb6cb2f75c",
+        "3a173ff85bf3a8659395e59916189e39651a8fb80c01cbc3c3217b1e886bce54",
+    ]
+    for i in 0..5 {
+        let text = answer(["section", NAMES[i].clone()])?
+        assert std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text).view_of())) == frozen[i]
+    }
+}

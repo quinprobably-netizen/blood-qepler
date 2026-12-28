@@ -1,0 +1,406 @@
+namespace q8bind
+
+// No driver here, so these run with `--engine vm`. Expected numbers are spelled out.
+
+/// (slice, entry, blocks, bytes of its rows, bytes of its result, registers): every half, then both whole reductions.
+priv fn slices() -> Vec<(q8.Slice, str, u32, u64, u64, u32)> {
+    let all: Vec<(q8.Slice, str, u32, u64, u64, u32)> = []
+    for (count, from, fours, entry, blocks, rows, out, registers) in [
+        (2u32, 0u32, 3328u32, "q8_slice2_3328", 13u32, 106496u64, 53248u64, 16u32), (2, 3328, 3328, "q8_slice2_3328", 13, 106496, 53248, 16),
+        (2, 0, 3405, "q8_slice2_3405", 14, 108960, 54480, 16), (2, 3405, 3251, "q8_slice2_3251", 13, 104032, 52016, 16),
+        (8, 0, 512, "q8_slice8_512", 2, 65536, 8192, 37), (8, 512, 333, "q8_slice8_333", 2, 42624, 5328, 37),
+        (8, 0, 423, "q8_slice8_423", 2, 54144, 6768, 37), (8, 423, 422, "q8_slice8_422", 2, 54016, 6752, 37),
+        (2, 0, 6656, "q8_panels2", 26, 212992, 106496, 16), (8, 0, 845, "q8_panels8", 4, 108160, 13520, 37),
+    ] { all.push((q8.Slice { count, from, fours }, entry.clone(), blocks, rows, out, registers)) }
+    all
+}
+
+/// No image has these, though the sizes of some are right.
+priv fn unknown() -> Vec<q8.Slice> {
+    let all: Vec<q8.Slice> = []
+    for (count, from, fours) in [
+        (8u32, 0u32, 333u32), (8, 333, 512), (8, 512, 512), (8, 0, 422), (2, 0, 3251), (2, 1, 6656), (2, 0, 6657), (4, 0, 512),
+        (0, 0, 0), (8, 0, 0), (2, 0, 0), (8, 845, 0), (8, 0xffffffff, 512), (8, 0, 0xffffffff), (0x80000000, 0, 0x80000000),
+    ] { all.push(q8.Slice { count, from, fours }) }
+    all
+}
+
+priv fn why(t: Trouble) -> str {
+    match t.cause {
+        .Driver(code) => "${t.step}: driver $code"
+        .Refused(text) => "${t.step}: $text"
+        .Stopped => "${t.step}: stopped"
+    }
+}
+
+test "every image is its reference, and no other bytes are" {
+    for (slice, entry, _, _, _, _) in slices() {
+        let image = image_of(slice, entry_of(slice)?)?
+        assert entry_of(slice)? == entry && pinned(entry, image.view_of())
+        assert !pinned("$entry ", image.view_of())
+        for (_, other, _, _, _, _) in slices() { if other != entry { assert !pinned(other, image.view_of()) } }
+        // One bit in every 97th byte, one byte short and one more.
+        for i in 0..image.len() / 97 {
+            image[97 * i] = image[97 * i] ^ 1
+            assert !pinned(entry, image.view_of())
+            image[97 * i] = image[97 * i] ^ 1
+        }
+        assert !pinned(entry, image.view_of()[0..image.len() - 1])
+        image.push(0)
+        assert !pinned(entry, image.view_of())
+    }
+}
+
+priv fn planned(slice: q8.Slice, entry: str, blocks: u32) -> q8.Launch {
+    q8.Launch { session: 1, symbol: entry.clone(), grid: [blocks, 1, 1], block: [256, 1, 1], args: [16, 0x100000], offsets: [0, 8], tail: 0 }
+}
+
+priv fn matched(g: Geometry, launch: q8.Launch) -> str {
+    fits_image(g, launch) catch { t => return why(t) }
+    "fits"
+}
+
+test "every image wants the launch it gets" {
+    for (slice, entry, blocks, _, _, registers) in slices() {
+        let g = geometry_of(image_of(slice, entry)?.view_of())?
+        assert g == Geometry {
+            entry: .Some(entry.clone()), block: .Some([256, 1, 1]), area: .Some(16), registers, shared: 0
+            // ptxas lists the last parameter first.
+            params: [Param { index: 1, offset: 8, bytes: 8 }, Param { index: 0, offset: 0, bytes: 8 }]
+        }
+        let launch = planned(slice, entry, blocks)
+        assert matched(g, launch) == "fits"
+        assert matched(g, q8.Launch { symbol: "$entry ", ..launch.clone() }) == "Step.Check: the image has another entry"
+        for block in [[255u32, 1, 1], [512, 1, 1], [256, 2, 1], [256, 1, 0]] {
+            assert matched(g, q8.Launch { block, ..launch.clone() }) == "Step.Check: the image was compiled for another block"
+        }
+        let other = "Step.Check: the image takes other parameters"
+        for offsets in [[0u32, 4], [8, 0], [8, 16], [8, 8], [0, 0]] { assert matched(g, q8.Launch { offsets, ..launch.clone() }) == other }
+        let (part, out) = (Param { index: 0, offset: 0, bytes: 8 }, Param { index: 1, offset: 8, bytes: 8 })
+        let lists: Vec<Vec<Param>> = [
+            [], [part], [part, part], [part, Param { bytes: 4, ..out }], [part, Param { index: 0, ..out }], [part, out, Param { index: 2, offset: 16, bytes: 4 }],
+        ]
+        for params in lists { assert matched(Geometry { params: params.clone(), ..g.clone() }, launch) == other }
+        for area in [Option<u32>.None, .Some(0), .Some(24)] { assert matched(Geometry { area, ..g.clone() }, launch) == other }
+        assert matched(Geometry { entry: .None, ..g.clone() }, launch) == "Step.Check: the image has another entry"
+        assert matched(Geometry { block: .None, ..g.clone() }, launch) == "Step.Check: the image was compiled for another block"
+        assert matched(Geometry { shared: 256, ..g.clone() }, launch) == "Step.Check: the image wants shared memory"
+        assert matched(Geometry { registers: 0, ..g.clone() }, launch) == "Step.Check: the image does not say how many registers it needs"
+    }
+}
+
+/// Where the header of section `name` starts.
+priv fn header_of(image: [u8], name: str) -> u64 {
+    let rows = std.bytes.load_u64_le(image, 40)
+    let names = std.bytes.load_u64_le(image, rows + 64 * std.bytes.load_u16_le(image, 62).to_u64() + 24)
+    let i: u64 = 0
+    while text_at(image, names + std.bytes.load_u32_le(image, rows + 64 * i).to_u64()) != .Some(name.clone()) { i += 1 }
+    rows + 64 * i
+}
+
+priv const OTHER_BLOCK: str = "the image was compiled for another block"
+priv const PARAMETERS: str = "the image takes other parameters"
+priv const NO_REGISTERS: str = "the image does not say how many registers it needs"
+priv const SHARED: str = "the image wants shared memory"
+priv const NO_BYTES: str = "a section of the image has no bytes"
+priv const CUT_OFF: str = "a record of the image is cut off"
+priv const TWICE: str = "the image has a record twice"
+priv const OTHER_FORM: str = "a record of the image has another form"
+priv const NOT_ITS_OWN: str = "the records of the image are for another entry"
+
+/// (what is written over which words of the image, what is then wrong with it).
+priv fn damages(image: [u8], entry: str) -> Vec<(Vec<(u64, u32)>, str)> {
+    let (code, info) = (header_of(image, ".text.$entry"), header_of(image, ".nv.info.$entry"))
+    // Two sections that no check needs, and a name that stands in the table without a section of its own.
+    let (spare, other) = (header_of(image, ".nv.rel.action"), header_of(image, ".nv.constant0.$entry"))
+    let names = std.bytes.load_u64_le(image, header_of(image, ".shstrtab") + 24)
+    let shared = names
+    while text_at(image, shared) != .Some(".nv.shared.$entry") { shared += 1 }
+    let shared_name = (shared - names).to_u32()
+    let size = std.bytes.load_u32_le(image, info + 32)
+    // The records: area, both parameters, one that is only a word, and the block, which comes last.
+    let area = std.bytes.load_u64_le(image, info + 24)
+    while std.bytes.load_u32_le(image, area) != 0x101903 { area += 4 }
+    let (param, word, block) = (area + 4, area + 36, std.bytes.load_u64_le(image, info + 24) + size.to_u64() - 16)
+    let all: Vec<(Vec<(u64, u32)>, str)> = [
+        ([(block + 4, 255)], OTHER_BLOCK), ([(block + 8, 2)], OTHER_BLOCK), ([(block + 12, 0)], OTHER_BLOCK),
+        // The first parameter record is number 1, at 8. Its last word has the width.
+        ([(param + 8, 0x100001)], PARAMETERS), ([(param + 8, 0x80000)], PARAMETERS), ([(param + 12, 0x11f404)], PARAMETERS),
+        ([(area, 0x181903)], PARAMETERS),
+        ([(code + 44, 0)], NO_REGISTERS),
+        // Type 8 has a size and no bytes. What stands at its offset is something else's.
+        ([(code + 4, 8)], NO_BYTES), ([(info + 4, 8)], NO_BYTES), ([(info + 4, 8), (info + 32, 999999)], NO_BYTES),
+        ([(info + 32, size - 4)], CUT_OFF), ([(info + 32, size - 13)], CUT_OFF), ([(info + 32, size + 1)], CUT_OFF), ([(info + 32, size + 3)], CUT_OFF),
+        ([(block, 0xfffc1004)], CUT_OFF), ([(param, 0xffff1704)], CUT_OFF),
+        // Wrong first and right afterwards, both times the same, and a second block in place of a parameter.
+        ([(area, 0x181903), (word, 0x101903)], TWICE), ([(word, 0x101903)], TWICE), ([(param, 0xc1004)], TWICE),
+        // Shared memory never has bytes. The sizes of two such sections can be more than a number holds.
+        ([(spare, shared_name), (spare + 4, 8), (spare + 32, 256)], SHARED),
+        (
+            [
+                (spare, shared_name), (spare + 4, 8), (spare + 32, 0xffffffff), (spare + 36, 0xffffffff),
+                (other, shared_name), (other + 4, 8), (other + 32, 1), (other + 36, 0),
+            ],
+            SHARED
+        ),
+    ]
+    all
+}
+
+priv fn damaged(image: Vec<u8>, places: [(u64, u32)]) -> Vec<u8> {
+    let copy = image.clone()
+    for (at, value) in places {
+        for i in 0u64..4 { copy[at + i] = (value >> (8 * i.to_u32()) & 0xff).to_u8() }
+    }
+    copy
+}
+
+/// The image with other bytes in the section whose header is at `header`. They go behind everything else.
+priv fn refilled(image: [u8], header: u64, bytes: [u8]) -> Vec<u8> {
+    let all = std.bytes.Bytes.with_capacity(image.len() + bytes.len())
+    all.push_bytes(image)
+    all.push_bytes(bytes)
+    damaged(std.bytes.Bytes.into_vec(move all), [
+        (header + 24, image.len().to_u32()), (header + 28, 0), (header + 32, bytes.len().to_u32()), (header + 36, 0),
+    ])
+}
+
+/// The image with these words in front of its records, which are all still there and right.
+priv fn preceded(image: [u8], info: u64, words: [u32]) -> Vec<u8> {
+    let at = std.bytes.load_u64_le(image, info + 24)
+    let all = std.bytes.Bytes.new()
+    for word in words { all.push_u32_le(word) }
+    all.push_bytes(image[at..at + std.bytes.load_u64_le(image, info + 32)])
+    refilled(image, info, all.view_of())
+}
+
+/// The image with section `header` under another name.
+priv fn renamed(image: [u8], header: u64, name: [u8]) -> Vec<u8> {
+    let table = header_of(image, ".shstrtab")
+    let at = std.bytes.load_u64_le(image, table + 24)
+    let old = std.bytes.load_u64_le(image, table + 32)
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(image[at..at + old])
+    all.push_bytes(name)
+    all.push_byte(0)
+    damaged(refilled(image, table, all.view_of()), [(header, old.to_u32())])
+}
+
+/// Images in which everything a launch needs is there and right, and something that contradicts it as well. (image, why not)
+priv fn doubtful(image: Vec<u8>, entry: str) -> Vec<(Vec<u8>, str)> {
+    let (code, info) = (header_of(image, ".text.$entry"), header_of(image, ".nv.info.$entry"))
+    let (spare, other) = (header_of(image, ".nv.rel.action"), header_of(image, ".nv.constant0.$entry"))
+    let all: Vec<(Vec<u8>, str)> = []
+    let records: Vec<(Vec<u32>, str)> = [
+        // Zeros said first are said all the same.
+        ([0x1903], TWICE), ([0xc1004, 0, 0, 0], TWICE),
+        // The same three attributes with fewer bytes, with more, or in a form that never has them.
+        ([0x81004, 999, 999], OTHER_FORM), ([0x101004, 999, 1, 1, 1], OTHER_FORM), ([0x1003], OTHER_FORM), ([0x1001], OTHER_FORM), ([0x1004], OTHER_FORM),
+        ([0x81704, 0, 0], OTHER_FORM), ([0x101704, 0, 0, 0x200000, 0], OTHER_FORM), ([0x1703], OTHER_FORM), ([0x41904, 16], OTHER_FORM), ([0x101902], OTHER_FORM),
+        // No format that anybody here knows the length of.
+        ([0], OTHER_FORM), ([0x101905], OTHER_FORM), ([0x10ff], OTHER_FORM),
+    ]
+    for (words, want) in records { all.push((preceded(image, info, words.view_of()), want.clone())) }
+    all.push((renamed(image, info, b".nv.info.other_kernel"), NOT_ITS_OWN.clone()))
+    all.push((renamed(image, info, b".nv.info."), NOT_ITS_OWN.clone()))
+    // A second entry or list of records, before and behind the first one. An empty name is one too.
+    for header in [spare, other] {
+        all.push((renamed(damaged(image, [(header + 4, 1)]).view_of(), header, b".text."), "the image has more than one entry"))
+        all.push((renamed(damaged(image, [(header + 32, 0)]).view_of(), header, std.bytes.of_str(".nv.info.$entry")), "the image has more than one list of records"))
+    }
+    all.push((renamed(image, code, b".text.\xff"), "a section of the image has no readable name"))
+    all
+}
+
+priv fn judged(image: [u8], launch: q8.Launch) -> str {
+    let g = geometry_of(image) catch { t => return why(t) }
+    matched(g, launch)
+}
+
+test "an image that does not fit its launch" {
+    for (slice, entry, blocks, _, _, _) in slices() {
+        let image = image_of(slice, entry)?
+        for (places, want) in damages(image.view_of(), entry) {
+            let bad = damaged(image, places.view_of())
+            // The binding would load every one of them.
+            assert cuda.is_whole_elf(bad.view_of())
+            assert judged(bad.view_of(), planned(slice, entry, blocks)) == "Step.Check: $want"
+        }
+    }
+}
+
+// One image of each kind, since the VM gives a test 64 MiB.
+test "an image that fits and also says something else" {
+    for i in [2u64, 5] {
+        let (slice, entry, blocks, _, _, _) = slices()[i]
+        let image = image_of(slice, entry)?
+        // What `refilled` and `renamed` do changes nothing by itself.
+        let info = header_of(image, ".nv.info.$entry")
+        for same in [preceded(image, info, []), renamed(image, info, std.bytes.of_str(".nv.info.$entry"))] {
+            assert judged(same.view_of(), planned(slice, entry, blocks)) == "fits"
+        }
+        for (bad, want) in doubtful(image, entry) {
+            assert cuda.is_whole_elf(bad.view_of())
+            assert judged(bad.view_of(), planned(slice, entry, blocks)) == "Step.Check: $want"
+        }
+    }
+}
+
+priv fn prepared(slice: q8.Slice, whole: [u8], move image: Vec<u8>) -> str {
+    let entry = entry_of(slice) catch { t => return why(t) }
+    let _ = prepare(slice, entry, whole, move image) catch { t => return why(t) }
+    "ready"
+}
+
+// `prepare` cannot call the driver, since it does not ask for `cuda.Api`. What it refuses is refused before `cuInit`.
+test "no image reaches the driver before it fits" {
+    let room: Vec<u8> = Vec.filled(212992, 1u8)
+    for (slice, entry, _, _, _, _) in slices() {
+        let whole = room.view_of()[0..whole_bytes(slice)?]
+        let image = image_of(slice, entry)?
+        assert prepared(slice, whole, move image.clone()) == "ready"
+        for (places, want) in damages(image.view_of(), entry) {
+            assert prepared(slice, whole, move damaged(image, places.view_of())) == "Step.Check: $want"
+        }
+        assert prepared(slice, whole, move []) == "Step.Check: the image is not a whole CUDA ELF"
+        // Another slice's image, whole and right by itself.
+        for (other, name, _, _, _, _) in slices() {
+            if name != entry { assert prepared(slice, whole, move image_of(other, name)?) == "Step.Check: the image has another entry" }
+        }
+    }
+}
+
+// (threads, registers of one, what the header assumes for the block), for 13 pairs that NVIDIA's compiled header decided.
+// 65,536 is the most a K80 gives one block. run_tests.blood compares all 258,048 verdicts.
+test "registers of a block" {
+    for (threads, each, want) in [
+        (1u32, 4u32, 1024u64), (32, 255, 32768), (33, 255, 32768), (256, 192, 49152), (257, 168, 64512), (257, 169, 67584), (257, 192, 73728),
+        (257, 255, 98304), (288, 225, 89088), (297, 214, 82944), (1024, 9, 16384), (1024, 64, 65536), (1024, 65, 73728),
+    ] { assert block_registers(threads, each) == want }
+    // The nine images. 37 x 256 is 9,472, which is not enough.
+    assert block_registers(256, 16) == 4096 && block_registers(256, 37) == 10240
+    // Steps of 8 registers a thread.
+    assert block_registers(256, 40) == 10240 && block_registers(256, 41) == 12288 && block_registers(256, 255) == 65536
+}
+
+test "statuses that need a new process" {
+    let fatal: Vec<i32> = [700, 702, 714, 715, 716, 717, 718, 719, 911]
+    for code in 0i32..1100 { assert needs_restart(code) == fatal.contains(code) }
+    assert !needs_restart(-700)
+    for step in [Step.Init, Step.Device, Step.Qualify, Step.Find, Step.Write(.Part), Step.Launch, Step.Wait, Step.Read(.Out)] {
+        assert !is_unsure(step, 1) && is_unsure(step, 719)
+    }
+    for step in [Step.Open, Step.Load, Step.Allocate(.Out), Step.Free(.Part), Step.Unload, Step.Close] { assert is_unsure(step, 1) }
+    // Turned down by the binding itself, so nothing was made.
+    let h = Held {}
+    assert why(blame(mut h, .Load, cuda.NOT_CALLED)) == "Step.Load: the binding made no call" && !h.unsure
+}
+
+/// Why these rows cannot be taken, or their number of bytes.
+priv fn taken(slice: q8.Slice, whole: [u8]) -> str {
+    let rows = rows_of(slice, whole) catch { t => return why(t) }
+    "${rows.len()}"
+}
+
+test "rows come from the whole reduction only" {
+    let room: Vec<u8> = Vec.filled(213008, 1u8)
+    for (slice, _, _, rows, out, _) in slices() {
+        let all: u64 = if slice.count == 2 { 212992 } else { 108160 }
+        assert whole_bytes(slice)? == all && out_bytes(slice) == out && is_half(slice)? == (rows != all)
+        assert taken(slice, room.view_of()[0..all]) == "$rows"
+        // Nothing, one vector more or less, one panel, the other reduction, and rows that are closed up already.
+        for bytes in [0u64, 16, all - 16, all + 16, all / slice.count.to_u64(), if slice.count == 2 { 108160 } else { 212992 }, rows] {
+            if bytes != all { assert taken(slice, room.view_of()[0..bytes]) == "Step.Check: expected all panels of the whole reduction" }
+        }
+    }
+    for slice in unknown() {
+        for bytes in [0u64, 108160, 212992] { assert taken(slice, room.view_of()[0..bytes]) == "Step.Check: no image for this slice" }
+    }
+}
+
+test "rows are those of the independent inputs" {
+    assert q8fake.known().len() == 4
+    for count in [2u32, 8] {
+        let all = q8fake.whole(count)
+        assert q8fake.hex(all.view_of()) == q8fake.whole_digests(count).0
+        for cut in q8fake.known() {
+            if cut.count != count { continue }
+            let halves = q8.cut(count, cut.first)?
+            for i in 0u64..2 { assert q8fake.hex(rows_of(halves[i], all.view_of())?.view_of()) == cut.rows[i] }
+        }
+    }
+}
+
+priv fn ready(bus: i32, slice: q8.Slice) -> Ready {
+    Ready { domain: 0, bus, device: 0, count: slice.count, from: slice.from, fours: slice.fours, input: q8fake.whole_digests(8).0 }
+}
+
+/// Both workers check, so the answer may not depend on who asks.
+priv fn agreed(a: Ready, b: Ready) -> str {
+    let there = try agree(a, b)
+    let back = try agree(b, a)
+    if there is .Err(x) && back is .Err(y) && x.why == y.why { return x.why.clone() }
+    if there.is_ok() && back.is_ok() { "agreed" } else { "one of them" }
+}
+
+test "two halves of one reduction on two dies" {
+    let all = slices()
+    for i in 0..all.len() {
+        for j in 0..all.len() {
+            let (a, b) = (all[i].0, all[j].0)
+            // Halves come in pairs in `slices`. A whole reduction has no other half.
+            let want = if i < 8 && j == i ^ 1 { "agreed" } else if a.count != b.count { "the halves come from different inputs" } else { "these are not the two halves of one cut" }
+            assert agreed(ready(5, a), ready(6, b)) == want
+        }
+    }
+    let (a, b) = (ready(5, all[4].0), ready(5, all[5].0))
+    assert agreed(a, b) == "both halves are on one die"
+    for other in [Ready { bus: 6, ..b.clone() }, Ready { domain: 1, ..b.clone() }, Ready { device: 1, ..b.clone() }] {
+        assert agreed(a, other) == "agreed"
+        assert agreed(a, Ready { input: q8fake.whole_digests(2).0, ..other.clone() }) == "the halves come from different inputs"
+        for odd in [Ready { fours: 332, ..other.clone() }, Ready { from: 511, ..other.clone() }, Ready { from: 0, ..other.clone() }, Ready { fours: 0xffffffff, ..other.clone() }] {
+            assert agreed(a, odd) == "these are not the two halves of one cut"
+        }
+    }
+}
+
+priv const NO_DIE: str = "no die has this PCI address"
+priv const NO_DIGEST: str = "the input's digest is not a SHA-256"
+
+test "a die that can be there and a digest that is one" {
+    let (a, b) = (ready(5, slices()[4].0), ready(6, slices()[5].0))
+    for good in [
+        Ready { domain: 0xffff, bus: 0xff, device: 0x1f, ..b.clone() },
+        // Virtual machines can put both dies at 0:0 and tell them apart by domain.
+        Ready { domain: 0xb6f1, bus: 0, device: 0, ..b.clone() }, Ready { domain: 0, bus: 0, device: 4, ..b.clone() },
+    ] {
+        assert agreed(a, good) == "agreed" && Ready.from_line(good.to_line()) == .Some(good.clone())
+    }
+    let digest = b.input.clone()
+    for (bad, want) in [
+        (Ready { domain: -1, bus: -1, device: -1, ..b.clone() }, NO_DIE),
+        (Ready { domain: -1, ..b.clone() }, NO_DIE), (Ready { bus: -1, ..b.clone() }, NO_DIE), (Ready { device: -1, ..b.clone() }, NO_DIE),
+        (Ready { domain: 0x10000, ..b.clone() }, NO_DIE), (Ready { bus: 0x100, ..b.clone() }, NO_DIE), (Ready { device: 0x20, ..b.clone() }, NO_DIE),
+        (Ready { bus: 0x7fffffff, ..b.clone() }, NO_DIE), (Ready { bus: -0x7fffffff, ..b.clone() }, NO_DIE),
+        (Ready { input: "", ..b.clone() }, NO_DIGEST), (Ready { input: "not-a-sha256", ..b.clone() }, NO_DIGEST),
+        (Ready { input: digest[1..64].clone(), ..b.clone() }, NO_DIGEST), (Ready { input: "${digest}0", ..b.clone() }, NO_DIGEST),
+        (Ready { input: digest.replace("ab", "AB"), ..b.clone() }, NO_DIGEST), (Ready { input: digest.replace("ab", "ag"), ..b.clone() }, NO_DIGEST),
+        (Ready { input: digest.replace("ab", "a "), ..b.clone() }, NO_DIGEST), (Ready { input: digest.replace("ab", "é"), ..b.clone() }, NO_DIGEST),
+    ] {
+        assert agreed(a, bad) == want && Ready.from_line(bad.to_line()).is_none()
+        // Two that are equally wrong do not make each other right.
+        assert agreed(Ready { from: 0, fours: 512, ..bad.clone() }, bad) == want
+    }
+}
+
+test "one spelling of a line" {
+    let digest = q8fake.whole_digests(8).0
+    let r = Ready { domain: 0, bus: 131, device: 0, count: 8, from: 512, fours: 333, input: digest.clone() }
+    let line = "{\"domain\":0,\"bus\":131,\"device\":0,\"count\":8,\"from\":512,\"fours\":333,\"input\":\"$digest\"}"
+    assert r.to_line() == line && Ready.from_line(line) == .Some(r.clone())
+    for bad in [
+        "", "go", "{}", " $line", "$line ", "$line\r", "[$line]", line.replace(":131", ": 131"), line.replace("131", "131.0"),
+        line.replace("131", "1310000000000"), line.replace("\"}", "\",\"more\":1}"), line.replace("\"device\":0,", ""),
+        line.replace("\"ab", "\"\\u0061b"), line.replace("\"domain\":0", "\"domain\":-0"), line[0..line.len() - 1].clone(),
+    ] { assert Ready.from_line(bad).is_none() }
+}

@@ -1,0 +1,13 @@
+Package {
+    name: "swapbind"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["cuFuncGetAttribute", "k80_launch_swap", "k80_fake_driver"]
+        // The reviewed experiments/swap/launch/abi/launch.c. steps.sh puts it here. The library to link comes with the binding.
+        linux: Link { c_sources: ["launch.c"] }
+    }
+    deps: [
+        Dep { name: "swap_launch", source: .Path { path: "../../swap/launch" } }
+        Dep { name: "cuda", source: .Path { path: "../../../driver/cuda" }, allow_ffi: true }
+    ]
+}

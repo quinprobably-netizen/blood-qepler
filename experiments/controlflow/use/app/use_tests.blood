@@ -1,0 +1,41 @@
+namespace app
+
+/// 1 + 2 + ... + n, for the launch value n at 0x150.
+test "another package can write, prove and place a loop" {
+    let t = flow.Typed.new()
+    let start = t.block("start", [])
+    let turn = t.block("turn", [.Word, .Word])
+    let end = t.block("end", [.Word])
+    let n = t.step(start, .Setting(0x150))
+    let y = t.step(start, .LongSetting(0x148))
+    let zero = t.step(start, .Number(0))
+    t.finish(start, .Go(.Next { block: turn, args: [zero, zero] }))
+    let one = t.step(turn, .Number(1))
+    let next = t.step(turn, .Add(t.param(turn, 0), one))
+    let sum = t.step(turn, .Add(t.param(turn, 1), next))
+    let on = t.step(turn, .Test { rel: .Lt, signed: false, a: next, b: n })
+    t.finish(turn, .Branch { on, yes: .Next { block: turn, args: [next, sum] }, no: .Next { block: end, args: [sum] } })
+    let _ = t.step(end, .Store { at: y, values: [t.param(end, 0)] })
+    let draft = flow.emit(t)?
+    let words = flow.place(draft.program)?
+    assert draft.proven.effects == 1 && words.len() == draft.proven.instructions
+    // The same words, read back and proven again with the homes of the draft.
+    let insts: Vec<flow.Inst> = [flow.decode_at(flow.table(), x.word, x.at)? for x in words]
+    let again = flow.prove(flow.split(insts)?, t, draft.places)?
+    assert again.instructions == draft.proven.instructions
+}
+
+test "another package gets no finished section for code that nobody has seen" {
+    let t = flow.Typed.new()
+    let start = t.block("start", [])
+    let y = t.step(start, .LongSetting(0x148))
+    let _ = t.step(start, .Store { at: y, values: [t.step(start, .Setting(0x150))] })
+    let p = flow.emit(t)?.program
+    let words = flow.place(p)?
+    // The marks of a control word are right in both, and the waits are long in the second.
+    for one in [2u64 << 58, (2u64 << 58) | 0x2f2f2f2f2f2f2c] {
+        let control: Vec<u64> = [one for _ in 0..(words.len() + 6) / 7]
+        assert (try flow.seal(p, control)).err() is .Some(r) && r.why == .TimingUnproven
+    }
+    assert (try flow.seal(p, [])).is_err() && flow.observed([x.word for x in words]).is_none()
+}

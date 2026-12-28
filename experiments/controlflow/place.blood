@@ -1,0 +1,195 @@
+namespace flow
+
+// Where instructions go. Every eighth word is a control word, so a block's address depends on what
+// comes before it, and a branch holds the distance in bytes from the word after it. Of the 754 branches
+// in the local listings, 110 go to the first instruction of a group. All of them name the control word
+// in front of it, and none names that instruction.
+
+/// Straight code. Only the last instruction can be a branch or EXIT. If that one has a guard, or is
+/// neither, lanes go on with the next block.
+@derive(Eq)
+pub struct Block { pub name: str = "", pub insts: Vec<Inst> }
+
+/// Bytes that an image puts into global memory under a name.
+@derive(Eq)
+pub struct Data { pub name: str, pub bytes: Vec<u8> }
+
+/// Machine code in layout order. A branch names its target as `.To(number of the block)`.
+@derive(Eq)
+pub struct Program {
+    pub blocks: Vec<Block>
+    /// The words of constant bank 2 and the data, as far as the image is known. A listing has neither.
+    pub constants: Vec<u64> = []
+    pub data: Vec<Data> = []
+}
+
+/// Byte address of the instruction with this number.
+pub fn address_of(n: u64) -> u64 { 8 * (n + n / 7 + 1) }
+
+/// What a branch to it holds: the control word if it leads its group.
+pub fn target_of(n: u64) -> u64 { if n % 7 == 0 { address_of(n) - 8 } else { address_of(n) } }
+
+@overflow(wrap)
+priv fn distance(target: u64, at: u64) -> u64 { target - (at + 8) }
+
+@overflow(wrap)
+priv fn arrive(at: u64, distance: u64) -> u64 { at + 8 + distance }
+
+/// The number of the first instruction of every block, and the number of instructions at the end.
+pub fn starts(p: Program) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for b in p.blocks { out.push(out[out.len() - 1] + b.insts.len()) }
+    out
+}
+
+priv fn moves_on(i: Inst) -> bool { i.when != ALWAYS || (i.op != .Branch && i.op != .Exit) }
+
+/// The blocks a lane can go to next, the one it falls into last. Lanes that end have none.
+pub fn successors(p: Program, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let insts = p.blocks[at].insts.view_of()
+    let last = insts[insts.len() - 1].clone()
+    if last.op == .Branch && last.args.len() == 1 && last.args[0] is .To(b) && last.when != NEVER { out.push(b) }
+    if moves_on(last) && !out.contains(at + 1) { out.push(at + 1) }
+    out
+}
+
+const NEVER: Flag = Flag { index: 7, not: true }
+
+/// Every block has an instruction, only its last one leaves it, every target exists and the last
+/// block does not run off the end.
+pub fn check_shape(p: Program) fails { Refused } {
+    let n: u64 = 0
+    if p.blocks.is_empty() { fail Refused { why: .NoEnd(0) } }
+    for b in p.blocks {
+        if b.insts.is_empty() { fail Refused { why: .NoEnd(n) } }
+        for k in 0..b.insts.len() {
+            let i = b.insts[k].clone()
+            let leaves = i.op == .Branch || i.op == .Exit
+            if leaves && k + 1 != b.insts.len() { fail Refused { why: .NoEnd(n) } }
+            if (i.op == .Branch || i.op == .SetJoin) && !(i.args.len() == 1 && i.args[0] is .To(t) && t < p.blocks.len()) { fail Refused { why: .Target(n) } }
+            n += 1
+        }
+    }
+    let end = p.blocks[p.blocks.len() - 1].insts.view_of()
+    if moves_on(end[end.len() - 1]) { fail Refused { why: .NoEnd(n - 1) } }
+}
+
+/// An instruction with its place. A branch target is a byte address here.
+pub struct Placed { pub at: u64, pub word: u64, pub inst: Inst }
+
+/// The word of an instruction whose branch target is a byte address.
+pub fn encode_at(i: Inst, at: u64) -> Option<u64> {
+    if i.op != .Branch && i.op != .SetJoin { return encode(i) }
+    if i.args.len() != 1 { return .None }
+    let .To(target) = i.args[0] else { return .None }
+    encode(Inst { op: i.op, when: i.when, args: [.To(distance(target, at))] })
+}
+
+pub fn decode_at(rows: Vec<Row>, w: u64, at: u64) -> Inst fails { Refused } {
+    let i = decode(rows, w)?
+    if i.op != .Branch && i.op != .SetJoin { return i }
+    let .To(d) = i.args[0] else { fail Refused { why: .UnknownWord(w) } }
+    Inst { op: i.op, when: i.when, args: [.To(arrive(at, d))] }
+}
+
+/// Addresses, displacements and instruction words. Control words are not made here or anywhere.
+pub fn place(p: Program) -> Vec<Placed> fails { Refused } {
+    check_shape(p)?
+    let first = starts(p)
+    let out: Vec<Placed> = []
+    for b in p.blocks { for i in b.insts {
+        let at = address_of(out.len())
+        let args: Vec<Arg> = []
+        for a in i.args { args.push(if a is .To(t) { .To(target_of(first[t])) } else { a }) }
+        let inst = Inst { op: i.op, when: i.when, args }
+        let .Some(word) = encode_at(inst, at) else { fail Refused { why: if i.op == .Branch { .Target(out.len()) } else { .NoEncoding(out.len()) } } }
+        out.push(Placed { at, word, inst })
+    } }
+    out
+}
+
+/// What follows the last EXIT of this many instructions: a branch to itself, and NOPs up to a whole group of eight
+/// words, as in every listing. A tail that starts a group has no control word in the listings either.
+pub fn ending(count: u64) -> Vec<u64> {
+    let out: Vec<u64> = [SELF_BRANCH]
+    while (count + (count + 6) / 7 + out.len()) % 8 != 0 { out.push(NOP_WORD) }
+    out
+}
+
+/// A whole code section around given control words, one for every seven instructions, and its ending. Not for
+/// other packages: whoever wants a section has to get it from `seal`, which knows if these control words were ever
+/// seen around this code.
+priv fn section(p: Program, control: Vec<u64>) -> Vec<u64> fails { Refused } {
+    let code = place(p)?
+    if control.len() != (code.len() + 6) / 7 { fail Refused { why: .WrongSize } }
+    let out: Vec<u64> = []
+    for i in 0..code.len() {
+        if !is_control(control[i / 7]) { fail Refused { why: .WrongSize } }
+        if i % 7 == 0 { out.push(control[i / 7]) }
+        out.push(code[i].word)
+    }
+    for w in ending(code.len()) { out.push(w) }
+    out
+}
+
+const SELF_BRANCH: u64 = 0x12007ffffc1c003c
+const NOP_WORD: u64 = 0x85800000001c3c02
+
+/// Six bits at the top mark a control word, and its two lowest bits are zero.
+pub fn is_control(w: u64) -> bool { w >> 58 == 2 && w & 3 == 0 }
+
+pub struct Read { pub program: Program, pub control: Vec<u64> }
+
+/// The program in a finished code section, with one block for every place a branch leads to and
+/// every place after a branch or EXIT.
+pub fn read_section(rows: Vec<Row>, words: Vec<u64>) -> Read fails { Refused } {
+    let end = words.len()
+    if end == 0 || end % 8 != 0 { fail Refused { why: .WrongSize } }
+    while end > 0 && words[end - 1] == NOP_WORD { end -= 1 }
+    if end < 2 || words[end - 1] != SELF_BRANCH { fail Refused { why: .WrongSize } }
+    let control: Vec<u64> = []
+    let insts: Vec<Inst> = []
+    for k in 0..end - 1 {
+        if k % 8 == 0 {
+            if !is_control(words[k]) { fail Refused { why: .UnknownWord(words[k]) } }
+            control.push(words[k])
+        } else { insts.push(decode_at(rows, words[k], 8 * k)?) }
+    }
+    Read { program: split(insts)?, control }
+}
+
+/// Cut a list of instructions with byte addresses as targets into blocks.
+pub fn split(insts: Vec<Inst>) -> Program fails { Refused } {
+    let leads = Vec.filled(insts.len() + 1, false)
+    leads[0] = true
+    for n in 0..insts.len() {
+        if insts[n].op == .Branch || insts[n].op == .Exit { leads[n + 1] = true }
+        for a in insts[n].args { if a is .To(t) { leads[number_at(t, insts.len()) ?? { fail Refused { why: .Target(n) } }] = true } }
+    }
+    let number: Vec<u64> = []
+    let blocks: Vec<Block> = []
+    for n in 0..insts.len() {
+        if leads[n] { blocks.push(Block { insts: [] }) }
+        number.push(blocks.len() - 1)
+    }
+    for n in 0..insts.len() {
+        let i = insts[n].clone()
+        let args: Vec<Arg> = []
+        for a in i.args {
+            args.push(if a is .To(t) { .To(number[number_at(t, insts.len()) ?? 0]) } else { a })
+        }
+        blocks[number[n]].insts.push(Inst { op: i.op, when: i.when, args })
+    }
+    let p = Program { blocks }
+    check_shape(p)?
+    p
+}
+
+/// The instruction a target address names. An address that `target_of` never gives has none.
+priv fn number_at(target: u64, count: u64) -> Option<u64> {
+    if target % 8 != 0 { return .None }
+    let word = target / 8
+    let n = if word % 8 == 0 { word / 8 * 7 } else { word - word / 8 - 1 }
+    if n < count && target_of(n) == target { .Some(n) } else { .None }
+}

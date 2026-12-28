@@ -1,0 +1,29 @@
+namespace globals
+
+// Write one cubin to stdout. No files, driver calls or device discovery.
+//   emit KERNEL ARRAY WORD...    the words in decimal, 1 to 256 of them and a power of two
+// Exit status 0 on success, 1 if stdout fails, 2 with no output for any other request.
+pub fn main() -> u8 {
+    provide { std.sys.Host } { emit(std.os.args().view_of()) }
+}
+
+priv fn request(args: [str]) -> Program fails { Refused } {
+    if args.len() < 3 { fail Refused { reason: .Length } }
+    let words: Vec<u32> = []
+    for i in 2..args.len() {
+        let v = std.num.parse_u64(args[i]) catch {
+            std.Malformed { .. } => fail Refused { reason: .Word },
+            std.Overflow { .. } => fail Refused { reason: .Word },
+        }
+        // One spelling per number.
+        if v > 0xffffffff || "$v" != args[i] { fail Refused { reason: .Word } }
+        words.push(v.to_u32())
+    }
+    Program { symbol: args[0].clone(), array: args[1].clone(), words }
+}
+
+priv fn emit(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let bytes = try { compile(request(args)?)? } catch { Refused { .. } => return 2 }
+    std.sys.Stdio.write_out(bytes.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}

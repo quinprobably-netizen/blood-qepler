@@ -1,0 +1,199 @@
+/// NVIDIA's Driver API, as far as one pointwise launch on a K80 needs it. Each function makes one
+/// call and passes on what came of it. The order of calls, who owns what, what a null handle means
+/// and what to do after a failure are the caller's.
+namespace cuda
+
+/// The C symbols, with their widths. Handles and device addresses cross as `u64`, out-parameters as
+/// `mut`. Not `shareable`, because a CUDA context is current on one thread only.
+///
+/// `[u8]` crosses as `(const void *, size_t)`, so a copy to the device cannot disagree with its
+/// buffer. Do not declare it for `[f32]`: that would send the number of floats as the number of bytes.
+pub extern service Api {
+    fn init(flags: u32) -> i32 = "cuInit"
+    fn device(mut device: i32, ordinal: i32) -> i32 = "cuDeviceGet"
+    fn attribute(mut value: i32, attribute: i32, device: i32) -> i32 = "cuDeviceGetAttribute"
+    fn create_context(mut context: u64, flags: u32, device: i32) -> i32 = "cuCtxCreate_v2"
+    fn destroy_context(context: u64) -> i32 = "cuCtxDestroy_v2"
+    fn synchronize() -> i32 = "cuCtxSynchronize"
+    fn load_module(mut module: u64, @ptr image: [u8]) -> i32 = "cuModuleLoadData"
+    fn unload_module(module: u64) -> i32 = "cuModuleUnload"
+    fn find_function(mut function: u64, module: u64, name: std.ffi.CStr) -> i32 = "cuModuleGetFunction"
+    fn alloc(mut address: u64, bytes: std.ffi.CSize) -> i32 = "cuMemAlloc_v2"
+    fn free(address: u64) -> i32 = "cuMemFree_v2"
+    fn copy_in(to: u64, from: [u8]) -> i32 = "cuMemcpyHtoD_v2"
+    fn copy_out(@ptr mut to: [u8], from: u64, bytes: std.ffi.CSize) -> i32 = "cuMemcpyDtoH_v2"
+    /// Our C function around `cuLaunchKernel`, which wants an array of pointers to the arguments.
+    fn launch_pointwise(
+        function: u64,
+        grid_x: u32, grid_y: u32, grid_z: u32,
+        block_x: u32, block_y: u32, block_z: u32,
+        q: u64, scale: f32, x: u64, out: u64
+    ) -> i32 = "k80_launch_pointwise"
+    /// Ours too, around one number in launch.c. Neither makes a driver call.
+    fn quarantine() = "k80_quarantine"
+    fn quarantined() -> i32 = "k80_quarantined"
+}
+
+/// The call did not succeed. `code` is its `CUresult`, `UNKNOWN` for a negative one, or `NOT_CALLED`.
+@derive(Copy)
+pub struct Refused { pub code: i32 }
+
+/// No driver call was made. The driver cannot say this itself: `check` replaces what is negative.
+pub const NOT_CALLED: i32 = -1
+
+/// `CUDA_ERROR_UNKNOWN`. Also stands for a negative status, which no `CUresult` is.
+pub const UNKNOWN: i32 = 999
+
+/// `CU_DEVICE_INVALID`. Not -1, which is `CU_DEVICE_CPU` and names a device.
+pub const INVALID_DEVICE: i32 = -2
+
+/// `CUdevice_attribute` values from CUDA 11.4.
+pub const MAX_THREADS_PER_BLOCK: i32 = 1
+pub const MAX_BLOCK_DIM_X: i32 = 2
+pub const COMPUTE_CAPABILITY_MAJOR: i32 = 75
+pub const COMPUTE_CAPABILITY_MINOR: i32 = 76
+
+priv fn check(code: i32) fails { Refused } {
+    if code != 0 { fail Refused { code: if code < 0 { UNKNOWN } else { code } } }
+}
+
+/// Latches for the life of the process, for every layer and thread. The functions below do not look at
+/// the latch. `Driver.Native` in ../seam does.
+pub fn quarantine() needs { Api } { Api.quarantine() }
+
+pub fn quarantined() -> bool needs { Api } { Api.quarantined() != 0 }
+
+pub fn init() needs { Api } fails { Refused } { check(Api.init(0))? }
+
+/// The device's number, or `INVALID_DEVICE` if the driver reported success and wrote none.
+pub fn device(ordinal: i32) -> i32 needs { Api } fails { Refused } {
+    let device: i32 = INVALID_DEVICE
+    let code = Api.device(mut device, ordinal)
+    check(code)?
+    device
+}
+
+/// The attribute, or -1 if the driver reported success and wrote none.
+pub fn attribute(device: i32, attribute: i32) -> i32 needs { Api } fails { Refused } {
+    let value: i32 = -1
+    let code = Api.attribute(mut value, attribute, device)
+    check(code)?
+    value
+}
+
+/// Makes the new context current on the calling thread. Every later call must come from that thread.
+/// This and the other functions that return a handle or address return 0 if the driver reported
+/// success and wrote none. It may then hold something that nobody can release. The same goes for an
+/// error: a handle that came with it is dropped here, because it cannot be trusted.
+pub fn create_context(device: i32, flags: u32) -> u64 needs { Api } fails { Refused } {
+    let context: u64 = 0
+    let code = Api.create_context(mut context, flags, device)
+    check(code)?
+    context
+}
+
+pub fn destroy_context(context: u64) needs { Api } fails { Refused } { check(Api.destroy_context(context))? }
+
+pub fn synchronize() needs { Api } fails { Refused } { check(Api.synchronize())? }
+
+/// `cuModuleLoadData` is told no length, and compiles text it is given as PTX. So this sends only what
+/// `is_whole_elf` accepts. What the sections say is still trusted: check the image against the manifest
+/// first.
+pub fn load_module(image: [u8]) -> u64 needs { Api } fails { Refused } {
+    if !is_whole_elf(image) { fail Refused { code: NOT_CALLED } }
+    let module: u64 = 0
+    let code = Api.load_module(mut module, image)
+    check(code)?
+    module
+}
+
+pub fn unload_module(module: u64) needs { Api } fails { Refused } { check(Api.unload_module(module))? }
+
+pub fn find_function(module: u64, name: str) -> u64 needs { Api } fails { Refused } {
+    let function: u64 = 0
+    let code = provide { std.mem.Arena } {
+        let c_name = std.ffi.CStr.from_str(name) catch {
+            std.Malformed { .. } => fail Refused { code: NOT_CALLED }
+        }
+        Api.find_function(mut function, module, c_name)
+    }
+    check(code)?
+    function
+}
+
+pub fn alloc(bytes: u64) -> u64 needs { Api } fails { Refused } {
+    let address: u64 = 0
+    let code = Api.alloc(mut address, std.ffi.CSize.from_u64(bytes))
+    check(code)?
+    address
+}
+
+pub fn free(address: u64) needs { Api } fails { Refused } { check(Api.free(address))? }
+
+pub fn copy_in(to: u64, from: [u8]) needs { Api } fails { Refused } { check(Api.copy_in(to, from))? }
+
+/// Fills all of `to`. After a failure its contents mean nothing.
+pub fn copy_out(mut to: [u8], from: u64) needs { Api } fails { Refused } {
+    let bytes = std.ffi.CSize.from_u64(to.len())
+    check(Api.copy_out(mut to, from, bytes))?
+}
+
+/// Starts the kernel on the default stream. Success means only that the driver took the launch. A
+/// fault in the kernel shows up in `synchronize`.
+pub fn launch_pointwise(
+    function: u64,
+    grid: [u32; 3],
+    block: [u32; 3],
+    q: u64,
+    scale: f32,
+    x: u64,
+    out: u64
+) needs { Api } fails { Refused } {
+    let code = Api.launch_pointwise(
+        function,
+        grid[0], grid[1], grid[2],
+        block[0], block[1], block[2],
+        q, scale, x, out
+    )
+    check(code)?
+}
+
+priv fn little(bytes: [u8], at: u64, width: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..width { value = value | (bytes[at + i].to_u64() << (8 * i)) }
+    value
+}
+
+priv fn fits(image: [u8], at: u64, bytes: u64) -> bool { at <= image.len() && bytes <= image.len() - at }
+
+/// Whether this is a CUDA ELF with nothing cut off: 64-bit, little-endian, with both header tables, the
+/// bytes of every section and segment and the section names inside `image`.
+pub fn is_whole_elf(image: [u8]) -> bool {
+    if image.len() < 64 || little(image, 0, 4) != 0x464c457f || image[4] != 2 || image[5] != 1 { return false }
+    if little(image, 18, 2) != 190 { return false }
+    let segments_at = little(image, 32, 8)
+    let sections_at = little(image, 40, 8)
+    let segments = little(image, 56, 2)
+    let sections = little(image, 60, 2)
+    let names = little(image, 62, 2)
+    if segments != 0 && little(image, 54, 2) != 56 { return false }
+    if little(image, 58, 2) != 64 || names >= sections { return false }
+    if !fits(image, segments_at, 56 * segments) || !fits(image, sections_at, 64 * sections) { return false }
+    for i in 0..segments {
+        let row = segments_at + 56 * i
+        if !fits(image, little(image, row + 8, 8), little(image, row + 32, 8)) { return false }
+    }
+    // The names are C strings, so their section has to be a string table (3) and end with a zero.
+    let table = sections_at + 64 * names
+    let text = little(image, table + 24, 8)
+    let size = little(image, table + 32, 8)
+    if little(image, table + 4, 4) != 3 || size == 0 || !fits(image, text, size) || image[text + size - 1] != 0 { return false }
+    for i in 0..sections {
+        let row = sections_at + 64 * i
+        // A section of type 8 has a size but no bytes in the file.
+        let absent = little(image, row + 4, 4) == 8
+        if !absent && !fits(image, little(image, row + 24, 8), little(image, row + 32, 8)) { return false }
+        if little(image, row, 4) >= size { return false }
+    }
+    true
+}

@@ -1,0 +1,16 @@
+namespace app
+
+// refused: sealed_field_write: assumes
+/// A real proof, without what it takes for granted.
+test "another package drops the assumptions of a proof" {
+    let t = flow.Typed.new()
+    let start = t.block("start", [])
+    let y = t.step(start, .LongSetting(0x148))
+    let _ = t.step(start, .Store { at: y, values: [t.step(start, .Setting(0x150))] })
+    t.never_written(.Setting(0x140))
+    let x = t.step(start, .Load { at: t.step(start, .LongSetting(0x140)), words: 1, as: .Word, when: .None })
+    let _ = t.step(start, .Store { at: y, values: [x] })
+    let p = flow.emit(t)?.proven
+    p.assumes = [] // here
+    assert p.assumes.len() == 2
+}

@@ -1,0 +1,75 @@
+namespace q8bind
+
+/// What one worker holds ready, in facts another process can check. There is no handle or address in it, since those
+/// mean nothing outside the process that got them, and two processes can well be given the same ones.
+@derive(Eq, Show, std.Json)
+pub struct Ready {
+    /// The die's PCI address. It names the die itself. An ordinal does not: CUDA_VISIBLE_DEVICES can renumber them,
+    /// and `CUdevice` is one process's own.
+    pub domain: i32
+    pub bus: i32
+    pub device: i32
+    /// The slice: panels of the reduction, its first vector and its vectors.
+    pub count: u32
+    pub from: u32
+    pub fours: u32
+    /// SHA-256 of the whole reduction that its rows were taken from.
+    pub input: str
+}
+
+/// The way to the worker with the other half, and to whoever watches both.
+pub service Partner {
+    /// Asked once, with everything in place on the die and nothing started. The answer is what the other worker said
+    /// here, or nothing to give everything back. It may take as long as it likes, but may not call the driver.
+    fn meet(mine: Ready) -> Option<Ready>
+    /// Told once, what went wrong first, before anything more is given back. A release can hang, and then nobody would
+    /// hear why the request failed. That holds for the first release that fails too. It may not call the driver either.
+    /// If it latches the process with `cuda.quarantine`, nothing more is given back.
+    fn failing(first: Trouble)
+}
+
+/// For a whole reduction, which has no other half and never asks. A half is given back.
+pub layer Partner.Absent: Partner {
+    fn meet(_mine: Ready) -> Option<Ready> { .None }
+    fn failing(_first: Trouble) {}
+}
+
+pub struct Mismatch { pub why: str }
+
+/// Whether two workers hold the two halves of one reduction, on two dies. The order does not matter.
+pub fn agree(a: Ready, b: Ready) fails { Mismatch } {
+    can_be(a)?
+    can_be(b)?
+    if a.domain == b.domain && a.bus == b.bus && a.device == b.device { fail Mismatch { why: "both halves are on one die" } }
+    if a.input != b.input || a.count != b.count { fail Mismatch { why: "the halves come from different inputs" } }
+    let (one, other) = (slice_in(a), slice_in(b))
+    let halves = q8.cut(a.count, if a.from == 0 { a.fours } else { b.fours }) catch { q8.Unsupported { .. } => fail Mismatch { why: NO_CUT } }
+    if halves != [one, other] && halves != [other, one] { fail Mismatch { why: NO_CUT } }
+}
+
+/// Whether a worker can have this die and this input at all. Two addresses that differ only prove two dies if both are
+/// addresses. PCI has 16 bits for the domain, 8 for the bus and 5 for the device. `CUdevice` attributes are `int`, and
+/// a line can hold any number.
+priv fn can_be(r: Ready) fails { Mismatch } {
+    let there = r.domain >= 0 && r.domain <= 0xffff && r.bus >= 0 && r.bus <= 0xff && r.device >= 0 && r.device <= 0x1f
+    if !there { fail Mismatch { why: "no die has this PCI address" } }
+    // As `hex` writes it.
+    let digest = r.input.len() == 64
+    for b in std.bytes.of_str(r.input) { digest = digest && ((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) }
+    if !digest { fail Mismatch { why: "the input's digest is not a SHA-256" } }
+}
+
+priv const NO_CUT: str = "these are not the two halves of one cut"
+
+priv fn slice_in(r: Ready) -> q8.Slice { q8.Slice { count: r.count, from: r.from, fours: r.fours } }
+
+/// One line of the protocol, without its end.
+pub fn Ready.to_line(r: Ready) -> str { std.json.encode(r) }
+
+/// Exactly what `to_line` writes for a die and an input that can be. Any other spelling of the same facts, and anything
+/// more, is nothing.
+pub fn Ready.from_line(line: str) -> Option<Ready> {
+    let r = std.json.decode<Ready>(line) catch { std.json.Bad { .. } => return .None }
+    can_be(r) catch { Mismatch { .. } => return .None }
+    if r.to_line() == line { .Some(move r) } else { .None }
+}

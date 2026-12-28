@@ -1,0 +1,63 @@
+namespace globals
+
+/// What the loader stores in the 32-bit immediate at a place.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// Bits 0 to 31 of the address. Type 0xd, R_CUDA_ABS32_LO_23.
+    Low32
+    /// Bits 32 to 63 of the address. Type 0xe, R_CUDA_ABS32_HI_23.
+    High32
+    /// Any other ELF relocation type by its number. Always refused.
+    Other(u32)
+}
+
+/// One request to the loader. `place` counts bytes from the start of the code to the instruction.
+pub struct Relocation {
+    pub place: u64
+    pub kind: Kind
+    pub symbol: str
+    /// Bytes from the start of the symbol.
+    pub addend: i64
+}
+
+/// The global array the image defines.
+priv struct Array { name: str, words: Vec<u32> }
+
+/// Refuse any set of records other than one low and one high half of the array's address, each in the empty immediate
+/// of its own MOV32I.
+priv fn check_relocations(records: [Relocation], code: [u8], array: Array) fails { Refused } {
+    let low: u64 = 0
+    let high: u64 = 0
+    for i in 0..records.len() {
+        let r = records[i]
+        if r.kind != .Low32 && r.kind != .High32 { fail Refused { reason: .Kind } }
+        if r.symbol != array.name { fail Refused { reason: .Symbol } }
+        if r.addend < 0 || r.addend >= (4 * array.words.len()).to_i64() { fail Refused { reason: .AddendOutside } }
+        // ptxas puts an offset into the load instead. A REL entry has no room for one.
+        if r.addend != 0 { fail Refused { reason: .AddendUnproven } }
+        // The first of every eight words is a control word, not an instruction.
+        if r.place % 8 != 0 || r.place % 64 == 0 || r.place >= code.len() { fail Refused { reason: .Place } }
+        let w = std.bytes.load_u64_le(code, r.place)
+        if w & ~(MOV32I_REGISTER | MOV32I_IMMEDIATE) != MOV32I { fail Refused { reason: .Place } }
+        if w & MOV32I_IMMEDIATE != 0 { fail Refused { reason: .Occupied } }
+        for j in 0..i {
+            if records[j].place == r.place { fail Refused { reason: .Shared } }
+        }
+        if r.kind == .Low32 { low += 1 } else { high += 1 }
+    }
+    if low != 1 || high != 1 { fail Refused { reason: .Unpaired } }
+}
+
+/// The ELF type number.
+priv fn number(k: Kind) -> u64 {
+    match k { .Low32 => 0xd, .High32 => 0xe, .Other(n) => n.to_u64() }
+}
+
+/// REL entries, last place first, as ptxas writes them.
+priv fn push_relocations(mut b: std.bytes.Bytes, records: [Relocation], symbol: u64) {
+    for j in 0..records.len() {
+        let r = records[records.len() - 1 - j]
+        b.push_u64_le(r.place)
+        b.push_u64_le(symbol << 32 | number(r.kind))
+    }
+}

@@ -1,0 +1,75 @@
+namespace cuda
+
+priv fn put(mut b: Vec<u8>, at: u64, width: u64, value: u64) {
+    for i in 0..width { b[at + i] = ((value >> (8 * i)) & 0xff).to_u8() }
+}
+
+/// A header, one segment, two sections, their names and 16 bytes of code, in this order. Both tables come
+/// before the bytes they describe, so only the rows can tell that the end is missing.
+priv fn small() -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(272, 0u8)
+    put(mut b, 0, 6, 0x0102464c457f)
+    put(mut b, 18, 2, 190)
+    put(mut b, 32, 8, 64)
+    put(mut b, 40, 8, 120)
+    put(mut b, 54, 2, 56)
+    put(mut b, 56, 2, 1)
+    put(mut b, 58, 2, 64)
+    put(mut b, 60, 2, 2)
+    put(mut b, 72, 8, 256)
+    put(mut b, 96, 8, 16)
+    // Section 0 holds the names, section 1 the code.
+    put(mut b, 124, 4, 3)
+    put(mut b, 144, 8, 248)
+    put(mut b, 152, 8, 8)
+    put(mut b, 184, 4, 1)
+    put(mut b, 188, 4, 1)
+    put(mut b, 208, 8, 256)
+    put(mut b, 216, 8, 16)
+    put(mut b, 249, 5, 0x747865742e)
+    b
+}
+
+/// Whether the small image is still accepted with one number in it changed.
+priv fn changed(at: u64, width: u64, value: u64) -> bool {
+    let b = small()
+    put(mut b, at, width, value)
+    is_whole_elf(b.view_of())
+}
+
+test "elf bounds" {
+    assert is_whole_elf(small().view_of())
+    assert !is_whole_elf(small().slice(0, 271).view_of())
+    assert !is_whole_elf(small().slice(0, 63).view_of())
+    let text = std.bytes.of_str(".version 7.4\n.target sm_37\n.address_size 64\n// longer than a header")
+    assert !is_whole_elf(text.view_of())
+}
+
+test "elf bounds, header" {
+    assert !changed(4, 1, 1)
+    assert !changed(5, 1, 2)
+    assert !changed(18, 2, 62)
+    assert !changed(32, 8, 217)
+    assert !changed(40, 8, 145)
+    assert !changed(40, 8, 0xffffffffffffffc0)
+    assert !changed(54, 2, 32)
+    assert !changed(58, 2, 1)
+    assert !changed(60, 2, 0)
+    assert !changed(62, 2, 2)
+}
+
+test "elf bounds, rows" {
+    assert !changed(96, 8, 17)
+    assert !changed(72, 8, 0xfffffffffffffff8)
+    assert !changed(124, 4, 1)
+    assert !changed(152, 8, 0)
+    assert !changed(152, 8, 6)
+    assert !changed(184, 4, 8)
+    assert !changed(216, 8, 17)
+    assert !changed(208, 8, 0xfffffffffffffff8)
+    // Without bytes in the file its size does not matter.
+    let b = small()
+    put(mut b, 188, 4, 8)
+    put(mut b, 216, 8, 1 << 40)
+    assert is_whole_elf(b.view_of())
+}

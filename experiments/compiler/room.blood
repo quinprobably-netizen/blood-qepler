@@ -1,0 +1,187 @@
+namespace gpuc
+
+// Whether groups of several sorts find room at the same time. Nothing here knows registers. A group
+// takes a seat of its sort and uses up one unit of everything that seat needs.
+
+/// Where groups of one sort can go, and the supplies that each of them takes one unit of.
+priv struct Seat { sort: u64, uses: Vec<u64> }
+
+/// Seats that share supplies, directly or through others, and how they can be filled. Two places have
+/// nothing in common, so how one is filled says nothing about the next.
+priv struct Place {
+    seats: Vec<u64>
+    /// Groups by seat, for every way to fill this place that leaves no room for one more.
+    fills: Vec<Vec<u64>>
+}
+
+priv enum Fit {
+    /// Groups by seat, with room for all of them and maybe for more.
+    Fits(Vec<u64>)
+    /// Certain, never a guess.
+    Never
+    /// Too much to look at.
+    Unknown
+}
+
+/// Rounds of prices before the places are tried one after the other.
+const PRICE_ROUNDS: u64 = 64
+
+/// Seat `wanted` groups of each sort. First by prices: every sort has one, and every place takes the
+/// fill that is worth the most. If all places together are worth less than the wanted groups, nothing
+/// fits, whatever the prices are, because no place can do better. Otherwise a sort that came up short
+/// gets dearer and one with too many cheaper. If no price settles it, the places are filled in turn.
+/// `looks` is how many fills this may look at, and what is left of them.
+priv fn fit(wanted: Vec<u64>, seats: Vec<Seat>, supply: Vec<u64>, mut looks: u64) -> Fit {
+    let places = places_of(seats, supply.len())
+    let left = supply.clone()
+    for p in mut places { if !fill(wanted, seats, mut left, mut p, mut [], mut looks) { return .Unknown } }
+    let price = Vec.filled(wanted.len(), 1u64)
+    for _ in 0..PRICE_ROUNDS {
+        let out = Vec.filled(seats.len(), 0u64)
+        let got = Vec.filled(wanted.len(), 0u64)
+        let worth: u64 = 0
+        for p in places {
+            if !spend(mut looks, p.fills.len()) { return .Unknown }
+            let (best, most) = dearest(seats, p, price)
+            worth += most
+            for i in 0..p.seats.len() {
+                out[p.seats[i]] = p.fills[best][i]
+                got[seats[p.seats[i]].sort] += p.fills[best][i]
+            }
+        }
+        if worth < value(price, wanted) { return .Never }
+        let short = false
+        for s in 0..wanted.len() {
+            if got[s] < wanted[s] { short = true }
+            price[s] = (price[s] + wanted[s]).saturating_sub(got[s])
+        }
+        if !short { return .Fits(out) }
+    }
+    let t = Turns { rest: [Vec.filled(wanted.len(), 0u64)], worth: [0], price, failed: Set.new(), looks }
+    // The most that this place and all behind it can seat, sort by sort and by value.
+    for back in 1..=places.len() {
+        let p = places[places.len() - back]
+        let most = t.rest[back - 1].clone()
+        for s in 0..wanted.len() { most[s] += dearest(seats, p, [if x == s { 1u64 } else { 0 } for x in 0..wanted.len()]).1 }
+        t.rest.push(most)
+        t.worth.push(t.worth[back - 1] + dearest(seats, p, t.price).1)
+    }
+    let out = Vec.filled(seats.len(), 0u64)
+    let found = seat_in_turn(seats, places, 0, wanted, mut t, mut out)
+    looks = t.looks
+    if found { .Fits(out) } else if looks == 0 { .Unknown } else { .Never }
+}
+
+/// Take this many looks. If there are not enough, none are left.
+priv fn spend(mut looks: u64, n: u64) -> bool {
+    let enough = looks >= n
+    looks = looks.saturating_sub(n)
+    enough
+}
+
+priv fn value(price: Vec<u64>, groups: Vec<u64>) -> u64 {
+    let sum: u64 = 0
+    for s in 0..price.len() { sum += price[s] * groups[s] }
+    sum
+}
+
+/// The fill of a place that is worth the most, and what it is worth.
+priv fn dearest(seats: Vec<Seat>, p: Place, price: Vec<u64>) -> (u64, u64) {
+    let (best, most): (u64, u64) = (0, 0)
+    for f in 0..p.fills.len() {
+        let worth: u64 = 0
+        for i in 0..p.seats.len() { worth += price[seats[p.seats[i]].sort] * p.fills[f][i] }
+        if worth > most {
+            best = f
+            most = worth
+        }
+    }
+    (best, most)
+}
+
+priv fn places_of(seats: Vec<Seat>, supplies: u64) -> Vec<Place> {
+    let out: Vec<Place> = []
+    let place_of: Vec<Option<u64>> = Vec.filled(supplies, .None)
+    for i in 0..seats.len() {
+        let here = Place { seats: [i], fills: [] }
+        for u in seats[i].uses { if place_of[u] is .Some(p) { here.seats.append_copy(std.mem.take(mut out[p].seats)) } }
+        for s in here.seats { for u in seats[s].uses { place_of[u] = .Some(out.len()) } }
+        out.push(move here)
+    }
+    [Place { seats: p.seats.clone(), fills: [] } for p in out if !p.seats.is_empty()]
+}
+
+/// Every full way to fill a place, from seat `counts.len()` on. False if there are too many.
+priv fn fill(wanted: Vec<u64>, seats: Vec<Seat>, mut left: Vec<u64>, mut p: Place, mut counts: Vec<u64>, mut looks: u64) -> bool {
+    if !spend(mut looks, 1) { return false }
+    let at = counts.len()
+    if at == p.seats.len() {
+        // With room for one more, another fill has all of this one.
+        for i in 0..at { if counts[i] < wanted[seats[p.seats[i]].sort] && room_for(wanted, seats[p.seats[i]], left) > 0 { return true } }
+        p.fills.push(counts.clone())
+        return true
+    }
+    let seat = seats[p.seats[at]].uses.view_of()
+    let most = room_for(wanted, seats[p.seats[at]], left)
+    for less in 0..=most {
+        let n = most - less
+        for u in seat { left[u] -= n }
+        counts.push(n)
+        let known = fill(wanted, seats, mut left, mut p, mut counts, mut looks)
+        counts.truncate(at)
+        for u in seat { left[u] += n }
+        if !known { return false }
+    }
+    true
+}
+
+/// How many groups a seat takes with these supplies, and no more than anyone wants.
+priv fn room_for(wanted: Vec<u64>, seat: Seat, left: Vec<u64>) -> u64 {
+    let n = wanted[seat.sort]
+    for u in seat.uses { n = std.num.min(n, left[u]) }
+    n
+}
+
+priv struct Turns {
+    /// By number of places left: the most groups of each sort, and the most they are worth.
+    rest: Vec<Vec<u64>>
+    worth: Vec<u64>
+    price: Vec<u64>
+    /// What was still wanted where nothing worked, with the place at the end.
+    failed: Set<Vec<u64>>
+    looks: u64
+}
+
+/// Fill the places from `at` on so that nobody is left. A no counts only if there are looks left.
+priv fn seat_in_turn(seats: Vec<Seat>, places: Vec<Place>, at: u64, wanted: Vec<u64>, mut t: Turns, mut out: Vec<u64>) -> bool {
+    let behind = places.len() - at
+    if value(t.price, wanted) > t.worth[behind] { return false }
+    for s in 0..wanted.len() { if wanted[s] > t.rest[behind][s] { return false } }
+    if behind == 0 { return true }
+    let state = wanted.clone()
+    state.push(at)
+    if t.failed.contains(state) { return false }
+    let p = places[at]
+    if !spend(mut t.looks, p.fills.len()) { return false }
+    // Those that seat the most by value come first.
+    let by_worth: Vec<(u64, u64)> = []
+    for f in 0..p.fills.len() {
+        let then = wanted.clone()
+        for i in 0..p.seats.len() { then[seats[p.seats[i]].sort] = then[seats[p.seats[i]].sort].saturating_sub(p.fills[f][i]) }
+        by_worth.push((value(t.price, then), f))
+    }
+    by_worth.sort()
+    for (_, pick) in by_worth {
+        let f = p.fills[pick].view_of()
+        let then = wanted.clone()
+        for i in 0..p.seats.len() {
+            let s = seats[p.seats[i]].sort
+            then[s] = then[s].saturating_sub(f[i])
+            out[p.seats[i]] = f[i]
+        }
+        if seat_in_turn(seats, places, at + 1, then, mut t, mut out) { return true }
+        if t.looks == 0 { return false }
+    }
+    if t.looks > 0 { let _ = t.failed.insert(state) }
+    false
+}

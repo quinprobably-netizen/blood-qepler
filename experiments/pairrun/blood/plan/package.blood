@@ -1,0 +1,5 @@
+Package {
+    name: "dual"
+    entry: "dual.main"
+    deps: [Dep { name: "wire", source: .Path { path: "../wire" } }]
+}

@@ -1,0 +1,514 @@
+/// What the coordinator does when it cannot be sure: a call that may have failed, a copy that may be incomplete, a
+/// kernel that may still run. Regression tests for uncertain-state handling; each counts its cases.
+namespace dual
+
+/// The two launches of a clean request, and its last read.
+priv fn landmarks(clean: Vec<Event>) -> (u64, u64, u64) {
+    let launches: Vec<u64> = [i for i in 0..clean.len() if clean[i].step is .Launch]
+    let reads: Vec<u64> = [i for i in 0..clean.len() if clean[i].step is .Read]
+    (launches[0], launches[1], reads[reads.len() - 1])
+}
+
+priv fn steps_of(log: Vec<Event>, die: u32, step: Step) -> u64 {
+    let n: u64 = 0
+    for e in log { if e.die == die && e.step == step { n += 1 } }
+    n
+}
+
+priv fn all_returned(lab: Lab) -> bool { !lab.dies[0].open && !lab.dies[1].open }
+
+test "handles: a context and a module may share a number" {
+    let good: u64 = 0
+    let total: u64 = 0
+    // Contexts of die 0 and 1, then their modules. Two tables from 1, one table, and every crossing.
+    for ids in [[1u64, 2, 1, 2], [1, 2, 2, 1], [1, 3, 2, 4], [0x75, 0x85, 0x85, 0x95], [7, 8, 9, 7], [7, 8, 8, 7]] {
+        for job in small() {
+            total += 1
+            let clean = once(Lab.new(), job)
+            let lab = Lab.new()
+            for die in 0u64..2 {
+                lab.dies[die].context = Context { id: ids[die] }
+                lab.dies[die].module = Module { id: ids[2 + die] }
+            }
+            let pair = Pair.new(LIMIT)
+            let seen = request(mut lab, mut pair, job)
+            if seen.out.is_some() && seen.out == clean.out && lab.misuse.is_empty() && all_returned(lab) { good += 1 }
+        }
+    }
+    assert score(good, total) == "18 of 18"
+}
+
+test "drain: each die gets the whole of the time that is left" {
+    let good: u64 = 0
+    let total: u64 = 0
+    let first = ""
+    let job = pointwise(.Dequant, 3)
+    let (_, second, _) = landmarks(once(timed(0, 0, true), job).log)
+    for a in [0u64, 1, 2, 3, 4, NEVER] {
+        for b in [0u64, 1, 2, 3, 4, NEVER] {
+            // The caller stops once both run, or the second launch is refused and runs all the same.
+            for stopped in [true, false] {
+                total += 1
+                let lab = timed(a, b, true)
+                if stopped { lab.stop_at = second + 1 } else {
+                    lab.refuse = [second]
+                    lab.ghost = true
+                }
+                let pair = Pair.new(3000)
+                let seen = request(mut lab, mut pair, job)
+                // Looks come at 0, 1,000, 2,000 and 3,000. What either die needs does not depend on the other.
+                let fate = [a <= 3, b <= 3]
+                let right = lab.dies[0].open == !fate[0] && lab.dies[1].open == !fate[1] && lab.clock <= 3000
+                let faults = faults_of(seen)
+                let ended = if stopped && fate[0] && fate[1] { is_cancelled(seen) } else {
+                    !faults.is_empty() && faults[0].cause == if stopped { Cause.Stopped } else { Cause.Driver(ILLEGAL_ADDRESS) }
+                }
+                for die in 0u32..2 { if faults.any({ f => f.die == die && f.cause == .Late }) == fate[die] { right = false } }
+                let rule = broken_rule(seen, NEVER)
+                if right && ended && rule == "" && lab.misuse.is_empty() { good += 1 } else if first == "" { first = "case $a, $b: $rule" }
+            }
+        }
+    }
+    assert score(good, total) == "72 of 72"
+    assert first == ""
+}
+
+test "deadline: nothing starts and nothing is published once it has passed" {
+    let good: u64 = 0
+    let total: u64 = 0
+    let first = ""
+    for job in small() {
+        let clean = once(timed(0, 0, true), job)
+        let (launch, _, last_read) = landmarks(clean.log)
+        for i in 0..clean.log.len() {
+            for spare in [1u64, 0] {
+                total += 1
+                let lab = timed(0, 0, true)
+                lab.slow_call = i
+                lab.slow_by = 5000 - spare
+                let pair = Pair.new(5000)
+                let seen = request(mut lab, mut pair, job)
+                let faults = faults_of(seen)
+                // After the last read there is only giving back, and that may take as long as it takes.
+                let right = if spare == 1 || i > last_read { seen.out.is_some() && seen.out == clean.out } else {
+                    seen.out.is_none() && !faults.is_empty() && faults[0].cause == .Late && broken_rule(seen, i + 1) == ""
+                        && (i >= launch || steps_of(seen.log, 0, .Launch) + steps_of(seen.log, 1, .Launch) == 0)
+                }
+                // Every kernel here ends at its first look, so nothing is ever kept.
+                if right && lab.misuse.is_empty() && all_returned(lab) && lab.latched == seen.out.is_none() { good += 1 }
+                else if first == "" { first = "call $i, $spare to spare" }
+            }
+        }
+    }
+    assert score(good, total) == "220 of 220"
+    assert first == ""
+}
+
+test "deadline: with no time at all, no driver is called" {
+    for job in small() {
+        let lab = Lab.new()
+        let pair = Pair.new(0)
+        let seen = request(mut lab, mut pair, job)
+        let faults = faults_of(seen)
+        assert seen.log.is_empty() && faults.len() == 1 && faults[0].step == .Traits && faults[0].cause == .Late
+    }
+    // The clock may be anywhere, and a limit past its end is no limit.
+    let lab = timed(0, 2, false)
+    lab.clock = NEVER - 5000
+    let pair = Pair.new(NEVER)
+    assert request(mut lab, mut pair, swap(2)).out.is_some()
+}
+
+/// Which bytes of a buffer hold data, for each die, on a request of `small()`.
+priv fn sizes_of(job: Job) -> Vec<[u64; 2]> {
+    match job {
+        .Pointwise { .. } => [[17, 16], [68, 64], [68, 64]]
+        .Swap(_) => [[512, 256], [512, 256]]
+        .Panels { .. } => [[8192, 32], [4096, 16]]
+    }
+}
+
+/// Whether `seen` returned nothing, for one reason, before or after the kernels ran, and gave everything back.
+priv fn refused_by(lab: Lab, seen: Seen, die: u32, step: Step, causes: Vec<Cause>) -> bool {
+    let faults = faults_of(seen)
+    seen.out.is_none() && faults.len() == 1 && faults[0].die == die && faults[0].step == step && causes.contains(faults[0].cause)
+        && lab.misuse.is_empty() && all_returned(lab) && broken_rule(seen, NEVER) == ""
+}
+
+test "bytes: a read that leaves out any one byte is noticed" {
+    let good: u64 = 0
+    let total: u64 = 0
+    let first = ""
+    for job in [pointwise(.Dequant, 3), swap(2)] {
+        let sizes: Vec<[u64; 2]> = match job {
+            .Swap(_) => [[256, 256], [256, 256]]
+            _ => [[2, 1], [8, 4], [8, 4]]
+        }
+        for die in 0u32..2 {
+            for buffer in 0..sizes.len() {
+                let output = buffer + 1 == sizes.len()
+                let size = sizes[buffer][die]
+                // All data, and the guard bytes next to it and at both ends.
+                let spots: Vec<u64> = [0, 1, GUARD - 1, GUARD + size, 2 * GUARD + size - 2, 2 * GUARD + size - 1]
+                for i in 0..size { spots.push(GUARD + i) }
+                for at in spots {
+                    for early in [false, true] {
+                        if early && !output { continue }
+                        total += 1
+                        let lab = timed(0, 0, false)
+                        lab.short = .Some(Short { die, buffer, from: at, to: at + 1, when: if early { [true, false, false] } else { [!output, true, true] } })
+                        let pair = Pair.new(LIMIT)
+                        let seen = request(mut lab, mut pair, job)
+                        let step = if early { Step.Write } else { Step.Read }
+                        if refused_by(lab, seen, die, step, [.Damaged, .Unwritten]) { good += 1 }
+                        else if first == "" { first = "case byte $at of buffer $buffer on die $die, early $early" }
+                    }
+                }
+            }
+        }
+    }
+    assert score(good, total) == "1659 of 1659"
+    assert first == ""
+}
+
+test "bytes: a read that leaves some out only once returns the right answer or none" {
+    let good: u64 = 0
+    let total: u64 = 0
+    let job = pointwise(.Offset, 9)
+    let clean = once(Lab.new(), job)
+    for die in 0u32..2 {
+        for word in 0u64..4 {
+            for (from, to) in [(0u64, 1u64), (1, 4), (3, 4), (0, 4)] {
+                for when in [[false, true, false], [false, false, true]] {
+                    total += 1
+                    let lab = Lab.new()
+                    lab.short = .Some(Short { die, buffer: 2, from: GUARD + 4 * word + from, to: GUARD + 4 * word + to, when })
+                    let pair = Pair.new(LIMIT)
+                    let seen = request(mut lab, mut pair, job)
+                    if seen.out.is_none() || seen.out == clean.out { good += 1 }
+                }
+            }
+        }
+    }
+    assert score(good, total) == "64 of 64"
+}
+
+test "bytes: part of a word that the kernel leaves out is noticed" {
+    let good: u64 = 0
+    let total: u64 = 0
+    let first = ""
+    for job in small() {
+        let sizes = sizes_of(job)
+        // In a swap any byte tells. In an FP32 word the upper half does.
+        let parts: Vec<(u64, u64)> = if job is .Swap(_) { [(0, 1), (1, 2), (2, 3), (3, 4), (0, 3), (1, 4)] } else { [(2, 4), (1, 4), (0, 4)] }
+        for die in 0u32..2 {
+            let words = sizes[sizes.len() - 1][die] / 4
+            for word in [0u64, 1, words / 2, words - 1] {
+                for (from, to) in parts {
+                    total += 1
+                    let lab = Lab.new()
+                    lab.skip = .Some(Skip { die, from: 4 * word + from, to: 4 * word + to })
+                    let pair = Pair.new(LIMIT)
+                    let seen = request(mut lab, mut pair, job)
+                    if refused_by(lab, seen, die, .Read, [.Unwritten]) { good += 1 } else if first == "" { first = "case word $word, bytes $from to $to on die $die" }
+                }
+            }
+        }
+    }
+    assert score(good, total) == "96 of 96"
+    assert first == ""
+}
+
+test "bytes: an infinity and a NaN that the kernel computed are answers like any other" {
+    let one: f32 = 1.0
+    let zero: f32 = 0.0
+    let x: Vec<u8> = []
+    for v in [one, zero, -one, zero] { x.push_u32_le(v.to_bits()) }
+    // 127 times the largest number overflows. Times zero, that is no number.
+    let job = Job.Pointwise { kernel: .Dequant, q: [127, 127, 127, 127], scale: std.f32.from_bits(0x7f7fffff), x }
+    let seen = once(Lab.new(), job)
+    let .Some(out) = seen.out else {
+        assert false
+        return
+    }
+    assert std.bytes.load_u32_le(out, 0) == 0x7f800000 && std.bytes.load_u32_le(out, 8) == 0xff800000
+    for at in [4u64, 12] { assert std.bytes.load_u32_le(out, at) & 0x7fc00000 == 0x7fc00000 }
+}
+
+/// A limit of the method, kept as a test so that nobody takes it for covered. One launch and one fill cannot tell
+/// the low half of a right FP32 word from leftovers. The K80 stores whole words.
+test "bytes: a kernel that writes only the upper half of an FP32 word is NOT noticed" {
+    let job = pointwise(.Dequant, 33)
+    let lab = Lab.new()
+    lab.skip = .Some(Skip { die: 0, from: 0, to: 2 })
+    let pair = Pair.new(LIMIT)
+    let seen = request(mut lab, mut pair, job)
+    assert seen.out.is_some() && seen.out != once(Lab.new(), job).out
+}
+
+test "stale: an output buffer that kept earlier contents is noticed before a kernel starts" {
+    let good: u64 = 0
+    let total: u64 = 0
+    let first = ""
+    for job in small() {
+        let sizes = sizes_of(job)
+        let buffer = sizes.len() - 1
+        for die in 0u32..2 {
+            let size = sizes[buffer][die]
+            let end = 2 * GUARD + size
+            // Nothing arrives, only the guards, all but one word, all but the last 16 bytes, and half. A guard
+            // spells out its request every 16 bytes. Fewer may be lost where both requests have the same byte.
+            for (from, to) in [(0u64, end), (GUARD, GUARD + size), (GUARD, GUARD + 4), (end - 16, end), (end / 2, end)] {
+                for idle in [true, false] {
+                    total += 1
+                    let lab = Lab.new()
+                    let pair = Pair.new(LIMIT)
+                    assert request(mut lab, mut pair, job).out.is_some()
+                    lab.lost = .Some(Lost { die, buffer, from, to })
+                    // A kernel that stores nothing would pass off the earlier answer as its own.
+                    if idle { lab.skip = .Some(Skip { die, from: 0, to: size }) }
+                    let seen = request(mut lab, mut pair, job)
+                    let launched = steps_of(seen.log, 0, .Launch) + steps_of(seen.log, 1, .Launch)
+                    if refused_by(lab, seen, die, .Write, [.Damaged]) && launched == 0 { good += 1 }
+                    else if first == "" { first = "case bytes $from to $to on die $die" }
+                }
+            }
+        }
+    }
+    assert score(good, total) == "60 of 60"
+    assert first == ""
+}
+
+test "stale: an input that kept earlier contents, or a copy of an earlier answer, publishes nothing" {
+    let good: u64 = 0
+    let total: u64 = 0
+    let before = [pointwise(.Offset, 33), Job.Swap { input: words(192, 99) }, Job.Panels { part: floats(4 * 257 * 2, 77), fours: 257, panels: 2 }]
+    let now = small()
+    for i in 0..now.len() {
+        let sizes = sizes_of(now[i])
+        for die in 0u32..2 {
+            for buffer in 0..sizes.len() - 1 {
+                total += 1
+                let lab = Lab.new()
+                let pair = Pair.new(LIMIT)
+                assert request(mut lab, mut pair, before[i]).out.is_some()
+                lab.lost = .Some(Lost { die, buffer, from: GUARD, to: GUARD + sizes[buffer][die] })
+                if refused_by(lab, request(mut lab, mut pair, now[i]), die, .Read, [.Damaged]) { good += 1 }
+            }
+            // The driver answers every read with what the address held in the request before, and in one 251 before.
+            for apart in [1u64, 251, 256, 0x100000000] {
+                total += 1
+                let lab = Lab.new()
+                let pair = Pair { serial: 0, limit: LIMIT, spent: false }
+                assert request(mut lab, mut pair, before[i]).out.is_some()
+                pair.serial = apart
+                lab.echo = .Some(die)
+                let seen = request(mut lab, mut pair, now[i])
+                if refused_by(lab, seen, die, .Write, [.Damaged]) { good += 1 }
+            }
+        }
+    }
+    assert score(good, total) == "32 of 32"
+}
+
+test "guards: no two are alike, in any request" {
+    let all: Vec<Vec<u8>> = []
+    for serial in [1u64, 2, 43, 53, 252, 257, 503, 0x100000001, 0x100000000000001, NEVER] {
+        for die in 0u32..2 {
+            let side = side_new(die, serial, NEVER)
+            for buffer in 0u64..3 { for end in 0u64..2 { all.push(guard(side, buffer, end)) } }
+        }
+    }
+    let alike: u64 = 0
+    for i in 0..all.len() {
+        // Nor does one pass for itself, moved by a few bytes.
+        for by in [1u64, 4, 16, 128] { if all[i].slice(by, GUARD) == all[i].slice(0, GUARD - by) { alike += 1 } }
+        for k in 0..i { if all[i] == all[k] { alike += 1 } }
+    }
+    assert score(all.len(), 120) == "120 of 120"
+    assert alike == 0
+}
+
+test "kernel: a refused launch is waited out before anything is given back" {
+    let good: u64 = 0
+    let total: u64 = 0
+    let first = ""
+    for job in small() {
+        let (one, two, _) = landmarks(once(timed(0, 0, true), job).log)
+        for call in [one, two] {
+            // Codes of a refusal that made no call, one of the request itself, and one that ends the process.
+            for code in [NOT_CALLED, INVALID_VALUE, ILLEGAL_ADDRESS] {
+                for ghost in [false, true] {
+                    for looks in [[0u64, 0], [2, 1], [1, 2], [NEVER, 1], [1, NEVER], [NEVER, NEVER]] {
+                        total += 1
+                        let lab = timed(looks[0], looks[1], true)
+                        lab.refuse = [call]
+                        lab.code = code
+                        lab.ghost = ghost
+                        let pair = Pair.new(5000)
+                        let seen = request(mut lab, mut pair, job)
+                        let faults = faults_of(seen)
+                        let die: u32 = if call == one { 0 } else { 1 }
+                        let rule = broken_rule(seen, call + 1)
+                        let asked = steps_of(seen.log, die, .Wait) >= 1
+                        // Only a kernel that runs forever keeps its die. The other launch did not or did happen.
+                        let kept = [ghost && looks[0] == NEVER || die == 1 && looks[0] == NEVER, ghost && die == 1 && looks[1] == NEVER]
+                        let right = lab.dies[0].open == kept[0] && lab.dies[1].open == kept[1]
+                        if seen.out.is_none() && asked && right && rule == "" && lab.misuse.is_empty() && lab.latched
+                            && !faults.is_empty() && faults[0].step == .Launch && faults[0].cause == Cause.Driver(code) { good += 1 }
+                        else if first == "" { first = "call $call, ghost $ghost: $rule" }
+                    }
+                }
+            }
+        }
+    }
+    assert score(good, total) == "216 of 216"
+    assert first == ""
+}
+
+test "kernel: a refused look keeps that die as it is, and only that die" {
+    let good: u64 = 0
+    let total: u64 = 0
+    let first = ""
+    for job in small() {
+        for looks in [[0u64, 0], [0, 2], [2, 0], [2, 2]] {
+            let clean = once(timed(looks[0], looks[1], true), job).log
+            for i in 0..clean.len() {
+                if !(clean[i].step is .Wait) { continue }
+                total += 1
+                let lab = timed(looks[0], looks[1], true)
+                lab.refuse = [i]
+                let pair = Pair.new(LIMIT)
+                let seen = request(mut lab, mut pair, job)
+                let die = clean[i].die
+                let rule = broken_rule(seen, i + 1)
+                let buffers = sizes_of(job).len()
+                let listed: Vec<Step> = [f.step for f in faults_of(seen) if f.cause == .Withheld && f.die == die]
+                let whole: Vec<Step> = [.Free for _ in 0..buffers]
+                whole.push(.Unload)
+                whole.push(.Close)
+                let right = lab.dies[die].open && !lab.dies[1 - die].open && listed == whole && faults_of(seen).len() == 1 + whole.len()
+                if seen.out.is_none() && right && rule == "" && lab.misuse.is_empty() { good += 1 } else if first == "" { first = "look $i: $rule" }
+            }
+        }
+    }
+    assert score(good, total) == "48 of 48"
+    assert first == ""
+}
+
+test "kernel: a launch refused for good leaves everything where it is" {
+    // The launch is refused, and so is every call on that die from then on.
+    let good: u64 = 0
+    let job = pointwise(.Dequant, 3)
+    let (one, two, _) = landmarks(once(timed(0, 0, true), job).log)
+    for call in [one, two] {
+        for ghost in [false, true] {
+            let lab = timed(1, 1, true)
+            lab.refuse = [call]
+            lab.sticky = true
+            lab.ghost = ghost
+            let pair = Pair.new(LIMIT)
+            let seen = request(mut lab, mut pair, job)
+            let die: u32 = if call == one { 0 } else { 1 }
+            // The contract's row for call 16 and the synchronize after it: both errors, then five things kept.
+            if faults_of(seen).len() == 2 + 5 && steps_of(seen.log, die, .Wait) == 1 && lab.dies[die].open && !lab.dies[1 - die].open
+                && broken_rule(seen, NEVER) == "" && lab.misuse.is_empty() { good += 1 }
+        }
+    }
+    assert score(good, 4) == "4 of 4"
+}
+
+test "inputs: a value that is no finite number never reaches a driver" {
+    let good: u64 = 0
+    let total: u64 = 0
+    for bits in [0x7f800000u32, 0xff800000, 0x7fc00000, 0xffc00000, 0x7fa00001, 0x7f800001, 0xffffffff] {
+        for kernel in [Kernel.Dequant, .Offset, .UnsignedWeight, .UnsignedOffset] {
+            for place in 0u64..4 {
+                total += 1
+                let x = floats(5, 1)
+                let scale: f32 = 0.5
+                if place == 3 { scale = std.f32.from_bits(bits) } else { x.put_u32_le([0u64, 8, 16][place], bits) }
+                let seen = once(Lab.new(), Job.Pointwise { kernel, q: [1, 2, 3, 4, 5], scale, x })
+                if is_invalid(seen) && seen.log.is_empty() { good += 1 }
+            }
+        }
+    }
+    assert score(good, total) == "112 of 112"
+    // Zeros, the smallest and the largest are numbers like any other. A request that is refused does not spend the pair.
+    for bits in [0u32, 0x80000000, 1, 0x807fffff, 0x7f7fffff, 0xff7fffff] {
+        let lab = Lab.new()
+        let pair = Pair.new(LIMIT)
+        let bad = Job.Pointwise { kernel: .Offset, q: [1, 2], scale: std.f32.from_bits(0x7f800000), x: floats(2, 1) }
+        assert is_invalid(request(mut lab, mut pair, bad)) && !lab.latched
+        let job = Job.Pointwise { kernel: .Offset, q: [0, 0], scale: std.f32.from_bits(bits), x: floats(2, 1) }
+        assert request(mut lab, mut pair, job).out.is_some()
+    }
+}
+
+test "quarantine: a fault ends the process, whichever pair asks next" {
+    let good: u64 = 0
+    let total: u64 = 0
+    let job = pointwise(.Dequant, 3)
+    let clean = once(timed(0, 0, true), job).log
+    for i in 0..clean.len() {
+        total += 1
+        let lab = timed(0, 0, true)
+        lab.refuse = [i]
+        let pair = Pair.new(LIMIT)
+        let seen = request(mut lab, mut pair, job)
+        // The latch comes after the last release, or it would refuse that.
+        let after = lab.latched && lab.latched_at == lab.log.len() && lab.log.len() == seen.log.len()
+        lab.refuse = []
+        let other = Pair.new(LIMIT)
+        let calls = lab.log.len()
+        let shut = is_quarantined(request(mut lab, mut other, job)) && is_quarantined(request(mut lab, mut pair, job))
+        if seen.out.is_none() && after && shut && lab.log.len() == calls && lab.misuse.is_empty() { good += 1 }
+    }
+    assert score(good, total) == "42 of 42"
+    // Neither a result nor a stop latches.
+    let lab = Lab.new()
+    let pair = Pair.new(LIMIT)
+    assert request(mut lab, mut pair, job).out.is_some() && !lab.latched
+    lab.stop_at = lab.log.len() + 9
+    assert is_cancelled(request(mut lab, mut pair, job)) && !lab.latched
+}
+
+test "order: ownership counts before a stop, a stop before the deadline, and the first fault stays first" {
+    let lab = Shared.new_mutex(Lab.new())
+    defer Shared.release_mutex(move lab)
+    let pieces = split(pointwise(.Dequant, 34)) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    provide { Driver.Fake(lab), Watch.Fake(lab) } {
+        let a = side_new(0, 1, 5000)
+        let b = side_new(1, 1, 5000)
+        let held = Held {}
+        acquire(mut a, pieces[0], mut held)?
+        acquire(mut b, pieces[1], mut held)?
+        let calls = lab.with_mutex({ mut l => l.log.len() })
+        let sink: Vec<u8> = Vec.filled(b.spans[0].bytes, 0u8)
+        // On time, then too late, then too late and stopped.
+        for round in 0u64..3 {
+            lab.with_mutex({ mut l => {
+                l.clock = if round == 0 { 0 } else { 5000 }
+                l.stop_at = if round == 2 { 0 } else { NEVER }
+            } })
+            assert is_foreign(try start(mut b, pieces[1], a.spans))
+            assert is_foreign(try fetch(b, a.spans[0], mut sink))
+            if round == 0 { continue }
+            let want = if round == 1 { Cause.Late } else { Cause.Stopped }
+            assert (try start(mut b, pieces[1], b.spans.clone())) is .Err(f) && f.step == .Launch && f.cause == want
+            assert (try fetch(b, b.spans[0], mut sink)) is .Err(f) && f.step == .Read && f.cause == want
+        }
+        assert lab.with_mutex({ mut l => l.log.len() }) == calls
+        assert b.kernel == .Idle
+        let faults: Vec<Fault> = []
+        release(mut b, mut faults)
+        release(mut a, mut faults)
+        assert faults.is_empty()
+    }
+    assert lab.with_mutex({ mut l => l.misuse.is_empty() })
+}

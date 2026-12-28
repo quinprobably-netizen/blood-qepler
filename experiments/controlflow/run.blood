@@ -1,0 +1,262 @@
+namespace flow
+
+// Runs a typed program on the CPU, straight from its definition, without machine code. This says what
+// a typed program means, so that code for it can be compared with something else than the prover.
+
+/// Why a run stopped.
+@derive(Copy, Eq, std.Show)
+pub enum Stuck {
+    /// A load outside the given words, or not at a multiple of its size.
+    Address(u64)
+    /// A launch value that was not given.
+    NoSetting(u64)
+    /// A value of a load that this lane did not do, or shared memory nobody wrote.
+    NoValue
+    /// A shuffle or barrier without all lanes, or a shift by 32 or more.
+    Undefined
+    /// The program says that nobody writes here, and somebody does.
+    Written(u64)
+    NotANumber
+    Endless
+}
+
+/// Words by address. Loads from global memory see the stores before them, and else what was there at the
+/// start. `data` has the address of everything the program brings along, which is not in `global`. `kept` has
+/// the words that were loaded because nobody writes to them.
+pub struct World { pub bank: Map<u64, u64>, pub global: Map<u64, u64>, pub shared: Vec<Option<u64>>, pub stores: Map<u64, u64>, pub data: Vec<u64> = [], kept: Set<u64> = Set.new() }
+
+/// `blocks` in x for each of `rows` in y, each with `lanes`. Without `only`, all of them run.
+@derive(Copy)
+pub struct Launch { pub blocks: u64, pub lanes: u64, pub rows: u64 = 1, pub only: Option<(u64, u64)> = .None }
+
+/// Where the lanes of one warp are, and what each of them holds.
+priv struct Warp { open: Vec<Group>, values: Vec<Vec<Option<u64>>>, left: u64 }
+
+/// Lanes that are at the same place and go on together, but only up to the region `until`, where the lanes
+/// that they parted from join them. A group that `gathers` stands for all lanes of one such parting,
+/// below the groups that are still on their way.
+priv struct Group { block: u64, step: u64, lanes: Vec<u64>, until: Option<u64>, gathers: bool = false }
+
+@derive(Copy)
+priv struct Site { x: u64, y: u64, first: u64 }
+
+/// Every block of the launch, one after the other. Warps of a block take turns from barrier to
+/// barrier. `steps` bounds the typed blocks that one warp enters.
+pub fn run(t: Typed, launch: Launch, mut w: World, steps: u64) fails { Stuck } {
+    let meet = meeting(t)
+    let still: Vec<bool> = [stays(t, a) for a in areas(t)]
+    for y in 0..launch.rows { for x in 0..launch.blocks {
+        if launch.only is .Some(one) && one != (x, y) { continue }
+        w.shared = Vec.filled(w.shared.len(), .None)
+        let warps: Vec<Warp> = [Warp { open: [Group { block: 0, step: 0, lanes: [n for n in 0..32], until: .None }], values: Vec.filled(t.types.len(), Vec.filled(32, .None)), left: steps } for _ in 0..launch.lanes / 32]
+        let waiting = true
+        while waiting {
+            waiting = false
+            let done = false
+            for n in 0..warps.len() { if turn(t, still, meet, mut w, mut warps[n], Site { x, y, first: 32 * n })? { waiting = true } else { done = true } }
+            if waiting && done { fail .Undefined }
+        }
+    } }
+}
+
+/// Run one warp to its next barrier, or to the end, which gives false.
+priv fn turn(t: Typed, still: Vec<bool>, meet: Vec<Option<u64>>, mut w: World, mut warp: Warp, site: Site) -> bool fails { Stuck } {
+    while !warp.open.is_empty() {
+        let g = warp.open[warp.open.len() - 1].clone()
+        warp.open = warp.open.slice(0, warp.open.len() - 1)
+        if g.lanes.is_empty() { continue }
+        if g.step == 0 && g.until == .Some(g.block) {
+            let k = warp.open.len()
+            while k > 0 && !warp.open[k - 1].gathers { k -= 1 }
+            if k == 0 { fail .Undefined }
+            for l in g.lanes { warp.open[k - 1].lanes.push(l) }
+            continue
+        }
+        g.gathers = false
+        if warp.left == 0 { fail .Endless }
+        warp.left -= 1
+        let here = t.regions[g.block].clone()
+        while g.step < here.steps.len() {
+            let s = here.steps[g.step].clone()
+            g.step += 1
+            if s.act is .Barrier { when } {
+                if g.lanes.len() != 32 { fail .Undefined }
+                if when is .Some(f) {
+                    let stops = [l for l in g.lanes if (warp.values[f][l] ?? { fail .NoValue }) == 1].len()
+                    if stops == 0 { continue }
+                    if stops != 32 { fail .Undefined }
+                }
+                warp.open.push(g.clone())
+                return true
+            }
+            one_step(t, still, mut w, mut warp.values, g.lanes, s, site)?
+        }
+        let ways: Vec<(To, Vec<u64>)> = []
+        match here.end {
+            .Go(to) => ways.push((to.clone(), g.lanes.clone())),
+            .Branch { on, yes, no } => {
+                let yes_lanes: Vec<u64> = []
+                let no_lanes: Vec<u64> = []
+                for l in g.lanes { if (warp.values[on][l] ?? { fail .NoValue }) == 1 { yes_lanes.push(l) } else { no_lanes.push(l) } }
+                if !yes_lanes.is_empty() { ways.push((yes.clone(), yes_lanes)) }
+                if !no_lanes.is_empty() { ways.push((no.clone(), no_lanes)) }
+            }
+            .Outside => fail .Undefined,
+        }
+        let until = g.until
+        if ways.len() == 2 && meet[g.block] is .Some(at) {
+            warp.open.push(Group { block: at, step: 0, lanes: [], until: g.until, gathers: true })
+            until = .Some(at)
+        }
+        for (to, lanes) in ways {
+            let .Next { block: next, args } = to.clone() else { continue }
+            for l in lanes {
+                // All at once, since an edge can hand over what the region had itself.
+                let taken: Vec<u64> = []
+                for a in args { taken.push(warp.values[a][l] ?? { fail .NoValue }) }
+                for k in 0..args.len() { warp.values[t.regions[next].params[k]][l] = .Some(taken[k]) }
+            }
+            warp.open.push(Group { block: next, step: 0, lanes: lanes.clone(), until })
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn plus_times(a: u64, b: u64, k: u64) -> u64 { a + b * k }
+
+/// One step for these lanes. No step gives a value that it reads itself.
+priv fn one_step(t: Typed, still: Vec<bool>, mut w: World, mut values: Vec<Vec<Option<u64>>>, lanes: Vec<u64>, s: Step, site: Site) fails { Stuck } {
+    let whole_warp = lanes.len() == 32
+    for l in lanes {
+        // A result rests on every operand, except where a pick leaves one out.
+        let x: Vec<Option<u64>> = [values[v][l] for (v, _) in operands(t, s.act)]
+        let lost = false
+        for k in 0..x.len() { if x[k].is_none() { lost = true } }
+        let out: Vec<Option<u64>> = match s.act {
+            .Pick { .. } => [if (x[0] ?? { fail .NoValue }) == 1 { x[1] } else { x[2] }],
+            .Load { at, words, when, .. } => {
+                if when is .Some(f) && (values[f][l] ?? { fail .NoValue }) == 0 { Vec.filled(words, .None) } else { read_global(mut w, still[at], values[at][l] ?? { fail .NoValue }, words)? }
+            }
+            .LoadByte { at } => [.Some(read_byte(t, mut w, still[at], x[0] ?? { fail .NoValue })?)],
+            .LoadHalf { at } => {
+                let there = x[0] ?? { fail .NoValue }
+                if there % 2 != 0 { fail .Address(there) }
+                [.Some((word_now(mut w, still[at], there - there % 4)? >> (8 * (there % 4))) & 0xffff)]
+            }
+            .SharedLoad { plus, words, .. } => {
+                let at = plus_times(x[0] ?? { fail .NoValue }, plus, 1) & LOW
+                if at % (4 * words) != 0 || at / 4 + words > w.shared.len() { fail .Address(at) }
+                [.Some(w.shared[at / 4 + k] ?? { fail .NoValue }) for k in 0..words]
+            }
+            .Store { values: what, .. } | .SharedStore { values: what, .. } => {
+                if lost { fail .NoValue }
+                let shared_plus: Option<u64> = if s.act is .SharedStore { plus, .. } { .Some(plus) } else { .None }
+                let at = if shared_plus is .Some(plus) { plus_times(x[0] ?? 0, plus, 1) & LOW } else { x[0] ?? 0 }
+                if at % (4 * what.len()) != 0 || (shared_plus.is_some() && at / 4 + what.len() > w.shared.len()) { fail .Address(at) }
+                for k in 0..what.len() { if shared_plus.is_some() { w.shared[at / 4 + k] = x[k + 1] } else {
+                    if w.kept.contains(at + 4 * k) { fail .Written(at + 4 * k) }
+                    w.stores.insert(at + 4 * k, x[k + 1] ?? 0)
+                } }
+                []
+            }
+            .Lookup { of, .. } => {
+                if !whole_warp || lost { fail .Undefined }
+                [values[of][(x[1] ?? 0) % 32]]
+            }
+            .Above { of, by } => {
+                if !whole_warp { fail .Undefined }
+                [values[of][if l + by < 32 { l + by } else { l }]]
+            }
+            .Setting(at) => [.Some(w.bank.get_cloned(at) ?? { fail .NoSetting(at) })],
+            .LongSetting(at) => [.Some((w.bank.get_cloned(at) ?? { fail .NoSetting(at) }) | ((w.bank.get_cloned(at + 4) ?? { fail .NoSetting(at + 4) }) << 32))],
+            .AddressOf(k) => [.Some(w.data.get_cloned(k) ?? { fail .NoSetting(k) })],
+            .LaneX => [.Some(site.first + l)],
+            .BlockX => [.Some(site.x)],
+            .BlockY => [.Some(site.y)],
+            _ => if lost { Vec.filled(s.count, .None) } else { [.Some(plain(s.act, [y ?? 0 for y in x])?)] },
+        }
+        for k in 0..s.count { values[s.first + k][l] = out[k] }
+    }
+}
+
+priv fn read_global(mut w: World, still: bool, at: u64, words: u64) -> Vec<Option<u64>> fails { Stuck } {
+    if at % (4 * words) != 0 { fail .Address(at) }
+    let out: Vec<Option<u64>> = []
+    for k in 0..words { out.push(.Some(word_now(mut w, still, at + 4 * k)?)) }
+    out
+}
+
+priv fn word_now(mut w: World, still: bool, at: u64) -> u64 fails { Stuck } {
+    if still { let _ = w.kept.insert(at) }
+    if w.stores.get_cloned(at) is .Some(x) { return if still { fail .Written(at) } else { x } }
+    w.global.get_cloned(at) ?? { fail .Address(at) }
+}
+
+/// From the data of the program or from global memory. Its sign fills the word.
+priv fn read_byte(t: Typed, mut w: World, still: bool, at: u64) -> u64 fails { Stuck } {
+    let b: Option<u64> = .None
+    for k in 0..t.data.len() { if w.data.get_cloned(k) is .Some(from) && at >= from && at - from < t.data[k].bytes.len() { b = .Some(t.data[k].bytes[at - from].to_u64()) } }
+    let x = b ?? (word_now(mut w, still, at - at % 4)? >> (8 * (at % 4))) & 255
+    if x >= 128 { x | 0xffffff00 } else { x }
+}
+
+/// Acts that only look at the values of their own lane. Flags are 0 and 1.
+priv fn plain(act: Act, x: Vec<u64>) -> u64 fails { Stuck } {
+    match act {
+        .Number(n) | .FloatBits(n) => n,
+        .Known(yes) => if yes { 1 } else { 0 },
+        .Add(_, _) => (x[0] + x[1]) & LOW,
+        .Minus(_, _) => plus_times(x[0], x[1], LOW) & LOW,
+        .Scaled { factor, .. } => plus_times(x[1], x[0], factor) & LOW,
+        .Product(_, _) => plus_times(0, x[0], x[1]) & LOW,
+        .Field { at, size, .. } => (x[0] >> at) & ((1 << size) - 1),
+        .Insert { at, size, .. } => {
+            let mask = ((1 << size) - 1) << at
+            ((x[0] << at) & mask) | (x[1] & (mask ^ LOW))
+        }
+        .ShiftBy(_, _) => if x[1] < 32 { x[0] >> x[1] } else { fail .Undefined },
+        .Widen { signed, .. } => if signed && x[0] >> 31 == 1 { x[0] | (LOW << 32) } else { x[0] },
+        .AddLong { factor, .. } => plus_times(x[0], x[1], factor),
+        .Test { rel, signed, .. } => if holds(rel, signed, x[0], x[1]) { 1 } else { 0 },
+        .Not(_) => 1 - x[0],
+        .Both(_, _) => x[0] & x[1],
+        .Either(_, _) => x[0] | x[1],
+        .Fp { f, .. } => float_of(f, x)?,
+        _ => fail .Undefined,
+    }
+}
+
+priv fn flushed(b: u64) -> u64 { if b & 0x7f800000 == 0 { b & 0x80000000 } else { b } }
+
+priv fn real_of(b: u64) -> f32 { std.f32.from_bits(b.to_u32()) }
+
+priv fn float_of(f: Fp, x: Vec<u64>) -> u64 fails { Stuck } {
+    let flush = f == .AddFlush || f == .MulFlush || f == .FmaFlush
+    let r: Vec<f32> = [real_of(if flush { flushed(b) } else { b }) for b in x]
+    let out: u64 = match f {
+        .Add | .AddFlush => bits_from(r[0] + r[1]),
+        .Mul | .MulFlush => bits_from(r[0] * r[1]),
+        .FmaFlush | .Fma => bits_from(std.f32.fma(r[0], r[1], r[2])),
+        .FromS32 => bits_from(signed_word(x[0]).to_f32()),
+        .FromS8 => bits_from(signed_word(if x[0] >> 7 & 1 == 1 { x[0] & 0xff | 0xffffff00 } else { x[0] & 0xff }).to_f32()),
+        .FromS16 => bits_from(signed_word(if x[0] >> 15 & 1 == 1 { x[0] & 0xffff | 0xffff0000 } else { x[0] & 0xffff }).to_f32()),
+        .FromU16 => bits_from((x[0] & 0xffff).to_f32()),
+        .FromF16 => from_half(x[0] & 0xffff)?,
+    }
+    // Which NaN the card gives is not known.
+    if out & 0x7fffffff > 0x7f800000 { fail .NotANumber }
+    if flush { flushed(out) } else { out }
+}
+
+priv fn bits_from(x: f32) -> u64 { x.to_bits().to_u64() }
+
+priv fn from_half(h: u64) -> u64 fails { Stuck } {
+    let sign = (h >> 15) << 31
+    let exponent = (h >> 10) & 31
+    let rest = h & 1023
+    if exponent == 31 { return if rest == 0 { sign | 0x7f800000 } else { fail .NotANumber } }
+    // A subnormal is a whole number of 2^-24.
+    if exponent == 0 { return sign | bits_from(rest.to_f32() * real_of(0x33800000)) }
+    sign | ((exponent + 112) << 23) | (rest << 13)
+}

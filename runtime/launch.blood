@@ -1,0 +1,80 @@
+namespace launch
+
+@derive(Copy)
+pub struct Device {
+    session: u64
+    major: u32
+    minor: u32
+    limit: u32
+}
+
+@derive(Copy)
+pub struct Span {
+    base: u64
+    bytes: u64
+    session: u64
+}
+
+pub struct Buffers {
+    q: Span
+    scale: f32
+    x: Span
+    out: Span
+}
+
+// Logical values. The driver will marshal these as separate stable cells.
+@derive(Copy)
+pub struct Values {
+    q: u64
+    scale: f32
+    x: u64
+    out: u64
+}
+
+pub struct Launch {
+    session: u64
+    grid: [u32; 3]
+    block: [u32; 3]
+    args: Values
+    offsets: [u32; 4]
+}
+
+pub struct InvalidLaunch { why: str }
+
+// Spans describe known allocations in the session's registry. The caller
+// supplies their actual sizes. This check cannot establish device provenance.
+priv fn check_span(span: Span, session: u64, needed: u64, alignment: u64) fails { InvalidLaunch } {
+    if span.session != session { fail InvalidLaunch { why: "wrong context" } }
+    if span.base == 0 || span.base % alignment != 0 { fail InvalidLaunch { why: "invalid address" } }
+    if span.bytes < needed || span.bytes > std.u64.MAX - span.base {
+        fail InvalidLaunch { why: "invalid extent" }
+    }
+}
+
+// Call only after both extents have passed check_span.
+priv fn overlaps(a: Span, b: Span) -> bool {
+    a.base < b.base + b.bytes && b.base < a.base + a.bytes
+}
+
+pub fn plan(device: Device, args: Buffers, n: u64) -> Launch fails { InvalidLaunch } {
+    if device.session == 0 || device.major != 3 || device.minor != 7 {
+        fail InvalidLaunch { why: "expected an active sm_37 context" }
+    }
+    if n == 0 || n > 1024 || n > device.limit.to_u64() {
+        fail InvalidLaunch { why: "invalid one-block launch" }
+    }
+    if !args.scale.is_finite() { fail InvalidLaunch { why: "expected a finite scale" } }
+    check_span(args.q, device.session, n, 1)?
+    check_span(args.x, device.session, 4 * n, 4)?
+    check_span(args.out, device.session, 4 * n, 4)?
+    if overlaps(args.q, args.x) || overlaps(args.q, args.out) || overlaps(args.x, args.out) {
+        fail InvalidLaunch { why: "expected separate buffers" }
+    }
+    Launch {
+        session: device.session
+        grid: [1, 1, 1]
+        block: [n.to_u32(), 1, 1]
+        args: Values { q: args.q.base, scale: args.scale, x: args.x.base, out: args.out.base }
+        offsets: [0, 8, 16, 24]
+    }
+}

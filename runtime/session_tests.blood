@@ -1,0 +1,610 @@
+namespace launch
+
+// SHA-256 of "abc" from FIPS 180-4, so the digest check has an outside answer.
+const ABC: [u8; 32] = [
+    0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+    0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+]
+
+// Handles written out here rather than read from the fake.
+const OUT: u64 = 0x2_0002_0000
+const X: u64 = 0x2_0001_0000
+const Q: u64 = 0x2_0000_0000
+const MOD: u64 = 0x7f00_0000_2000
+const CTX: u64 = 0x7f00_0000_1000
+
+const FORWARD: u64 = 20
+const RELEASES: u64 = 5
+
+priv fn sample() -> Case {
+    Case {
+        ordinal: 1
+        manifest: Manifest { entry: "dequant", bytes: 3, sha256: ABC }
+        image: b"abc"
+        q: [0xfd, 0x02, 0x80]
+        scale: 0.5
+        x: [2.0, -3.0, 1.0]
+    }
+}
+
+priv fn vendor() -> Fake { Fake.new("dequant", b"abc", .SignedMul) }
+
+priv struct Seen {
+    result: Result<Vec<f32>, Fault>
+    log: Vec<Event>
+    complaints: Vec<str>
+    live: u64
+}
+
+// Plays the host with a fake that is an ordinary value.
+priv fn drive(case: Case, mut fake: Fake) -> Result<Vec<f32>, Fault> {
+    let s = Session.begin(case)
+    loop {
+        match move Session.next(move s) {
+            .Ask { call, pending } => { s = Pending.settle(move pending, try fake.answer(call)) }
+            .Finished(result) => return result
+        }
+    }
+}
+
+priv fn attempt(case: Case, move fake: Fake) -> Seen {
+    let result = drive(case, mut fake)
+    Seen { result: move result, live: fake.live(), log: fake.log.clone(), complaints: fake.complaints.clone() }
+}
+
+priv fn attempt_hits(hits: Vec<Hit>) -> Seen {
+    let fake = vendor()
+    fake.hits = hits.clone()
+    attempt(sample(), move fake)
+}
+
+// The step each forward driver call belongs to, in order.
+priv fn forward_steps() -> Vec<Step> {
+    [
+        .Init, .Device,
+        .Attribute(.ComputeMajor), .Attribute(.ComputeMinor),
+        .Attribute(.MaxBlockWidth), .Attribute(.MaxThreadsPerBlock),
+        .Context, .Module, .Function,
+        .Allocate(.Q), .Allocate(.X), .Allocate(.Out),
+        .CopyIn(.Q), .CopyIn(.X), .CopyIn(.Out),
+        .Launch, .Sync,
+        .CopyOut(.Out), .CopyOut(.Q), .CopyOut(.X),
+    ]
+}
+
+priv const WITHHELD: str = "not released, the device may still be using it"
+
+// What a correct session does under these faults, call by call. Written from the
+// rules in the README, without a look inside the session.
+priv struct Rehearsal {
+    log: Vec<Event>
+    troubles: Vec<Trouble>
+    live: u64
+    quarantined: bool
+}
+
+@derive(Copy)
+priv struct Taken { step: Step, name: Name, object: u64 }
+
+priv fn rehearse(hits: Vec<Hit>) -> Rehearsal {
+    let names: Vec<Name> = [
+        .Init, .Device, .Attribute, .Attribute, .Attribute, .Attribute,
+        .CreateContext, .LoadModule, .FindFunction, .Allocate, .Allocate, .Allocate,
+        .CopyIn, .CopyIn, .CopyIn, .Launch, .Synchronize, .CopyOut, .CopyOut, .CopyOut,
+    ]
+    let r = Rehearsal { log: [], troubles: [], live: 0, quarantined: false }
+    let owed: Vec<Taken> = []
+    let steps = forward_steps()
+    // Whether the kernel is known to have ended, or never began.
+    let quiet = true
+    for i in 0..FORWARD {
+        let gives: Option<Taken> = match i {
+            6 => .Some(Taken { step: .Destroy, name: .DestroyContext, object: CTX })
+            7 => .Some(Taken { step: .Unload, name: .Unload, object: MOD })
+            9 => .Some(Taken { step: .Free(.Q), name: .Free, object: Q })
+            10 => .Some(Taken { step: .Free(.X), name: .Free, object: X })
+            11 => .Some(Taken { step: .Free(.Out), name: .Free, object: OUT })
+            _ => .None
+        }
+        let (code, late) = planned(hits, i + 1)
+        let object: u64 = 0
+        if gives is .Some(taken) {
+            if code == 0 || late {
+                object = taken.object
+                r.live += 1
+            }
+            if code == 0 { owed.push(taken) }
+        }
+        r.log.push(Event { name: names[i], object, code })
+        if i == 15 { quiet = false }
+        if i == 16 && code == 0 { quiet = true }
+        if code != 0 {
+            r.troubles.push(Trouble { step: steps[i], cause: .Driver(code) })
+            // The driver had the call and kept to itself what became of it.
+            r.quarantined = gives.is_some() || i == 16
+            if i == 15 {
+                let (stuck, _) = planned(hits, 17)
+                r.log.push(Event { name: .Synchronize, object: 0, code: stuck })
+                quiet = stuck == 0
+                if stuck != 0 { r.troubles.push(Trouble { step: .Sync, cause: .Driver(stuck) }) }
+            }
+            break
+        }
+    }
+    for k in 0..owed.len() {
+        let o = owed[owed.len() - 1 - k]
+        if !quiet {
+            r.quarantined = true
+            r.troubles.push(Trouble { step: o.step, cause: .Refused(WITHHELD) })
+            continue
+        }
+        let (code, late) = planned(hits, r.log.len() + 1)
+        r.log.push(Event { name: o.name, object: o.object, code })
+        if code == 0 || late { r.live -= 1 }
+        if code != 0 {
+            r.quarantined = true
+            r.troubles.push(Trouble { step: o.step, cause: .Driver(code) })
+        }
+    }
+    r
+}
+
+// The status planned for this call, and whether its work is done all the same.
+priv fn planned(hits: Vec<Hit>, at: u64) -> (i32, bool) {
+    for hit in hits {
+        if hit.at == at { return (hit.code, hit.late) }
+    }
+    (0, false)
+}
+
+// Compares a run with its rehearsal. Names the first difference, or nothing.
+priv fn broken_rule(seen: Seen, hits: Vec<Hit>) -> str {
+    let want = rehearse(hits)
+    if hits[hits.len() - 1].at > want.log.len() { return "an injected fault cannot fire" }
+    let fault = match seen.result {
+        .Ok(_) => return "published a result after a fault"
+        .Err(e) => e.clone()
+    }
+    if seen.complaints.len() != 0 { return seen.complaints[0].clone() }
+    if seen.log != want.log { return "other calls than expected" }
+    if fault.first != want.troubles[0] { return "first error lost" }
+    if fault.cleanup != want.troubles.slice(1, want.troubles.len()) { return "cleanup errors lost" }
+    if seen.live != want.live { return "live handles do not match" }
+    if fault.quarantined != want.quarantined { return "quarantine reported wrongly" }
+    ""
+}
+
+priv fn first_step(seen: Seen) -> Option<Step> {
+    match seen.result {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.first.step)
+    }
+}
+
+test "driver unwind: a late sync failure publishes and releases nothing" {
+    // The launch succeeds and the kernel writes real numbers. Only call 17,
+    // the synchronize, reports the failure. Nobody knows what still runs.
+    let seen = attempt_hits([Hit { at: 17, code: 719 }])
+    let .Err(fault) = seen.result else { assert false; return }
+    assert fault.first == Trouble { step: .Sync, cause: .Driver(719) }
+    assert fault.quarantined
+    assert fault.cleanup == withheld()
+    assert seen.log.len() == 17 && seen.live == 5 && seen.complaints.len() == 0
+    assert seen.log[15].name == .Launch && seen.log[15].code == 0
+}
+
+priv fn withheld() -> Vec<Trouble> {
+    let list: Vec<Trouble> = []
+    for step in [Step.Free(.Out), .Free(.X), .Free(.Q), .Unload, .Destroy] {
+        list.push(Trouble { step, cause: .Refused(WITHHELD) })
+    }
+    list
+}
+
+test "driver unwind: a valid request returns expected data" {
+    // The contract's worked row: byte 0xfd, scale 0.5, x 2.
+    let row: Vec<f32> = [-3.0, 0.5, 253.0, 128.5]
+    for op in 0..4 {
+        let signed = op < 2
+        let add = op % 2 == 1
+        for n in [1u64, 33, 1024] {
+            let case = sample()
+            case.q = [0xfd]
+            case.x = [2.0]
+            let want: Vec<f32> = [row[op]]
+            for i in 1..n {
+                let raw = (i * 7 + 121) % 256
+                let q: i64 = if signed && raw > 127 { raw.to_i64() - 256 } else { raw.to_i64() }
+                let x: i64 = (i % 9).to_i64() - 4
+                case.q.push(raw.to_u8())
+                case.x.push(x.to_f32())
+                // Halves of small integers are exact, so integers give the answer.
+                let twice: i64 = if add { q + 2 * x } else { q * x }
+                // An integer has no negative zero. A product with one negative factor does.
+                let minus = !add && twice == 0 && (q < 0 || x < 0)
+                want.push(if minus { std.f32.from_bits(0x80000000) } else { twice.to_f32() / 2.0 })
+            }
+            let ops: [Fake.Op; 4] = [.SignedMul, .SignedAdd, .UnsignedMul, .UnsignedAdd]
+            let fake = Fake.new("dequant", b"abc", ops[op])
+            let seen = attempt(case, move fake)
+            let .Ok(got) = seen.result else { assert false; return }
+            assert got.len() == n
+            let wrong: u64 = 0
+            let minus: u64 = 0
+            for i in 0..n {
+                if got[i].to_bits() != want[i].to_bits() { wrong += 1 }
+                if got[i].to_bits() == 0x80000000 { minus += 1 }
+            }
+            assert wrong == 0
+            // Without such a lane the comparison could not tell the two zeros apart.
+            assert (minus > 0) == (!add && (n == 1024 || signed && n == 33))
+            assert seen.live == 0 && seen.complaints.len() == 0
+        }
+    }
+}
+
+test "driver unwind: a clean run makes exactly these calls" {
+    let seen = attempt(sample(), vendor())
+    let want: Vec<Name> = [
+        .Init, .Device, .Attribute, .Attribute, .Attribute, .Attribute,
+        .CreateContext, .LoadModule, .FindFunction, .Allocate, .Allocate, .Allocate,
+        .CopyIn, .CopyIn, .CopyIn, .Launch, .Synchronize, .CopyOut, .CopyOut, .CopyOut,
+        .Free, .Free, .Free, .Unload, .DestroyContext,
+    ]
+    assert seen.log.len() == FORWARD + RELEASES
+    assert seen.log.len() == want.len()
+    for i in 0..want.len() { assert seen.log[i].name == want[i] }
+    assert seen.log[20].object == OUT && seen.log[21].object == X && seen.log[22].object == Q
+}
+
+test "driver unwind: a fault at each call" {
+    let bad: u64 = 0
+    let why = ""
+    for at in 1..=(FORWARD + RELEASES) {
+        for late in [false, true] {
+            let hits: Vec<Hit> = [Hit { at, code: 1000 + at.to_i32(), late }]
+            let rule = broken_rule(attempt_hits(hits), hits)
+            if rule != "" {
+                bad += 1
+                why = "$bad of 50 wrong, last at call $at late $late: $rule"
+            }
+        }
+    }
+    assert why == ""
+}
+
+// Work stops at the first failed call, so a request can meet at most one fault
+// on the way in and then any subset of the releases it owes. A failed launch
+// adds one synchronize. After a failed synchronize nothing is released. That is
+// 298 cases. The eight default seeds share them to stay inside the VM's memory.
+test "driver unwind: every combination of faults" (seed: u64) {
+    let owed: [u64; 20] = [0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 3, 4, 5, 5, 5, 5, 0, 5, 5, 5]
+    let listed: u64 = 0
+    let ran: u64 = 0
+    let bad: u64 = 0
+    let why = ""
+    for at in 1..=(FORWARD + 2) {
+        // Then the release faults alone, and a failed launch whose synchronize fails.
+        let clean = at == FORWARD + 1
+        let stuck = at == FORWARD + 2
+        let count = if clean { RELEASES } else if stuck { 0 } else { owed[at - 1] }
+        let base = if clean { FORWARD } else if at == 16 { 17 } else { at }
+        for mask in 0..(1u64 << count) {
+            if clean && mask == 0 { continue }
+            listed += 1
+            if listed % 8 != seed % 8 { continue }
+            ran += 1
+            let hits: Vec<Hit> = []
+            if stuck {
+                hits.push(Hit { at: 16, code: 1016 })
+                hits.push(Hit { at: 17, code: 1017 })
+            } else if !clean {
+                hits.push(Hit { at, code: 1000 + at.to_i32() })
+            }
+            for bit in 0..count {
+                if (mask >> bit) & 1 == 1 {
+                    let slot = base + bit + 1
+                    hits.push(Hit { at: slot, code: 2000 + slot.to_i32() })
+                }
+            }
+            let rule = broken_rule(attempt_hits(hits), hits)
+            if rule != "" {
+                bad += 1
+                why = "$bad wrong, last at call $at mask $mask: $rule"
+            }
+        }
+    }
+    assert listed == 298 && ran == (if seed % 8 == 1 || seed % 8 == 2 { 38u64 } else { 37 })
+    assert why == ""
+}
+
+test "driver unwind: a wrong driver or kernel is caught on the host" {
+    let table: Vec<(Quirk, Step, bool)> = [
+        (.OtherChip, .Qualify, false),
+        (.OtherMajor, .Qualify, false),
+        (.NarrowBlock, .Qualify, false),
+        (.NegativeWidth, .Qualify, false),
+        (.NullContext, .Context, true),
+        (.NullModule, .Module, true),
+        (.NullFunction, .Function, false),
+        (.NullMemory, .Allocate(.Out), true),
+        (.RepeatedMemory, .Allocate(.Out), true),
+        (.OverlappingMemory, .Allocate(.Out), true),
+        (.OverlappingFirst, .Allocate(.Out), true),
+        (.OverlappingBelow, .Allocate(.Out), true),
+        (.GuardsOverlap, .Allocate(.Out), true),
+        (.WrappingMemory, .Allocate(.Out), true),
+        (.UnalignedMemory, .Plan, false),
+        (.WriteBefore, .Verify, false),
+        (.WriteAfter, .Verify, false),
+        (.WriteFarBefore, .Verify, false),
+        (.WriteFarAfter, .Verify, false),
+        (.SkippedLane, .Verify, false),
+        (.ChangedInput, .Verify, false),
+        (.ChangedInputGuard, .Verify, false),
+        (.ShortRead, .CopyOut(.Out), false),
+        (.WrongReply, .Allocate(.Out), true),
+    ]
+    let bad: Vec<str> = []
+    for row in table {
+        let fake = vendor()
+        fake.quirk = row.0
+        let seen = attempt(sample(), move fake)
+        let quarantined = match seen.result {
+            .Ok(_) => { bad.push("${row.0}: published"); continue }
+            .Err(e) => e.quarantined
+        }
+        if first_step(seen) != .Some(row.1) { bad.push("${row.0}: wrong step") }
+        if quarantined != row.2 { bad.push("${row.0}: wrong quarantine") }
+        // An allocation the driver never named cannot be released by name.
+        let lost: u64 = if row.0 == .WrongReply { 1 } else { 0 }
+        if seen.live != lost { bad.push("${row.0}: leaked") }
+        if seen.complaints.len() != 0 { bad.push("${row.0}: ${seen.complaints[0]}") }
+    }
+    assert std.text.join(bad, "; ") == ""
+}
+
+test "driver unwind: a host refusal still reports cleanup errors" {
+    let fake = vendor()
+    fake.quirk = .WriteAfter
+    fake.hits = [Hit { at: 21, code: 21 }, Hit { at: 25, code: 25 }]
+    let seen = attempt(sample(), move fake)
+    let .Err(fault) = seen.result else { assert false; return }
+    assert fault.first.step == .Verify
+    assert fault.first.cause is .Refused(_)
+    assert fault.cleanup == [
+        Trouble { step: .Free(.Out), cause: .Driver(21) },
+        Trouble { step: .Destroy, cause: .Driver(25) },
+    ]
+    assert fault.quarantined && seen.live == 2
+}
+
+test "driver unwind: a bad request never reaches the driver" {
+    let cases: Vec<Case> = []
+    for i in 0..23 {
+        let c = sample()
+        match i {
+            0 => c.image = b"abd"
+            1 => c.image = b"abcd"
+            2 => c.manifest.sha256[31] = 0xac
+            3 => c.manifest.bytes = 4
+            4 => c.manifest.entry = ""
+            5 => c.manifest.entry = "de\0quant"
+            6 => c.manifest.entry = "9dequant"
+            7 => c.x.push(1.0)
+            8 => { c.q = []; c.x = [] }
+            9 => for _ in 0..1022 {
+                c.q.push(1)
+                c.x.push(1.0)
+            }
+            10 => c.scale = std.f32.NAN
+            11 => c.x[2] = std.f32.from_bits(0x7f800000)
+            12 => c.image = []
+            // An empty image that its manifest describes correctly.
+            13 => {
+                c.image = []
+                c.manifest.bytes = 0
+                c.manifest.sha256 = std.crypto.sha256(b"")
+            }
+            14 => c.scale = std.f32.from_bits(0x7f800000)
+            15 => c.scale = std.f32.from_bits(0xff800000)
+            16 => c.x[0] = std.f32.NAN
+            17 => c.x[0] = std.f32.from_bits(0xff800000)
+            // The pattern that marks an unwritten lane.
+            18 => c.x[1] = std.f32.from_bits(0x7fa5a5a5)
+            19 => c.manifest.entry = "de quant"
+            20 => c.manifest.entry = "de-quant"
+            21 => c.manifest.entry = "dequant\n"
+            _ => c.manifest.entry = "déquant"
+        }
+        cases.push(move c)
+    }
+    let bad: u64 = 0
+    for c in cases {
+        let seen = attempt(c, vendor())
+        if first_step(seen) != .Some(.Check) || seen.log.len() != 0 { bad += 1 }
+    }
+    assert bad == 0
+}
+
+test "driver unwind: a reply of the wrong kind at each call" {
+    let steps = forward_steps()
+    let bad: Vec<str> = []
+    for k in 1..=(FORWARD + RELEASES) {
+        let fake = vendor()
+        let s = Session.begin(sample())
+        let result = loop {
+            match move Session.next(move s) {
+                .Ask { call, pending } => {
+                    let reply = try fake.answer(call)
+                    if fake.log.len() == k {
+                        let bytes = reply.is_ok() && (call is .CopyOut { .. })
+                        reply = if bytes { .Ok(.Done) } else { .Ok(.Bytes([])) }
+                    }
+                    s = Pending.settle(move pending, move reply)
+                }
+                .Finished(result) => break result
+            }
+        }
+        let .Err(fault) = result else { bad.push("$k: published"); continue }
+        let release = k > FORWARD
+        let step = if release { withheld()[k - FORWARD - 1].step } else { steps[k - 1] }
+        // What an unreadable acquisition made can never be released, and an
+        // unreadable release may not have happened. An unreadable launch may run,
+        // and after an unreadable synchronize it may still do so.
+        let made = k is 7 | 8 | 10 | 11 | 12
+        let lost = k == 17
+        if fault.first != (Trouble { step, cause: .Refused("unexpected reply") }) { bad.push("$k: wrong first error") }
+        if fault.cleanup != (if lost { withheld() } else { [] }) { bad.push("$k: wrong cleanup errors") }
+        if fault.quarantined != (made || release || k == 16 || lost) { bad.push("$k: wrong quarantine") }
+        if fake.live() != (if lost { 5u64 } else if made { 1 } else { 0 }) { bad.push("$k: leaked") }
+        let calls: u64 = if lost { 17 } else if k == 16 { 22 } else { fake.log.len() }
+        if fake.log.len() != calls { bad.push("$k: wrong number of calls") }
+        if fake.complaints.len() != 0 { bad.push("$k: ${fake.complaints[0]}") }
+    }
+    assert std.text.join(bad, "; ") == ""
+}
+
+test "driver unwind: a killed worker never published" {
+    // Killed with k calls answered: whatever the host held is gone. Only the
+    // last turn of a complete run may carry a result.
+    for k in 0..=(FORWARD + RELEASES) {
+        let fake = vendor()
+        let s = Session.begin(sample())
+        let answered: u64 = 0
+        let published = loop {
+            match move Session.next(move s) {
+                .Ask { call, pending } => {
+                    if answered == k {
+                        let Pending { .. } = move pending
+                        break false
+                    }
+                    s = Pending.settle(move pending, try fake.answer(call))
+                    answered += 1
+                }
+                .Finished(result) => break result.is_ok()
+            }
+        }
+        assert published == (k == FORWARD + RELEASES)
+    }
+}
+
+priv fn refused(r: Registry, launch: Launch) -> bool {
+    r.admit(launch) catch { Refusal { .. } => return true }
+    false
+}
+
+test "driver unwind: the registry refuses stale and foreign handles" {
+    let r = Registry.new()
+    // Nothing but a context can come first.
+    assert (try r.adopt(.Memory(.Q), 0x9000, 600)).is_err()
+    r = Registry.new()
+    r.adopt(.Context, 77, 0)?
+    r.adopt(.Memory(.Q), 0x10000, 512 + 3)?
+    r.adopt(.Memory(.X), 0x20000, 512 + 12)?
+    assert (try r.span(.Out)).is_err()
+    r.adopt(.Memory(.Out), 0x30000, 512 + 12)?
+
+    let q = r.span(.Q)?
+    assert q.base == 0x10100 && q.bytes == 3 && q.session == 77
+    let d = Device { session: 77, major: 3, minor: 7, limit: 1024 }
+    let buffers = Buffers { q, scale: 0.5, x: r.span(.X)?, out: r.span(.Out)? }
+    let good = plan(d, buffers, 3)?
+    assert !refused(r, good)
+
+    let other = good.clone()
+    other.session = 78
+    assert refused(r, other)
+    other = good.clone()
+    other.args.out = good.args.x
+    assert refused(r, other)
+    other = good.clone()
+    other.args.x += 4
+    assert refused(r, other)
+    other = good.clone()
+    other.block[0] = 4
+    assert refused(r, other)
+
+    // The newest goes first, each once, and the first release ends admission.
+    assert r.take() == .Some(Owned { kind: .Memory(.Out), handle: 0x30000, bytes: 524 })
+    assert refused(r, good)
+    assert (try r.span(.Q)).is_err()
+    assert (try r.adopt(.Memory(.Out), 0x30000, 524)).is_err()
+    assert r.take() == .Some(Owned { kind: .Memory(.X), handle: 0x20000, bytes: 524 })
+    assert r.take() == .Some(Owned { kind: .Memory(.Q), handle: 0x10000, bytes: 515 })
+    assert r.take() == .Some(Owned { kind: .Context, handle: 77, bytes: 0 })
+    assert r.take() is .None
+    assert refused(r, good)
+}
+
+// The loop in `run` is all that remains. Its fake sits behind a lock, which the
+// VM refuses, so these take the native engine.
+
+test "driver service: run performs the whole request" {
+    provide { Driver.Fake(vendor()) } {
+        let got = run(sample())?
+        assert got == [-3.0, -3.0, -64.0]
+        let seen = Driver.FakeControl.look()
+        assert seen.log.len() == 25 && seen.live() == 0 && seen.complaints.len() == 0
+        assert !Driver.quarantined()
+    }
+}
+
+test "driver service: a clean failure lets the next request through" {
+    // These specific statuses allow a new request once all work is settled.
+    for hit in [Hit { at: 14, code: 1 }, Hit { at: 16, code: 701 }, Hit { at: 16, code: 703, late: true }] {
+        let fake = vendor()
+        fake.hits = [hit]
+        fake.requests = 2
+        provide { Driver.Fake(move fake) } {
+            let .Err(fault) = try run(sample()) else { assert false; return }
+            assert fault.first.cause == .Driver(hit.code) && fault.cleanup.len() == 0
+            assert !fault.quarantined && !Driver.quarantined()
+            assert Driver.FakeControl.look().live() == 0
+            assert run(sample())? == [-3.0, -3.0, -64.0]
+            let seen = Driver.FakeControl.look()
+            assert seen.live() == 0 && seen.complaints.len() == 0
+        }
+    }
+}
+
+test "driver service: a quarantined process takes no more work" {
+    let fake = vendor()
+    fake.hits = [Hit { at: 23, code: 9 }]
+    provide { Driver.Fake(move fake) } {
+        let .Err(first) = try run(sample()) else { assert false; return }
+        assert first.quarantined && first.first.step == .Free(.Q)
+        assert Driver.quarantined()
+        let .Err(second) = try run(sample()) else { assert false; return }
+        assert second.quarantined && second.first.step == .Check
+        assert Driver.FakeControl.look().log.len() == 25
+    }
+}
+
+test "driver service: a fatal status at any step ends the process's work" {
+    // CUDA 11.4 requires a new process for these nine results. Test both
+    // failure timings at every call, including each of the five releases.
+    let codes: Vec<i32> = [700, 702, 714, 715, 716, 717, 718, 719, 911]
+    let trials: u64 = 0
+    for code in codes {
+        for at in 1..=(FORWARD + RELEASES) {
+            for late in [false, true] {
+                let fake = vendor()
+                fake.hits = [Hit { at, code, late }]
+                fake.requests = 2
+                provide { Driver.Fake(move fake) } {
+                    let .Err(first) = try run(sample()) else { assert false; return }
+                    assert first.first.cause == .Driver(code)
+                    assert first.quarantined && Driver.quarantined()
+                    let before = Driver.FakeControl.look().log.len()
+                    let .Err(second) = try run(sample()) else { assert false; return }
+                    assert second.first.step == .Check && second.quarantined
+                    let seen = Driver.FakeControl.look()
+                    assert seen.log.len() == before && seen.complaints.len() == 0
+                }
+                trials += 1
+            }
+        }
+    }
+    assert trials == 450
+}

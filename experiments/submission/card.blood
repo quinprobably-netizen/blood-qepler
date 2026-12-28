@@ -1,0 +1,399 @@
+namespace submission
+
+// A card made of our assumptions, to try the plan and the host against. It knows nothing but what it
+// reads through a context's mappings: command words, descriptor, bank, code, inputs. It is no evidence
+// about GK210. Where the real one could differ, `Card` has a switch, and tests show what breaks.
+//
+// Four things happen on their own time: the front end takes a command, the kernel does half its lanes,
+// a finished write becomes visible to the CPU, and the CPU does something.
+
+@derive(Copy, Eq, Hash)
+pub struct Card {
+    /// Shader units it really has.
+    pub units: u64 = 13
+    /// The fence becomes visible only after every earlier write. Everything rests on this.
+    pub ordered: bool = true
+    /// The kernel dies after half its lanes. The front end carries on.
+    pub trap: bool = false
+    /// It drops the caches that the descriptor tells it to. If not, only the flush command is left, and
+    /// ours names code and constants, not data.
+    pub obeys_descriptor: bool = true
+}
+
+/// A kernel the card can recognize by its code.
+@derive(Eq, Hash)
+pub struct Known {
+    pub code: Vec<u8>
+    pub signed: bool
+    pub add: bool
+}
+
+@derive(Eq, Hash)
+priv struct Cell {
+    backing: u64
+    bytes: Vec<u8>
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Window {
+    owner: Owner
+    block: Block
+    writable: bool
+}
+
+/// Allocations, and what each context can reach of them. The CPU goes by allocation, the card by address.
+@derive(Eq, Hash)
+pub struct Memory {
+    priv cells: Vec<Cell>
+    priv windows: Vec<Window>
+}
+
+pub fn Memory.new() -> Memory { Memory { cells: [], windows: [] } }
+
+/// Fresh memory holds a pattern, so that nobody mistakes it for output. Memory that comes back keeps what
+/// was in it, whatever its new size or role. That is the worst case.
+pub fn Memory.back(mut m: Memory, b: Block) {
+    // Nothing here ever reads the stack, and it is large.
+    let needed = if b.place is .Video { 0u64 } else { b.bytes }
+    for c in mut m.cells {
+        if c.backing == b.backing {
+            let more: Vec<u8> = [0xa5 for _ in std.num.min(c.bytes.len(), needed)..needed]
+            c.bytes.append_move(move more)
+            return
+        }
+    }
+    m.cells.push(Cell { backing: b.backing, bytes: [0xa5 for _ in 0..needed] })
+}
+
+pub fn Memory.map(mut m: Memory, owner: Owner, block: Block, writable: bool) { m.windows.push(Window { owner, block, writable }) }
+
+pub fn Memory.unmap(mut m: Memory, owner: Owner, block: Block) { m.windows.retain { w => w.owner != owner || w.block != block } }
+
+pub fn Memory.read(m: Memory, b: Block, bytes: u64) -> Vec<u8> {
+    for c in m.cells { if c.backing == b.backing { return c.bytes.view_of()[0..bytes].to_vec() } }
+    []
+}
+
+pub fn Memory.write(mut m: Memory, backing: u64, from: u64, bytes: [u8]) {
+    for c in mut m.cells { if c.backing == backing { for i in 0..bytes.len() { c.bytes[from + i] = bytes[i] } } }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Hang {
+    /// No mapping of this context covers the address, or it is read-only.
+    NotMapped(u64)
+    /// A command that neither Mesa's compute setup nor nouveau's fence has, or one with other data.
+    Command(u64)
+    /// Something the launch needs was never set, or set to something else.
+    Unset(u64)
+    /// The doorbell announced fewer words than the last command has.
+    Truncated
+    /// A doorbell for another context, for no possible address, or while an earlier one was being worked on.
+    /// A real card has a queue there. We never use it, so in the model it is an error that shows.
+    Doorbell
+    StackTooSmall
+    Descriptor
+    /// The entry leads to none of our four kernels.
+    Code
+    /// Only by `Card.trap`.
+    Trap
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Front { Idle, Busy, Hung(Hang) }
+
+@derive(Copy, Eq, Hash)
+priv struct Work {
+    lanes: u64
+    done: u64
+    scale: u32
+    q: u64
+    x: u64
+    out: u64
+    signed: bool
+    add: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Cache { Code, Constant, Data }
+
+/// Our guess. No test depends on the number, only on lines being shared by what lies next to each other.
+const LINE: u64 = 128
+
+@derive(Eq, Hash)
+priv struct Line {
+    cache: Cache
+    at: u64
+    bytes: Vec<u8>
+}
+
+@derive(Eq, Hash)
+priv struct Pending {
+    backing: u64
+    from: u64
+    bytes: Vec<u8>
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Register {
+    method: u64
+    value: u32
+}
+
+/// One context's view of the card: its registers and caches live on from one submission to the next.
+@derive(Eq, Hash)
+pub struct Engine {
+    pub owner: Owner
+    pub front: Front
+    /// Why the kernel stopped early. The front end does not care.
+    pub fault: Option<Hang>
+    priv at: u64
+    priv end: u64
+    priv sets: Vec<Register>
+    priv table: u64
+    priv work: Option<Work>
+    priv pending: Vec<Pending>
+    priv lines: Vec<Line>
+}
+
+pub fn Engine.new(owner: Owner) -> Engine {
+    Engine { owner, front: .Idle, fault: .None, at: 0, end: 0, sets: [], table: 0, work: .None, pending: [], lines: [] }
+}
+
+pub fn Engine.ring(mut e: Engine, bell: Doorbell) {
+    // What stopped it first stays the reason.
+    if e.front is .Hung(_) { return }
+    if bell.owner != e.owner || !(e.front is .Idle) || bell.at >= TOP || bell.words > (TOP - bell.at) / 4 {
+        e.front = .Hung(.Doorbell)
+        return
+    }
+    e.at = bell.at
+    e.end = bell.at + 4 * bell.words
+    e.front = .Busy
+}
+
+/// Takes one command with its data. False if there is none, or it has to wait.
+pub fn Engine.advance(mut e: Engine, mut m: Memory, card: Card, known: [Known]) -> bool {
+    if !(e.front is .Busy) { return false }
+    let moved = try { e.command(mut m, card, known)? } catch { why => {
+        e.front = .Hung(why)
+        return true
+    } }
+    if moved && e.at == e.end { e.front = .Idle }
+    moved
+}
+
+/// Never reads past the words that the doorbell announced.
+priv fn Engine.command(mut e: Engine, mut m: Memory, card: Card, known: [Known]) -> bool fails { Hang } {
+    if e.end - e.at < 4 { fail .Truncated }
+    let header = std.bytes.load_u32_le(m.fetch(e.owner, e.at, 4)?, 0)
+    let form = header >> 29
+    let count = (header >> 16 & 0x1fff).to_u64()
+    let method = (header & 0x1fff).to_u64() * 4
+    if (header >> 13 & 7).to_u64() != subchannel(method) { fail .Command(method) }
+    // Wait for the engine to go idle. The CPU hears nothing of it.
+    if method == SERIALIZE && e.work.is_some() { return false }
+    if form == IMMEDIATE {
+        if e.waits(method, count.to_u32()) { return false }
+        e.at += 4
+        e.set(mut m, card, known, method, count.to_u32())?
+        return true
+    }
+    if form != CONSECUTIVE && form != REPEATED { fail .Command(method) }
+    if 4 * count > e.end - e.at - 4 { fail .Truncated }
+    let data = m.fetch(e.owner, e.at + 4, 4 * count)?
+    if form == CONSECUTIVE && method <= SEMAPHORE_ACT && method + 4 * count > SEMAPHORE_ACT {
+        if e.waits(SEMAPHORE_ACT, std.bytes.load_u32_le(data, SEMAPHORE_ACT - method)) { return false }
+    }
+    for i in 0..count {
+        e.set(mut m, card, known, if form == REPEATED { method } else { method + 4 * i }, std.bytes.load_u32_le(data, 4 * i))?
+    }
+    e.at += 4 + 4 * count
+    true
+}
+
+/// A release that waits for idle, as ours does, while a kernel runs.
+priv fn Engine.waits(e: Engine, method: u64, value: u32) -> bool { method == SEMAPHORE_ACT && value & RELEASE_WFI_DIS == 0 && e.work.is_some() }
+
+priv fn Engine.set(mut e: Engine, mut m: Memory, card: Card, known: [Known], method: u64, value: u32) fails { Hang } {
+    let sizes = method >= STACK_SIZE_0 && method < STACK_SIZE_1 + 12
+    match method {
+        SERIALIZE => if value != 0 { fail .Command(method) },
+        TABLE => {
+            if value != 0x38000 | (63 - e.table % 64).to_u32() { fail .Command(method) }
+            e.table += 1
+        }
+        FLUSH => {
+            if value & ~(FLUSH_CODE | FLUSH_CB | FLUSH_GLOBAL) != 0 { fail .Command(method) }
+            if value & FLUSH_CODE != 0 { drop_lines(mut e, .Code) }
+            if value & FLUSH_CB != 0 { drop_lines(mut e, .Constant) }
+            if value & FLUSH_GLOBAL != 0 { drop_lines(mut e, .Data) }
+        }
+        LAUNCH => {
+            if value != 3 { fail .Command(method) }
+            e.start(m, card, known)?
+        }
+        SEMAPHORE_ACT => {
+            if value & ~(RELEASE_WFI_DIS | RELEASE_4BYTE) != RELEASE { fail .Command(method) }
+            let words = std.bytes.Bytes.new()
+            words.push_u32_le(e.get(SEMAPHORE_NUMBER)?)
+            // Nothing we have says what the other 12 bytes hold. Nobody may rely on them.
+            if value & RELEASE_4BYTE == 0 { for _ in 0..12 { words.push_byte(0x5c) } }
+            let (backing, from) = m.locate(e.owner, e.address(SEMAPHORE_ADDRESS_HIGH)?, words.len(), true)?
+            if card.ordered { while e.settle(mut m) {} }
+            m.write(backing, from, words.view_of())
+        }
+        INTERRUPT => if value != 0 { fail .Command(method) },
+        _ => {
+            let plain = sizes || method is OBJECT | SHARED_BASE | LAUNCH_DESC_ADDRESS | UNKNOWN_310 | LOCAL_BASE
+            let addresses = method is 0x790 | 0x794 | 0x1608 | 0x160c | 0x10 | 0x14 | 0x18
+            if !plain && !addresses { fail .Command(method) }
+            e.sets.retain { s => s.method != method }
+            e.sets.push(Register { method, value })
+        }
+    }
+}
+
+priv fn Engine.get(e: Engine, method: u64) -> u32 fails { Hang } {
+    for s in e.sets { if s.method == method { return s.value } }
+    fail .Unset(method)
+}
+
+priv fn Engine.wide(e: Engine, method: u64) -> u64 fails { Hang } { e.get(method)?.to_u64() << 32 | e.get(method + 4)?.to_u64() }
+
+priv fn Engine.address(e: Engine, method: u64) -> u64 fails { Hang } { reachable(e.wide(method)?)? }
+
+/// Addresses have 40 bits. Anything above is mapped nowhere, and adding to it could overflow.
+priv fn reachable(at: u64) -> u64 fails { Hang } { if at < TOP { at } else { fail .NotMapped(at) } }
+
+priv fn Engine.must(e: Engine, method: u64, value: u32) fails { Hang } { if e.get(method)? != value { fail .Unset(method) } }
+
+/// Reads the descriptor from memory and gets the kernel ready. Refuses what dispatch/ would not have written.
+priv fn Engine.start(mut e: Engine, m: Memory, card: Card, known: [Known]) fails { Hang } {
+    e.must(OBJECT, COMPUTE_CLASS)?
+    e.must(LOCAL_BASE, 0xff000000)?
+    e.must(SHARED_BASE, 0xfe000000)?
+    e.must(UNKNOWN_310, 0x400)?
+    if e.table == 0 || e.table % 64 != 0 { fail .Unset(TABLE) }
+    if e.work.is_some() { fail .Command(LAUNCH) }
+
+    let at = e.get(LAUNCH_DESC_ADDRESS)?.to_u64() << 8
+    let descriptor = m.fetch(e.owner, at, 256)?
+    let seen = dispatch.read(descriptor) catch { _ => fail .Descriptor }
+
+    let each = stack_per_unit(descriptor) catch { _ => fail .Descriptor }
+    let stack = e.address(STACK_ADDRESS_HIGH)?
+    for size in [STACK_SIZE_0, STACK_SIZE_1] {
+        let share = e.wide(size)?
+        if share < each { fail .StackTooSmall }
+        e.must(size + 8, 0xff)?
+        // Every unit it really has takes the share it was told, whatever the plan believed.
+        let _ = m.window(e.owner, stack, reachable(share)? * card.units, true)?
+    }
+
+    // Bits 253 to 255 of the descriptor drop data, code and constants.
+    let word = if card.obeys_descriptor { std.bytes.load_u32_le(descriptor, 28) } else { 0 }
+    if word >> 29 & 1 != 0 { drop_lines(mut e, .Data) }
+    if word >> 30 & 1 != 0 { drop_lines(mut e, .Code) }
+    if word >> 31 != 0 { drop_lines(mut e, .Constant) }
+
+    let bank = cached(mut e, m, .Constant, seen.bank, 512)?
+    // It reads ahead. Mesa saw page faults behind the last program (nvc0_screen.c:963-966).
+    let code = cached(mut e, m, .Code, e.address(CODE_ADDRESS_HIGH)? + seen.entry, 192 + 256)?
+    for k in known {
+        if code.view_of()[0..192] == k.code.view_of() {
+            e.work = .Some(Work {
+                lanes: seen.lanes, done: 0, scale: std.bytes.load_u32_le(bank, 0x148), q: std.bytes.load_u64_le(bank, 0x140)
+                x: std.bytes.load_u64_le(bank, 0x150), out: std.bytes.load_u64_le(bank, 0x158), signed: k.signed, add: k.add
+            })
+            return
+        }
+    }
+    fail .Code
+}
+
+/// The first half of the lanes, or the rest.
+pub fn Engine.compute(mut e: Engine, m: Memory, card: Card) -> bool {
+    let .Some(w) = e.work else { return false }
+    let to = if w.done == 0 && (w.lanes > 1 || card.trap) { w.lanes / 2 } else { w.lanes }
+    try { e.lanes(m, w, to)? } catch { why => {
+        e.fault = .Some(why)
+        e.work = .None
+        return true
+    } }
+    if to == w.lanes {
+        e.work = .None
+    } else if card.trap {
+        e.fault = .Some(.Trap)
+        e.work = .None
+    } else {
+        e.work = .Some(Work { done: to, ..w })
+    }
+    true
+}
+
+priv fn Engine.lanes(mut e: Engine, m: Memory, w: Work, to: u64) fails { Hang } {
+    let n = to - w.done
+    let q = cached(mut e, m, .Data, w.q + w.done, n)?
+    let x = cached(mut e, m, .Data, w.x + 4 * w.done, 4 * n)?
+    let (backing, from) = m.locate(e.owner, w.out + 4 * w.done, 4 * n, true)?
+    let scale = f32.from_bits(w.scale)
+    let out = std.bytes.Bytes.with_capacity(4 * n)
+    for i in 0..n {
+        let byte = if w.signed { q[i].to_i8().to_f32() } else { q[i].to_f32() }
+        let factor = f32.from_bits(std.bytes.load_u32_le(x, 4 * i))
+        out.push_u32_le((if w.add { byte * scale + factor } else { byte * scale * factor }).to_bits())
+    }
+    e.pending.push(Pending { backing, from, bytes: out.into_vec() })
+}
+
+/// The oldest finished write reaches the CPU.
+pub fn Engine.settle(mut e: Engine, mut m: Memory) -> bool {
+    let .Ok(p) = try e.pending.remove(0) else { return false }
+    m.write(p.backing, p.from, p.bytes.view_of())
+    true
+}
+
+priv fn drop_lines(mut e: Engine, cache: Cache) { e.lines.retain { l => l.cache != cache } }
+
+/// What the card gets to see. A byte that was cached stays as it was, even if memory has changed since and
+/// whatever range is asked for now. New bytes come in whole lines, as far as the block is mapped.
+priv fn cached(mut e: Engine, m: Memory, cache: Cache, at: u64, bytes: u64) -> Vec<u8> fails { Hang } {
+    let block = m.window(e.owner, at, bytes, false)?
+    let from = std.num.max(at / LINE * LINE, block.at)
+    let to = std.num.min((at + bytes + LINE - 1) / LINE * LINE, block.at + block.bytes)
+    let got = m.fetch(e.owner, from, to - from)?
+    let whole = false
+    for l in e.lines {
+        let end = l.at + l.bytes.len()
+        if l.cache != cache || l.at >= to || end <= from { continue }
+        for a in std.num.max(l.at, from)..std.num.min(end, to) { got[a - from] = l.bytes[a - l.at] }
+        if l.at <= from && to <= end { whole = true }
+    }
+    if !whole {
+        e.lines.retain { l => l.cache != cache || l.at < from || l.at + l.bytes.len() > to }
+        e.lines.push(Line { cache, at: from, bytes: got.clone() })
+    }
+    got.view_of()[at - from..at - from + bytes].to_vec()
+}
+
+/// The mapped block around a range.
+priv fn Memory.window(m: Memory, owner: Owner, at: u64, bytes: u64, write: bool) -> Block fails { Hang } {
+    for w in m.windows {
+        let b = w.block
+        if w.owner == owner && at >= b.at && bytes <= b.bytes && at - b.at <= b.bytes - bytes && (w.writable || !write) { return b }
+    }
+    fail .NotMapped(at)
+}
+
+/// Allocation and offset behind an address.
+priv fn Memory.locate(m: Memory, owner: Owner, at: u64, bytes: u64, write: bool) -> (u64, u64) fails { Hang } {
+    let b = m.window(owner, at, bytes, write)?
+    (b.backing, at - b.at)
+}
+
+priv fn Memory.fetch(m: Memory, owner: Owner, at: u64, bytes: u64) -> Vec<u8> fails { Hang } {
+    let (backing, from) = m.locate(owner, at, bytes, false)?
+    for c in m.cells { if c.backing == backing && from + bytes <= c.bytes.len() { return c.bytes.view_of()[from..from + bytes].to_vec() } }
+    fail .NotMapped(at)
+}

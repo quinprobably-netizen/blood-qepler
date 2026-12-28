@@ -1,0 +1,7 @@
+Package {
+    name: "swap_launch"
+    ffi: Ffi {
+        symbols: ["k80_launch_swap", "recorded", "answer_with"]
+        linux: Link { c_sources: ["launch.c", "recorder.c"] }
+    }
+}

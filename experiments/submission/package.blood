@@ -1,0 +1,5 @@
+Package {
+    name: "submission"
+    entry: "submission.main"
+    deps: [Dep { name: "dispatch", caps: [] }, Dep { name: "sm37", caps: [] }]
+}

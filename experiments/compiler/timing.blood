@@ -1,0 +1,321 @@
+namespace gpuc
+
+// Hardware timing. Each group of seven instructions starts with a control word that carries one
+// eight-bit scheduling field per instruction. What a field promises the card, and whether it is
+// enough for a given instruction sequence, cannot be shown offline. Nothing in this package
+// computes one. The only control words it has are those NVIDIA's assembler wrote for 14 exact
+// instruction sequences, copied from evidence/sm37/*.sass, swap.sass, q8_panels*.sass and
+// q8_slice*.sass. They go with those sequences and no other.
+
+/// One instruction sequence from a listing, EXIT included, and the control words around it. The
+/// sequence is only good for the launch it was compiled for, so that is part of the observation.
+pub struct Observed {
+    pub name: str
+    pub params: Vec<Param>
+    /// The fewest and the most lanes a kernel may name for its blocks. `check` limits the most as
+    /// well, by the launch contract and by the shared words.
+    pub least_lanes: u64
+    pub most_lanes: u64 = MAX_LANES
+    pub shared_words: u64
+    pub words: Vec<u64>
+    /// One for every seven instructions.
+    pub control: Vec<u64>
+}
+
+/// Whether the kernel asks for the launch this sequence was compiled for.
+priv fn same_launch(o: Observed, k: Kernel) -> bool {
+    k.params == o.params && k.lanes >= o.least_lanes && k.lanes <= o.most_lanes && k.shared_words == o.shared_words
+}
+
+priv fn observed_dequant() -> Observed {
+    Observed {
+        name: "dequant",
+        params: [.Buffer(.S8), .Scalar, .Buffer(.F32), .Buffer(.F32)],
+        least_lanes: 1,
+        shared_words: 0,
+        words: [
+            0x64c03c00089c0006, 0x86400000109c001e, 0x74000000021fc022, 0x60840000281c1c0a,
+            0x60804000289ffc0e, 0x60c408002a1c1c12, 0xc1800000001c0808, 0x921020002a9c1c16,
+            0xc4800000001c1010, 0x60c408002b1c1c1a, 0x921020002b9c1c1e, 0xe5c00000011c9802,
+            0x63400000291c0002, 0xe3400000021c0002, 0xe4800000001c1800, 0x18000000001c003c,
+        ],
+        control: [0x08b010a0b0a010c0, 0x08a0b0a0fcb010a0, 0x080000000000bc10],
+    }
+}
+
+priv fn observed_offset() -> Observed {
+    Observed {
+        name: "offset",
+        params: [.Buffer(.S8), .Scalar, .Buffer(.F32), .Buffer(.F32)],
+        least_lanes: 1,
+        shared_words: 0,
+        words: [
+            0x64c03c00089c0006, 0x86400000109c001e, 0x74000000021fc022, 0x60840000281c1c0a,
+            0x60804000289ffc0e, 0x60c408002a1c1c12, 0xc1800000001c0808, 0x921020002a9c1c16,
+            0xc4800000001c1010, 0x60c408002b1c1c1a, 0x921020002b9c1c1e, 0xe5c00000011c9802,
+            0x63400000291c0002, 0xe2c00000021c0002, 0xe4800000001c1800, 0x18000000001c003c,
+        ],
+        control: [0x08b010a0b0a010c0, 0x08a0b0a0fcb010a0, 0x080000000000bc10],
+    }
+}
+
+priv fn observed_unsigned_weight() -> Observed {
+    Observed {
+        name: "unsigned_weight",
+        params: [.Buffer(.U8), .Scalar, .Buffer(.F32), .Buffer(.F32)],
+        least_lanes: 1,
+        shared_words: 0,
+        words: [
+            0x64c03c00089c0006, 0x86400000109c001e, 0x74000000021fc022, 0x60840000281c1c0a,
+            0x60804000289ffc0e, 0x60c408002a1c1c12, 0xc0800000001c0808, 0x921020002a9c1c16,
+            0xc4800000001c1010, 0x60c408002b1c1c1a, 0x921020002b9c1c1e, 0xe5c00000011c1802,
+            0x63400000291c0002, 0xe3400000021c0002, 0xe4800000001c1800, 0x18000000001c003c,
+        ],
+        control: [0x08b010a0b0a010c0, 0x08a0b0a0fcb010a0, 0x080000000000bc10],
+    }
+}
+
+priv fn observed_unsigned_offset() -> Observed {
+    Observed {
+        name: "unsigned_offset",
+        params: [.Buffer(.U8), .Scalar, .Buffer(.F32), .Buffer(.F32)],
+        least_lanes: 1,
+        shared_words: 0,
+        words: [
+            0x64c03c00089c0006, 0x86400000109c001e, 0x74000000021fc022, 0x60840000281c1c0a,
+            0x60804000289ffc0e, 0x60c408002a1c1c12, 0xc0800000001c0808, 0x921020002a9c1c16,
+            0xc4800000001c1010, 0x60c408002b1c1c1a, 0x921020002b9c1c1e, 0xe5c00000011c1802,
+            0x63400000291c0002, 0xe2c00000021c0002, 0xe4800000001c1800, 0x18000000001c003c,
+        ],
+        control: [0x08b010a0b0a010c0, 0x08a0b0a0fcb010a0, 0x080000000000bc10],
+    }
+}
+
+priv fn observed_swap() -> Observed {
+    Observed {
+        name: "swap",
+        params: [.Buffer(.U32), .Buffer(.U32)],
+        least_lanes: 64,
+        shared_words: 64,
+        words: [
+            0x64c03c00089c0006, 0x86400000109c0016, 0x74000000021fc02e, 0x86400000129c0002,
+            0x22000000101c1410, 0xa1081400201c0001, 0x60c40800281c000a, 0x93182c00289c000e,
+            0xc4800000001c0808, 0xc2400000011c1425, 0xc2400000011c1019, 0x60c40800291c0012,
+            0x93182c00299c0016, 0x7ae00000001c240a, 0x8540dc00001c0002, 0x7a600000001c181a,
+            0x78b803e7809c181e, 0xe4800000001c101c, 0x18000000001c003c,
+        ],
+        control: [0x08b0a0a010a010c0, 0x08b8fcb08c8c10a0, 0x080000bc10dcdcb8],
+    }
+}
+
+/// The listings declare blocks of 256 lanes.
+priv fn panels(name: str, words: Vec<u64>, control: Vec<u64>) -> Observed {
+    Observed { name: name.clone(), params: [.Buffer(.F32x4), .Buffer(.F32x4)], least_lanes: 256, most_lanes: 256, shared_words: 0, words: words.clone(), control: control.clone() }
+}
+
+priv fn observed_q8_panels2() -> Observed {
+    panels(
+        "q8_panels2",
+        [
+            0x64c03c00089c0006, 0x86400000129c0002, 0x74000000081fc016, 0x86400000109c000e,
+            0xa1080c00801c0001, 0x60c41000281c000a, 0x92101400289c000e, 0xc6800000001c0820,
+            0x60c41000291c0012, 0xc68000d0001c0830, 0x92101400299c0016, 0xe2c00000061c2022,
+            0xe2c00000069c2426, 0xe2c00000071c282a, 0xe2c00000079c2c2e, 0xe6800000001c1020,
+            0x18000000001c003c,
+        ],
+        [0x08a0b0a0a08c10c0, 0x08808080fca08c10, 0x0800000000bc10a0],
+    )
+}
+
+priv fn observed_q8_slice2_3251() -> Observed {
+    panels(
+        "q8_slice2_3251",
+        [
+            0x64c03c00089c0006, 0x86400000129c0002, 0x86400000109c000e, 0xa1080c00801c0001,
+            0xb3601c06599c001d, 0x180000000000003c, 0x60c41000281c000a, 0x74000000081fc016,
+            0x92101400289c000e, 0xc6800000001c0820, 0x60c41000291c0012, 0xc6800065981c0830,
+            0x92101400299c0016, 0xe2c00000061c2022, 0xe2c00000069c2426, 0xe2c00000071c282a,
+            0xe2c00000079c2c2e, 0xe6800000001c1020, 0x18000000001c003c,
+        ],
+        [0x0880bcb0a0a08cc0, 0x0880fca08c10a0ac, 0x080000bc10a08080],
+    )
+}
+
+priv fn observed_q8_slice2_3328() -> Observed {
+    panels(
+        "q8_slice2_3328",
+        [
+            0x64c03c00089c0006, 0x86400000129c0002, 0x86400000109c000e, 0xa1080c00801c0001,
+            0xb3601c06801c001d, 0x180000000000003c, 0x60c41000281c000a, 0x74000000081fc016,
+            0x92101400289c000e, 0xc6800000001c0820, 0x60c41000291c0012, 0xc6800068001c0830,
+            0x92101400299c0016, 0xe2c00000061c2022, 0xe2c00000069c2426, 0xe2c00000071c282a,
+            0xe2c00000079c2c2e, 0xe6800000001c1020, 0x18000000001c003c,
+        ],
+        [0x0880bcb0a0a08cc0, 0x0880fca08c10a0ac, 0x080000bc10a08080],
+    )
+}
+
+priv fn observed_q8_slice2_3405() -> Observed {
+    panels(
+        "q8_slice2_3405",
+        [
+            0x64c03c00089c0006, 0x86400000129c0002, 0x86400000109c000e, 0xa1080c00801c0001,
+            0xb3601c06a69c001d, 0x180000000000003c, 0x60c41000281c000a, 0x74000000081fc016,
+            0x92101400289c000e, 0xc6800000001c0820, 0x60c41000291c0012, 0xc680006a681c0830,
+            0x92101400299c0016, 0xe2c00000061c2022, 0xe2c00000069c2426, 0xe2c00000071c282a,
+            0xe2c00000079c2c2e, 0xe6800000001c1020, 0x18000000001c003c,
+        ],
+        [0x0880bcb0a0a08cc0, 0x0880fca08c10a0ac, 0x080000bc10a08080],
+    )
+}
+
+priv fn observed_q8_panels8() -> Observed {
+    panels(
+        "q8_panels8",
+        [
+            0x64c03c00089c0006, 0x86400000129c0002, 0x86400000109c000e, 0xa1080c00801c0001,
+            0xb3601c01a69c001d, 0x180000000000003c, 0x60c41000281c000a, 0x74000000081fc092,
+            0x92109000289c000e, 0xc6800000001c0870, 0xc680001a681c0880, 0xc6800034d01c0860,
+            0xc680004f381c0850, 0xc6800069a01c0840, 0xc6800084081c0820, 0xc680009e701c0810,
+            0xc68000b8d81c0830, 0x60c41000291c000a, 0x92109000299c000e, 0xe2c00000101c7072,
+            0xe2c00000109c7476, 0xe2c00000111c787a, 0xe2c00000119c7c7e, 0xe2c000000e1c6062,
+            0xe2c000000e9c6466, 0xe2c000000f1c686a, 0xe2c000000f9c6c6e, 0xe2c000000c1c5052,
+            0xe2c000000c9c5456, 0xe2c000000d1c585a, 0xe2c000000d9c5c5e, 0xe2c000000a1c4052,
+            0xe2c000000a9c4456, 0xe2c000000b1c485a, 0xe2c000000b9c4c5e, 0xe2c000000a1c2022,
+            0xe2c000000a9c2426, 0xe2c000000b1c282a, 0xe2c000000b9c2c2e, 0xe2c00000041c1022,
+            0xe2c00000049c1426, 0xe2c00000051c182a, 0xe2c00000059c1c2e, 0xe2c00000041c3032,
+            0xe2c00000049c3436, 0xe2c00000051c383a, 0xe2c00000059c3c3e, 0xe6800000001c0830,
+            0x18000000001c003c,
+        ],
+        [
+            0x0880bcb0a0a08cc0, 0x088c8c8c8c8ca0ac, 0x088080fcb0c88c8c, 0x0884981084109880,
+            0x089c1080109c8010, 0x088080109c801080, 0x08bc10a010841098,
+        ],
+    )
+}
+
+priv fn observed_q8_slice8_333() -> Observed {
+    panels(
+        "q8_slice8_333",
+        [
+            0x64c03c00089c0006, 0x86400000129c0002, 0x86400000109c000e, 0xa1080c00801c0001,
+            0xb3601c00a69c001d, 0x180000000000003c, 0x60c41000281c000a, 0x74000000081fc092,
+            0x92109000289c000e, 0xc6800000001c0870, 0xc680000a681c0880, 0xc6800014d01c0860,
+            0xc680001f381c0850, 0xc6800029a01c0840, 0xc6800034081c0820, 0xc680003e701c0810,
+            0xc6800048d81c0830, 0x60c41000291c000a, 0x92109000299c000e, 0xe2c00000101c7072,
+            0xe2c00000109c7476, 0xe2c00000111c787a, 0xe2c00000119c7c7e, 0xe2c000000e1c6062,
+            0xe2c000000e9c6466, 0xe2c000000f1c686a, 0xe2c000000f9c6c6e, 0xe2c000000c1c5052,
+            0xe2c000000c9c5456, 0xe2c000000d1c585a, 0xe2c000000d9c5c5e, 0xe2c000000a1c4052,
+            0xe2c000000a9c4456, 0xe2c000000b1c485a, 0xe2c000000b9c4c5e, 0xe2c000000a1c2022,
+            0xe2c000000a9c2426, 0xe2c000000b1c282a, 0xe2c000000b9c2c2e, 0xe2c00000041c1022,
+            0xe2c00000049c1426, 0xe2c00000051c182a, 0xe2c00000059c1c2e, 0xe2c00000041c3032,
+            0xe2c00000049c3436, 0xe2c00000051c383a, 0xe2c00000059c3c3e, 0xe6800000001c0830,
+            0x18000000001c003c,
+        ],
+        [
+            0x0880bcb0a0a08cc0, 0x088c8c8c8c8ca0ac, 0x088080fcb0c88c8c, 0x0884981084109880,
+            0x089c1080109c8010, 0x088080109c801080, 0x08bc10a010841098,
+        ],
+    )
+}
+
+priv fn observed_q8_slice8_422() -> Observed {
+    panels(
+        "q8_slice8_422",
+        [
+            0x64c03c00089c0006, 0x86400000129c0002, 0x86400000109c000e, 0xa1080c00801c0001,
+            0xb3601c00d31c001d, 0x180000000000003c, 0x60c41000281c000a, 0x74000000081fc092,
+            0x92109000289c000e, 0xc6800000001c0870, 0xc680000d301c0880, 0xc680001a601c0860,
+            0xc6800027901c0850, 0xc6800034c01c0840, 0xc6800041f01c0820, 0xc680004f201c0810,
+            0xc680005c501c0830, 0x60c41000291c000a, 0x92109000299c000e, 0xe2c00000101c7072,
+            0xe2c00000109c7476, 0xe2c00000111c787a, 0xe2c00000119c7c7e, 0xe2c000000e1c6062,
+            0xe2c000000e9c6466, 0xe2c000000f1c686a, 0xe2c000000f9c6c6e, 0xe2c000000c1c5052,
+            0xe2c000000c9c5456, 0xe2c000000d1c585a, 0xe2c000000d9c5c5e, 0xe2c000000a1c4052,
+            0xe2c000000a9c4456, 0xe2c000000b1c485a, 0xe2c000000b9c4c5e, 0xe2c000000a1c2022,
+            0xe2c000000a9c2426, 0xe2c000000b1c282a, 0xe2c000000b9c2c2e, 0xe2c00000041c1022,
+            0xe2c00000049c1426, 0xe2c00000051c182a, 0xe2c00000059c1c2e, 0xe2c00000041c3032,
+            0xe2c00000049c3436, 0xe2c00000051c383a, 0xe2c00000059c3c3e, 0xe6800000001c0830,
+            0x18000000001c003c,
+        ],
+        [
+            0x0880bcb0a0a08cc0, 0x088c8c8c8c8ca0ac, 0x088080fcb0c88c8c, 0x0884981084109880,
+            0x089c1080109c8010, 0x088080109c801080, 0x08bc10a010841098,
+        ],
+    )
+}
+
+priv fn observed_q8_slice8_423() -> Observed {
+    panels(
+        "q8_slice8_423",
+        [
+            0x64c03c00089c0006, 0x86400000129c0002, 0x86400000109c000e, 0xa1080c00801c0001,
+            0xb3601c00d39c001d, 0x180000000000003c, 0x60c41000281c000a, 0x74000000081fc092,
+            0x92109000289c000e, 0xc6800000001c0870, 0xc680000d381c0880, 0xc680001a701c0860,
+            0xc6800027a81c0850, 0xc6800034e01c0840, 0xc6800042181c0820, 0xc680004f501c0810,
+            0xc680005c881c0830, 0x60c41000291c000a, 0x92109000299c000e, 0xe2c00000101c7072,
+            0xe2c00000109c7476, 0xe2c00000111c787a, 0xe2c00000119c7c7e, 0xe2c000000e1c6062,
+            0xe2c000000e9c6466, 0xe2c000000f1c686a, 0xe2c000000f9c6c6e, 0xe2c000000c1c5052,
+            0xe2c000000c9c5456, 0xe2c000000d1c585a, 0xe2c000000d9c5c5e, 0xe2c000000a1c4052,
+            0xe2c000000a9c4456, 0xe2c000000b1c485a, 0xe2c000000b9c4c5e, 0xe2c000000a1c2022,
+            0xe2c000000a9c2426, 0xe2c000000b1c282a, 0xe2c000000b9c2c2e, 0xe2c00000041c1022,
+            0xe2c00000049c1426, 0xe2c00000051c182a, 0xe2c00000059c1c2e, 0xe2c00000041c3032,
+            0xe2c00000049c3436, 0xe2c00000051c383a, 0xe2c00000059c3c3e, 0xe6800000001c0830,
+            0x18000000001c003c,
+        ],
+        [
+            0x0880bcb0a0a08cc0, 0x088c8c8c8c8ca0ac, 0x088080fcb0c88c8c, 0x0884981084109880,
+            0x089c1080109c8010, 0x088080109c801080, 0x08bc10a010841098,
+        ],
+    )
+}
+
+priv fn observed_q8_slice8_512() -> Observed {
+    panels(
+        "q8_slice8_512",
+        [
+            0x64c03c00089c0006, 0x86400000129c0002, 0x86400000109c000e, 0xa1080c00801c0001,
+            0xb3601c01001c001d, 0x180000000000003c, 0x60c41000281c000a, 0x74000000081fc092,
+            0x92109000289c000e, 0xc6800000001c0870, 0xc6800010001c0880, 0xc6800020001c0860,
+            0xc6800030001c0850, 0xc6800040001c0840, 0xc6800050001c0820, 0xc6800060001c0810,
+            0xc6800070001c0830, 0x60c41000291c000a, 0x92109000299c000e, 0xe2c00000101c7072,
+            0xe2c00000109c7476, 0xe2c00000111c787a, 0xe2c00000119c7c7e, 0xe2c000000e1c6062,
+            0xe2c000000e9c6466, 0xe2c000000f1c686a, 0xe2c000000f9c6c6e, 0xe2c000000c1c5052,
+            0xe2c000000c9c5456, 0xe2c000000d1c585a, 0xe2c000000d9c5c5e, 0xe2c000000a1c4052,
+            0xe2c000000a9c4456, 0xe2c000000b1c485a, 0xe2c000000b9c4c5e, 0xe2c000000a1c2022,
+            0xe2c000000a9c2426, 0xe2c000000b1c282a, 0xe2c000000b9c2c2e, 0xe2c00000041c1022,
+            0xe2c00000049c1426, 0xe2c00000051c182a, 0xe2c00000059c1c2e, 0xe2c00000041c3032,
+            0xe2c00000049c3436, 0xe2c00000051c383a, 0xe2c00000059c3c3e, 0xe6800000001c0830,
+            0x18000000001c003c,
+        ],
+        [
+            0x0880bcb0a0a08cc0, 0x088c8c8c8c8ca0ac, 0x088080fcb0c88c8c, 0x0884981084109880,
+            0x089c1080109c8010, 0x088080109c801080, 0x08bc10a010841098,
+        ],
+    )
+}
+
+pub fn observed() -> Vec<Observed> {
+    [
+        observed_dequant(), observed_offset(), observed_unsigned_weight(), observed_unsigned_offset(), observed_swap(), observed_q8_panels2(),
+        observed_q8_slice2_3251(), observed_q8_slice2_3328(), observed_q8_slice2_3405(),
+        observed_q8_panels8(), observed_q8_slice8_333(), observed_q8_slice8_422(), observed_q8_slice8_423(), observed_q8_slice8_512(),
+    ]
+}
+
+/// The code section for placed code, if these exact words were observed with control words. Any
+/// other code is refused, however sound its registers and its order are.
+pub fn seal(slots: Vec<Slot>) -> Vec<u64> fails { Refused } {
+    let words = [encode(s)? for s in slots]
+    for o in observed() {
+        if o.words != words { continue }
+        let out: Vec<u64> = []
+        for i in 0..words.len() {
+            if i % 7 == 0 { out.push(o.control[i / 7]) }
+            out.push(words[i])
+        }
+        out.push(0x12007ffffc1c003c) // branch to self after EXIT
+        while out.len() % 8 != 0 { out.push(0x85800000001c3c02) } // NOP
+        return out
+    }
+    fail Refused { why: .TimingUnproven }
+}

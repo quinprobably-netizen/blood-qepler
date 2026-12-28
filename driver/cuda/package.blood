@@ -1,0 +1,20 @@
+Package {
+    name: "cuda"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "cuInit", "cuDeviceGet", "cuDeviceGetAttribute",
+            "cuCtxCreate_v2", "cuCtxDestroy_v2", "cuCtxSynchronize",
+            "cuModuleLoadData", "cuModuleUnload", "cuModuleGetFunction",
+            "cuMemAlloc_v2", "cuMemFree_v2", "cuMemcpyHtoD_v2", "cuMemcpyDtoH_v2",
+            "k80_launch_pointwise", "k80_quarantine", "k80_quarantined"
+        ]
+        // check.sh generates link/libk80_cuda_link.so. Its name exists nowhere else, so a build
+        // without it stops instead of linking the driver installed on the build machine.
+        linux: Link {
+            c_sources: ["launch.c"]
+            lib_dirs: ["link"]
+            libs: ["k80_cuda_link"]
+        }
+    }
+}

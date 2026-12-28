@@ -1,0 +1,35 @@
+compare-small share=20 valid found=1705 refused=0 gave_up=0 worst=6 round3_answered=1705 round3_gave_up=0 round3_worst=5 | damaged found=519 refused=2320 gave_up=0 worst=6 round3_answered=2839 round3_gave_up=0 round3_worst=16
+compare-varied-1 share=20 valid found=200 refused=0 gave_up=0 worst=8 round3_answered=200 round3_gave_up=0 round3_worst=7 | damaged found=2 refused=120 gave_up=0 worst=4 round3_answered=122 round3_gave_up=0 round3_worst=3
+compare-varied-99 share=20 valid found=200 refused=0 gave_up=0 worst=9 round3_answered=200 round3_gave_up=0 round3_worst=8 | damaged found=1 refused=124 gave_up=0 worst=1 round3_answered=125 round3_gave_up=0 round3_worst=0
+compare-vectors share=20 valid found=400 refused=0 gave_up=0 worst=9 round3_answered=400 round3_gave_up=0 round3_worst=8 | damaged found=18 refused=289 gave_up=0 worst=5 round3_answered=307 round3_gave_up=0 round3_worst=4
+crowded-24 share=20 valid found=200 refused=0 gave_up=0 worst=15 round3_answered=200 round3_gave_up=0 round3_worst=14 | damaged found=7 refused=138 gave_up=0 worst=15 round3_answered=145 round3_gave_up=0 round3_worst=14
+crowded-48 share=20 valid found=100 refused=0 gave_up=0 worst=23 round3_answered=100 round3_gave_up=0 round3_worst=22 | damaged found=4 refused=61 gave_up=0 worst=16 round3_answered=65 round3_gave_up=0 round3_worst=15
+crowded-96 share=20 valid found=40 refused=0 gave_up=0 worst=39 round3_answered=40 round3_gave_up=0 round3_worst=38 | damaged found=1 refused=29 gave_up=0 worst=24 round3_answered=30 round3_gave_up=0 round3_worst=23
+loose-1 share=20 found=1357 damaged_found=517 damaged_refused=1743
+loose-99 share=20 found=1405 damaged_found=542 damaged_refused=1837
+loose-groups-12 share=20 budget=10000 valid found=200 refused=0 gave_up=0 worst=839 round3_answered=2 round3_gave_up=198 round3_worst=10000 | damaged found=115 refused=67 gave_up=0 worst=3220 round3_answered=2 round3_gave_up=180 round3_worst=10000
+loose-groups-24 share=20 budget=10000 valid found=200 refused=0 gave_up=0 worst=7574 round3_answered=0 round3_gave_up=200 round3_worst=10000 | damaged found=142 refused=29 gave_up=1 worst=10000 round3_answered=0 round3_gave_up=172 round3_worst=10000
+loose-groups-4 share=20 budget=10000 valid found=200 refused=0 gave_up=0 worst=64 round3_answered=198 round3_gave_up=2 round3_worst=10000 | damaged found=59 refused=117 gave_up=0 worst=54 round3_answered=168 round3_gave_up=8 round3_worst=10000
+mixed-1 share=20 found=1403 damaged_found=634 damaged_refused=1705
+review-cases share=20 found=2 refused=1 gave_up=0 worst=31 round3_answered=0 round3_gave_up=3 round3_worst=100000
+small-1 share=20 found=4280 damaged_found=1395 damaged_refused=5631
+small-20261224 share=20 found=4235 damaged_found=1310 damaged_refused=5618
+small-31337 share=20 found=4235 damaged_found=1308 damaged_refused=5629
+small-99 share=20 found=4251 damaged_found=1356 damaged_refused=5546
+unused-24 share=20 valid found=200 refused=0 gave_up=0 worst=18 round3_answered=200 round3_gave_up=0 round3_worst=17 | damaged found=10 refused=134 gave_up=0 worst=13 round3_answered=144 round3_gave_up=0 round3_worst=8659
+unused-48 share=20 valid found=100 refused=0 gave_up=0 worst=30 round3_answered=100 round3_gave_up=0 round3_worst=29 | damaged found=5 refused=71 gave_up=0 worst=21 round3_answered=76 round3_gave_up=0 round3_worst=20
+unused-96 share=20 valid found=40 refused=0 gave_up=0 worst=43 round3_answered=40 round3_gave_up=0 round3_worst=42 | damaged found=4 refused=27 gave_up=0 worst=40 round3_answered=31 round3_gave_up=0 round3_worst=39
+varied-1 share=20 kernels=200 instructions=11968 partial=94 far=67 negative=69 global_order=1902 barriers=340 placed=400
+varied-31337 share=20 kernels=200 instructions=11789 partial=106 far=65 negative=68 global_order=1624 barriers=338 placed=400
+varied-99 share=20 kernels=200 instructions=12254 partial=83 far=67 negative=68 global_order=1790 barriers=376 placed=400
+vector-carries-1 share=20 found=1251 damaged_found=206 damaged_refused=3071
+vector-codes-1 share=20 found=1424 damaged_found=382 damaged_refused=3205
+vector-codes-99 share=20 found=1456 damaged_found=367 damaged_refused=3282
+vector-groups share=20 fits=2281 ruled_out=9719 beyond_live=6879
+vectors-1 share=20 kernels=200 instructions=8765 bounded=140 tight=241 fewest_gave_up=159 above_live=7 most_registers=30
+vectors-99 share=20 kernels=200 instructions=8660 bounded=146 tight=250 fewest_gave_up=150 above_live=4 most_registers=30
+vectors-far-1 share=20 kernels=200 instructions=8106 bounded=138 tight=239 fewest_gave_up=161 above_live=5 most_registers=33
+woven-1 share=20 found=800 damaged_found=347 damaged_refused=453
+woven-99 share=20 found=800 damaged_found=352 damaged_refused=448
+woven-results-12 share=20 valid found=100 refused=0 gave_up=0 worst=48 round3_answered=100 round3_gave_up=0 round3_worst=639 | damaged found=0 refused=100 gave_up=0 worst=29 round3_answered=100 round3_gave_up=0 round3_worst=587
+woven-results-40 share=20 valid found=100 refused=0 gave_up=0 worst=236 round3_answered=100 round3_gave_up=0 round3_worst=13641 | damaged found=0 refused=100 gave_up=0 worst=252 round3_answered=100 round3_gave_up=0 round3_worst=15954

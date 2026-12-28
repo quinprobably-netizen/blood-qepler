@@ -1,0 +1,140 @@
+page	statement	kind	file	line
+card.md	Tesla K80 is a dual-GK210 board with two independent CUDA devices connected by an on-board PCIe 3.0 switch	from a document	NVIDIA Kepler Tuning Guide v11.4	p. 8
+card.md	Full GK210 has 15 SMXs and six 64-bit memory controllers; products deploy 13 or 14 SMXs (K80 uses 13 per die)	from a document	NVIDIA Kepler GK110/210 Whitepaper	p. 6
+card.md	SMX has 192 single-precision cores, 64 double-precision units (1/3 SP rate), 32 SFUs, 32 LD/ST units, and 16 texture units	from a document	NVIDIA Kepler GK110/210 Whitepaper	p. 6, 8, 12
+card.md	SMX has 4 warp schedulers and 8 instruction dispatch units, issuing up to 2 independent instructions per warp per clock	from a document	NVIDIA Kepler GK110/210 Whitepaper	p. 9
+card.md	GK210 limits: 32 threads/warp, 1,024 max threads/block, 64 max warps/SMX, 16 max blocks/SMX, 255 max regs/thread	from a document	NVIDIA Kepler GK110/210 Whitepaper	p. 7
+card.md	GK210 has 131,072 32-bit registers (512 KiB) per SMX, double GK110	from a document	NVIDIA Kepler GK110/210 Whitepaper	p. 7, 11
+card.md	GK210 max registers per thread block is 65,536 (confirmed on die 0 by driver 470.256.02)	measured on the card	not included	—
+card.md	GK210 configurable on-chip SRAM is 128 KB/SMX (112/16, 96/32, or 80/48 KB shared/L1); max shared memory per block is 48 KB	from a document	NVIDIA Kepler GK110/210 Whitepaper	p. 7, 13
+card.md	GK210 has a 48 KB read-only data cache per SMX and a 1,536 KB unified L2 cache	from a document	NVIDIA Kepler GK110/210 Whitepaper	p. 14
+card.md	Read-only data cache is incoherent with writes	from a document	NVIDIA Kepler Tuning Guide v11.4	p. 6
+card.md	L1 caches local memory by default; global loads opt into L1 only via -Xptxas -dlcm=ca	from a document	NVIDIA Kepler Tuning Guide v11.4	p. 6
+card.md	GK210 registers, shared memory, L1, L2, and DRAM use SECDED ECC; read-only cache uses parity invalidate	from a document	NVIDIA Kepler GK110/210 Whitepaper	p. 14
+card.md	Die 0 P0 base clock is 562 MHz core and 2,505 MHz memory during all 8 timed calls	measured on the card	docs/state.md	28
+card.md	K80 idle P8 clock is 324 MHz and AutoBoost reaches 875 MHz	from a document	NVIDIA Kepler Tuning Guide v11.4 & driver clock tables	p. 7
+card.md	Cubin ELF header: 64-bit LE, OS ABI 0x33, ABI version 7, type 2, machine 0xbe, version 0x72, flags 0x250525	read in a listing	sm37/image.blood	—
+card.md	Cubin section order (.shstrtab through .text.NAME), three program headers, and .nv.info/.nv.info.NAME metadata tags	read in a listing	sm37/image.blood	—
+card.md	Driver 470.256.02 loads our Blood-emitted cubins and ignores unreferenced trailing strings in .strtab	measured on the card	not included	—
+card.md	Shared-memory cubins add .nv.shared.NAME (SHT_NOBITS, align = widest access), PT_LOAD[2] PF_R|PF_W, and SHF_BARRIERS at .text sh_flags bit 20	read in a listing	experiments/swap/image.blood	—
+card.md	Global-array relocations use REL types 0xd (R_CUDA_ABS32_LO_23) and 0xe (R_CUDA_ABS32_HI_23) on MOV32I, reproduced on 17 fixtures and, by a separate review, on 1,151 other inputs	read in a listing	experiments/globals/README.md	3-21
+card.md	Constant bank 0 holds stack top at 0x44 and aligned parameters from 0x140 up to 4,096 bytes	read in a listing	experiments/compiler/lower.blood & sm37/image.blood	—
+card.md	64-bit instruction field layout (Rd 2..9, Ra 10..17, guard 18..21, op2 23+, Rc 42..49), RZ=255, even 64-bit pairs, 4-aligned 128-bit quads	read in a listing	experiments/compiler/encode.blood & experiments/controlflow/isa.blood	—
+card.md	LD.E.64 is absent from all compiled listings we inspected; 8-byte global loads appear as LDG.E.64.{P,T}	read in a listing	not included	—
+card.md	Closing self-branch + NOP padding to 64 B; if last instruction is 7th of its group, self-branch replaces next control word	read in a listing	experiments/controlflow/place.blood	—
+card.md	Kepler removes hardware math-pipeline scoreboarding and puts deterministic latencies in the instruction stream	from a document	NVIDIA Kepler GK110/210 Whitepaper	p. 10
+card.md	Control words sit every 64 bytes (bits 63..58 = 000010, seven 8-bit fields, bits 1..0 = 00); 0x20..0x3f = 1..32 cycles, 0x04 = dual-issue, 0xc2 = TEXDEPBAR	from a document	not included	—
+card.md	Across 80 listings (154 kernels, 54,682 instructions), NVIDIA paired instructions 12,562 times	counted	not included	—
+card.md	NVIDIA dual-issues 19% to 29% of instructions in compared kernels; our own schedules never pair and finished sequences keep ptxas' pairs, giving 1.10x to 1.19x slots where above 1.00x (1.00x at sum 1p, 0.93x at sum 8p)	counted	not included	—
+card.md	Mesa 22.3.6 wait rules: 9c ALU and store-to-load, 24c loads, +4c predicate/CC, 4c same-space load-load/store-store, 24c load-store, 15c EXIT	from a document	Mesa 22.3.6 (nv50_ir_target_nvc0.cpp & nv50_ir_emit_nvc0.cpp)	—
+card.md	Mesa store-to-load latency is 9 (not 24); our 24c store-to-load rule is a conservative extension	from a document	not included	—
+card.md	Our conservative wait extensions: 15c IMAD, 24c S2R/SHFL/store-to-load, WAR/WAW = prior latency, 32c after BAR.SYNC, 16c after BRA, 8c before fallthrough merge	guess	not included	—
+card.md	NVIDIA leaves exactly 32 cycles directly before first use of globally loaded data in all 14 straight sequences (reason unknown)	read in a listing	not included	—
+card.md	Scanning 80 listings lowered 141 wait floors (e.g. LD.E 53->32, SHL 53->9, LD.E.U8 67->36)	read in a listing	not included	—
+card.md	LD.E.128 to BAR.SYNC floor of 401 (in fused8; 399 in fused2, 48 after last read; another note cites 494 in fused2, 68 in swap); LDG to BAR.SYNC is 31-32c	read in a listing	not included	—
+card.md	MOV R1, c[0x0][0x44] has an unexplained 17-cycle wait in NVIDIA listings	read in a listing	not included	—
+card.md	BRA encodes a 24-bit signed byte offset from the word after it, targeting the control word when a block starts a group (754 branches, 110 group-leading)	read in a listing	experiments/controlflow/README.md	69
+card.md	Incrementing pointers with IADD.CC/IADD.X instead of IMAD.CC cuts ~11 paper cycles/panel (37.125 to 25.75)	counted	not included	—
+card.md	EIATTR_CRS_STACK_SIZE (0x1e) is 0x210 when a branch can diverge lanes inside a warp	read in a listing	not included	—
+card.md	One parted path takes 16 of the 0x210 bytes of the CRS stack (read off ptxas, undocumented)	read in a listing	not included	—
+card.md	Shared memory 8-byte bank mode doubles 64-bit bandwidth from 128 to 256 B/clock per SMX	from a document	NVIDIA Kepler GK110/210 Whitepaper	p. 13
+card.md	BAR.SYNC requires block-wide uniformity while SHFL requires only warp-wide uniformity (threadIdx.x >> 5 is not block-uniform)	from a document	experiments/controlflow/README.md	75
+card.md	16 barriers per block (0..15 from PTX; QMD field holds 5 bits = 0..31)	guess	experiments/dispatch/README.md	82
+card.md	LDG reads global memory via 48 KB read-only cache using a plain 64-bit pointer with no texture/surface binding; only cubin addition is .nv.info tag 0x25	read in a listing	NVIDIA Kepler Tuning Guide v11.4 & cubin comparison	p. 6
+card.md	Every LDG.*.T is immediately followed by another LDG (1,440 of 1,440 cases); guarded LDG appears to count toward TEXDEPBAR even when false	read in a listing	experiments/controlflow/graph.blood	250-251
+card.md	Kepler per-block register rule: ceil(threads/32) warps rounded up to multiple of 4, times ceil(32*regs/256)*256 <= 65,536 (caps 168, 128, 96, 80, 72, 64 above 256 threads; verified on 258,048 pairs)	from a document	experiments/dispatch/README.md	61-70
+card.md	Driver 470.256.02 measured largest_block and per-block register counts on die 0: 52 regs -> 1,024 (14,336), 42 regs -> 1,024 (12,288)	measured on the card	not included	—
+card.md	Driver 470.256.02 measured largest_block = 640 and 22,528 regs/block for 81-register Q8 sum on die 0	measured on the card	not included	—
+card.md	Session 5 measured launch cost (1 x 1): 14.6-14.7 us at 562 MHz via cuEventElapsedTime (~0.5 us resolution)	measured on the card	docs/state.md	26,36
+card.md	Session 5 wide shapes at 562 MHz: 2 x 6,656 equal (16.8-16.9 us); 8 x 845 ours v3 15.9 us vs CUDA version 17.4 us (8.6% less time)	measured on the card	docs/state.md	37-38
+card.md	Session 5 full-die 16 MiB shapes at 562 MHz: the CUDA version took 5.5% less time at 64 x 16,384 (124.7 vs 131.6 us) and 5.2% less time at 8 x 131,072 (144.7 vs 152.5 us)	measured on the card	docs/state.md	39-40
+card.md	Session 5 single-warp shapes at 562 MHz: ours v3 took 7.0% less time at 1,024 x 32 (158.7 vs 170.7 us), 6.9% less at 2,048 x 32 (303.3 vs 325.9 us), and 17.1% less at 4,096 x 32 (693.5 vs 836.6 us)	measured on the card	docs/state.md	41-43
+card.md	Session 5 L2 inner-loop slope (2,048 minus 1,024 panels): v2 minus v3 measured 1.0 us (0.1-1.7 us) vs 43.8 us expected; 79/80/85 measured cycles/panel vs 37/61/>=25 counted	measured on the card	docs/state.md	49-51
+card.md	Session 4 & 5 Driver API context VRAM overhead on die 0: +4 to +74 MiB depending on buffer sizes	measured on the card	not included	—
+card.md	Standalone launcher needs 14 libcuda.so.1 functions (6 with _v2 for 64-bit addresses); CUDA 11.4 fatal statuses requiring new process: 700, 702, 714-719, 911	from a document	driver/abi.txt & runtime/session.blood	—
+card.md	Portable workers built without DT_RELR or dlsym@GLIBC_2.34 require at most glibc 2.16	counted	driver/adapter/cc.sh & not included	—
+card.md	Linux 7.4-rc7 nouveau rejects GK210 chip 0xf2 (base.c:3318-3366) and silently unstalls PGRAPH traps without killing the channel	from a document	Linux 7.4-rc7 nouveau (base.c, gf100.c)	—
+card.md	Direct RM ioctls on /dev/nvidiactl + /dev/nvidia0 forward into 41.6 MB closed nv-kernel.o_binary; driver 470 requires vm_pgoff==0; Kepler uses 40-bit VA, sysmem GPFIFO, plain GPPut at USERD+0x8c	from a document	NVIDIA 470.256.02 open kernel shim & open-gpu-kernel-modules 515.43.04	—
+card.md	NV_CHANNELGPFIFO_ALLOCATION_PARAMETERS drifted from 32 B (313) to 304 B (515) to 368 B (570)	from a document	gdev, open-gpu-kernel-modules 515, tinygrad 570 headers	—
+card.md	256-byte QMD layout 00_06 (cla0c0qmd.h), 14 Mesa assumed values (6 cache-invalidation fields: bits 250..253 and 255 = 1, bit 254 = 0), class 0xa1c0 on subchannel 1, 6 launch words	from a document	experiments/dispatch/descriptor.blood & experiments/submission/README.md	—
+card.md	102-word direct submission stream (90 setup + 6 launch + 6 NV906F channel-release fence words) and 15 unchecked hardware assumptions	from a document	experiments/submission/README.md	12,77-95
+card.md	GK210 L1 instruction cache size, real load/TEXDEPBAR/barrier latencies, MLP knee, dual-issue silicon behavior, and per-pipe SMX throughputs remain unmeasured	guess	not included	—
+card.md	FMUL+FMUL marked 0x04 goes out together: 26.62 us less (99% CI 25.87-28.08), 81% of the 32.80 us expected; 106,496 numbers right	measured on the card	not included	—
+card.md	Medians of the timed probes of session 7b: FMUL+FMUL 146.5 us paired, 173.0 unpaired; FMUL+I2F 202.9 paired, 215.2-215.3 unpaired; FFMA 933.6 us with two sources in one bank, 773.4 without	measured on the card	not included	—
+card.md	FMUL+I2F.F32.S8 marked 0x04 gives the right bits (106,496 numbers); its timing was refused because the unpaired control takes 215.3 us where its slots need 146.7 us	measured on the card	not included	—
+card.md	LDS.128 takes 2.14 slots with 4-byte banks (99% CI 2.10-2.19) and 2.14 with 8-byte banks (2.06-2.16); LDS.64 takes 1.07 (1.03-1.10)	measured on the card	not included	—
+card.md	A second register of one bank costs +0.23 cycles of an SMX per FFMA (99% CI +0.23..+0.23), about 0.9 slot at 0.25 cycles a slot, with 16 warps per scheduler; only if the banks are as assumed	measured on the card	not included	—
+card.md	I2F.F32.S8 takes at most 1.44 (unpaired) or 1.35 (paired) cycles of an SMX per warp: (time - 26.3 us) x 562 MHz / 73,728; 26.3 us is what the FMUL twin with the same slots takes beyond them	guess	not included	—
+card.md	The FMUL+I2F and FMUL+FMUL test loops have 36 pairs a turn and 32 turns, so 1,152 a lane and 73,728 per SMX with 64 warps	counted	not included	—
+card.md	Register banks n % 8 in {0,2}, {1,3}, {4,6}, {5,7}: of all 105 ways to pair the remainders this has the fewest double reads in 84 listings (2,446 in 187,411 instructions, 1.3%; next best 13.1%)	counted	not included	—
+card.md	Lai and Seznec give the same four banks for GK104 (index % 8 in {0,2}, {4,6}, {1,3}, {5,7}), a guess from their measurements, and saw FFMA throughput halve with two different sources in one bank; we know of no NVIDIA document that gives it	from a document	Lai and Seznec, CGO 2013, hal-00789958	PDF p. 5
+card.md	Waits of 32, 28, 24, 20, 16, 14, 12, 10, 8, 6, 5, 4, 3, 2, 1, 32 cycles between LD.E.128 and BAR.SYNC gave right numbers on one block from L2 (1,024 numbers of each image equal the results worked out by hand)	measured on the card	not included	—
+card.md	The lengths of the 16 trials, and that a passing wait holds only for memory nobody stores to after the barrier	counted	not included	—
+card.md	SHFL.IDX uses idx & 31: all 1,024 words for indices 0..63, 0x40, 0x80, 0xf0, 0xff, 0x100, 0x80000000, 0xffffffff, uniform and mixed	measured on the card	not included	—
+card.md	Probe cubins of our own, not in this tree, with shared memory and BAR.SYNC ran with right results on driver 470.256.02	measured on the card	not included	—
+card.md	Shared memory per SMX on GK210 is 112, 96, or 80 KB	from a document	NVIDIA Kepler Tuning Guide v11.4	p. 5
+card.md	An SMX holds at most 64 warps and 16 blocks	from a document	NVIDIA Kepler GK110/210 Whitepaper	p. 7
+card.md	Occupancy by registers: a fourth of the SMX's registers per scheduler, 256 at a time per warp, without rounding a block's warps up to 4 (that rounding is only in the launch check)	from a document	cuda_occupancy.h (CUDA 11.4)	1324-1379
+card.md	Shared memory is allocated in steps of 256 bytes, and with no preference the header takes the largest split (not measured on driver 470)	from a document	cuda_occupancy.h (CUDA 11.4)	603-617,908-922
+card.md	Example: 4 warps, 64 registers, 20,480 B shared: 16 blocks by registers, floor(114,688 / 20,480) = 5 by shared memory, 20 of 64 warps	counted	arithmetic on the limits above	—
+card.md	Warps in flight decide how well waits are filled; a scheduler needs about T / S warps; phases reached together and a last short wave can't be filled	guess	not included	—
+mistakes.md	Control-word cycle sums predicted 43.8 us gap (61.2 vs 37.1 cyc/panel) over 1,024 panels where GK210 measured 1.0 us and 79/80/85 cyc/panel	measured on the card	docs/state.md	49-51
+mistakes.md	4,096 x 32 (2.0 MiB) minus 2,048 x 32 (1.0 MiB) straddles GK210's 1.5 MiB L2 cache; K80 clocks span 324-875 MHz; 24 rounds minus round 0 breaks 8-round balance	counted	not included	—
+mistakes.md	Timing report script divided abs(delta) by the CUDA version's median even when it won, inflating 5.5%/5.2% to 5.8%/5.5%	counted	not included	—
+mistakes.md	Earlier control-flow provers accepted CTA-divergent BAR.SYNC on warp_id, unreachable partial proofs, @!PT LDG credit, hoisted aliasing loads, 32-bit pointer-half aliases, and forged Proven/section	counted	docs/state.md & not included	—
+mistakes.md	Earlier wait scheduler dropped Path-B immediate 32-cycle pre-use wait via unioned fresh set, let a quick MOV overwrite pull a loaded byte's ready time below the 67 cycles it needs, and depended on block visit order in 13 of 311 CFGs	counted	not included	—
+mistakes.md	Earlier exchange binding set max registers per block to 131,072 (2x real 65,536 per-block limit); naive formula admitted 12,562 impossible (threads, regs) pairs across 258,048 cases	counted	validation/dispatch/README.md & not included	—
+mistakes.md	Position-blind driver error allowlist forgave 35 of 48 undocumented (step, status) cells and SIGTERM before verification hid silent zero-byte DMA drops without quarantine	counted	not included	—
+mistakes.md	A module verifier imported the builder's own splice code and its check helper missed 9 of 10 injected binary bugs; empty fixture tables passed 44 of 44 tests; deleting 5 session safety checks left 107 offline tests green	counted	not included	—
+mistakes.md	Extra rest after a hot kernel cost 2.6x forecast (1.18 vs 0.45 ms/token) due to 2-segment chunks; a wider kernel raised power 15-18% above idle and pushed die 1 0.2 W over peak limit	measured on the card	not included	—
+mistakes.md	Evidence reader accepted 30-second runs past a 10-second run limit and out-of-order trip logs; recovery checks accepted tab-separated git replace refs and truncated .deb tarballs; verdict script passed 26 of 30 damaged records	counted	not included	—
+mistakes.md	A mutation test removed the preflight check, wrote its own approval file, and opened an unapproved live session on a card	from a document	not included	—
+mistakes.md	Local disk appends stalled up to 2,934 ms in probes and 3,596 ms in harness records under load (while $XDG_RUNTIME_DIR stayed <= 7 ms); killing the watchdog left the worker running up to its 180 s timeout	counted	not included	—
+mistakes.md	nouveau mock refused overlapping VM_BIND where real nouveau silently replaces mappings, hiding two wrong-output paths	counted	not included	—
+mistakes.md	Early recovery cleanup deleted the run folder before fetching abort.json; pinned watchdog deadlocked pre-exec on < 2 sensor pairs or a pre-exec limit hit	counted	not included	—
+mistakes.md	Session 7: 512 of 1,024 numbers differed from the file of right results, and the card was right by hand calculation	measured on the card	not included	—
+mistakes.md	The test kernel read bytes 0-2,047 of shared memory and wrote bytes 0-1,023 with no barrier between them; both interpreters ran one warp after another and agreed on the wrong result	counted	not included	—
+mistakes.md	The clash check alone and the second order alone each find the missing barrier (18 of 18 cases of the test as they should be)	counted	not included	—
+mistakes.md	A loop with I2F.F32.S8 took 215.3 us where its slots need 146.7 us	measured on the card	not included	—
+mistakes.md	Too few resident warps are a second reason why whole kernels miss their slots	guess	not included	—
+mistakes.md	Instructions, second register reads and waits added up as if nothing overlapped came close to the measured time of two kernels of our own and were about 45% too slow for a compiled one, so the winner on paper lost by a little on the card	measured on the card	not included	—
+running.md	ECC-usable memory per GK210 die is ~11.17 GiB out of 12 GiB	from a document	not included	—
+running.md	With a workload loaded but idle, at P0 (562/2,505 MHz), die 0 drew 58-59 W at 54-58 C and die 1 drew 72-73 W at 44-47 C	measured on the card	not included	—
+running.md	Why our two dies differed in idle power and temperature (airflow vs silicon/board variance) is unmeasured	guess	not included	—
+running.md	Unpaced compute reached 97.02/114.05 W and 114.20 W on die 1	measured on the card	not included	—
+running.md	One-host hardware caps 103/117 W; hard cutoffs 97/111 W, 207 W combined, 70 C, 500 ms gap; soft stop 92/106 W, 67 C; quiet check before a launch < 70/85 W, <= 62 C	from a document	not included	—
+running.md	Power sensor responds with a ~0.1 s time constant and is polled roughly every 110-130 ms	measured on the card	not included	—
+running.md	A 10 ms +40 W burst registers as at most +3.5 W (calculated from the ~0.1 s time constant)	counted	not included	—
+running.md	In real guard trips, power fell 0.24-0.38 s after trip with one later sample at 112.11 W; abort receipts are written 1.86-2.0 s after last sample	measured on the card	not included	—
+running.md	Unpaced sustained compute averaged 94/109 W and peaked 98/113 W (no reading above 98.41/113.27 W)	measured on the card	not included	—
+running.md	Base 1/2 rest: 83.3/98.8 W plateau, 84.7/100.8 W peak (12.3/10.2 W margin), took 1.52-1.64x as long as unpaced prefill	measured on the card	not included	—
+running.md	8 ms chunks, rest 1/2: 83.6/99.0 W plateau, 86.3/101.6 W peak (10.7/9.4 W margin), took 23% less time in long decode than base	measured on the card	not included	—
+running.md	8 ms chunks, rest 1/3: 86.7/102.3 W plateau, 89.1/104.5 W peak (7.9/6.6 W margin), fastest measured policy with >= 4 W margin	measured on the card	not included	—
+running.md	8 ms chunks, rest 1/4 predicted 105.6-106.6 W on die 1 (<= 4.4 W margin for 6% less time)	guess	not included	—
+running.md	Unpaced decode peaked at 91.1/106.4 W (cooler than prefill)	measured on the card	not included	—
+running.md	A 30 ms single-rest cap weakens rest below 1/2 for chunks > 60 ms	from a document	not included	—
+running.md	Both dies return to their loaded idle power in 0.32 s after a burst of work; 10 quiet readings take 1.50 s	measured on the card	not included	—
+running.md	At least 8 s of cooldown between heavy runs, and offline tests run in bwrap --unshare-net	from a document	not included	—
+running.md	Dual-die bus drop observed under sustained heavy load	from a document	not included	—
+running.md	Unexplained PCIe switch and dual-die bus drop during unpaced compute at 74/88 W and 51/45 C with zero ECC errors	from a document	not included	—
+running.md	A mechanical cause dropped die 1 (Xid 79) then die 0 2.6 s later, 8.2 s into cooldown (58.7/72.4 W, 56/44 C)	from a document	not included	—
+running.md	Lost-GPU worker could not be reaped within 12 s and restore script crashed on nvidia-smi exit 255	from a document	not included	—
+running.md	Per-launch guard copies in separate folders prevent trailing heartbeat teardown from unlinking next launch's lease	counted	not included	—
+running.md	alarm() delivers catchable SIGALRM; pair PR_SET_PDEATHSIG(SIGKILL) leash with external SIGKILL deadline	counted	not included	—
+running.md	Baseline ECC against a fresh pre-session reading rather than fixed zeros	from a document	not included	—
+sessions.md	Session 2 (25 Dec 2026): 1 launch of dequant on die 0 (54 C, 58.69 W), 513/513 right, 13-14 s total, 0 readings inside launch	measured on the card	not included	—
+sessions.md	Session 3 (25 Dec 2026): 4 pointwise images sequentially on die 0, 4 x 513 values right bit for bit, 20 s total, 0 readings inside launches	measured on the card	not included	—
+sessions.md	Session 3 offline check caught shared-folder lease race and pre-exec watchdog lock deadlock on < 2 sensor pairs or pre-exec limit hit	counted	not included	—
+sessions.md	Session 4 (25 Dec 2026): 1 load-only + 7 launches of Blood-compiled q8-sum grouped (350 insns, 81 regs) on die 0, 1,070,908 sums right, 29 s total, largest_block 640, 65,536 regs/block, +4/+52 MiB VRAM	measured on the card	not included	—
+sessions.md	Session 4 offline check verified 22/26 paths on earlier shape set (4 grid-stride paths unreachable by worker)	counted	not included	—
+sessions.md	Session 5 (25 Dec 2026): 13 starts, 1,411 launches on die 0 at 562/2,505 MHz P0 (58-59 C, 59.13-61.05 W), 52-53 s total, 642,536 distinct sums right, the CUDA version's LDG cubin (42 regs, tag 0x25) loaded and timed beside ours-v2 (81) and ours-v3 (52)	measured on the card	not included	—
+sessions.md	Session 5 refuted paper cycle counts: v2-v3 measured 1.0 us vs 43.8 us expected over 1,024 L2 panels; ours-v3 took 8.6% less time at 8x845 and 6.9%-17.1% less on 1 warp, the CUDA version took 5.5% and 5.2% less on full-die 16 MiB; 21/26 paths of q8-sum exercised	measured on the card	docs/state.md	36-60
+sessions.md	Session 7 (26 Dec 2026): 2 of 15 starts ran on die 0 at 562/2,505 MHz P0 (50 C, at most 58.5 W), 16 s, 1 usable by its judge: SHFL.IDX uses the low 5 bits	measured on the card	not included	—
+sessions.md	Session 7 ended at the second start with 512 of 1,024 numbers unlike the file of right results; both images equal the results worked out by hand	measured on the card	not included	—
+sessions.md	Session 7b (26 Dec 2026): 8 of 14 starts on die 0 at 562/2,505 MHz P0 (at most 53 C and 64.1 W), 35 s, all numbers right, ended by the refused FMUL+I2F timing	measured on the card	not included	—
+sessions.md	Session 7b made 310 launches (39 + 39 + 39 + 39 + 2 + 75 + 2 + 75)	measured on the card	not included	—
+related.md	KeplerAs (MIT, 2 commits, 23 stars) is an open Kepler assembler based on MaxAs; offline comparison against our 108 instruction forms shows 94 match bit for bit and NVIDIA sm_37 listings agree with ours on the other 14	counted	github.com/xiuxiazhang/KeplerAs & not included	—
+related.md	ollama37 packages Ollama for K80 with CUDA 11.4 and driver 470, prebuilt image, tested on K80 by its author	from a document	github.com/dogkeeper886/ollama37	—
+related.md	llama-cpp-kepler-k80-nc-dequantize (Nov 2026) adds a K-quant kernel, reporting 42.8 to ~140 tok/s on a K80 by its author's measurement	from a document	github.com/larfus303/llama-cpp-kepler-k80-nc-dequantize	—
+related.md	Big Iron guide (Sep 2026) covers EPS power plugs, cooling, driver 470 on Debian 13, and eGPU stability	from a document	bigiron.cc (Sep 2026 guide)	—
+README.md	Ten open K80 hardware questions (I-cache, LD.E.128->BAR.SYNC on a full die, 32c/17c waits, MLP knee, 5% full-die gap, dual-issue pairs besides FMUL+FMUL, per-pipe SMX ceilings, our cubin features on 470, bus drop & boost/die 1, direct-submission fence visibility)	guess	not included	—

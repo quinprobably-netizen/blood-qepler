@@ -1,0 +1,101 @@
+namespace sm37
+
+// Hand placed code from gpuc to the pointwise encoder in sm37/. Its private names are only
+// reachable from this namespace. Nothing under sm37/ changes.
+
+priv fn op_from(op: gpuc.Op) -> Option<Op> {
+    .Some(match op {
+        .StackTop => .LoadStack,
+        .LaneX => .ThreadX,
+        .MovImm => .MovImm,
+        .AddLow => .AddLow,
+        .AddHigh => .AddHigh,
+        .ScaleAddLow => .ScaleAddLow,
+        .MulHighU32 => .MulAddHigh,
+        .LoadS8 => .LoadS8,
+        .LoadU8 => .LoadU8,
+        .Load32 => .LoadF32,
+        .Store32 => .Store,
+        .ConvertS8 => .ConvertS16,
+        .ConvertU8 => .ConvertU16,
+        .MulBankF32 => .MulConst,
+        .MulF32 => .Mul,
+        .AddF32 => .Add,
+        _ => return .None,
+    })
+}
+
+priv fn operand_from(f: gpuc.Field) -> Operand {
+    match f {
+        .Absent => .Absent,
+        .Reg(r) => .Reg(r),
+        .Bank(offset) => .Const(offset),
+        .Imm(x) => .Imm(x),
+    }
+}
+
+/// None for a form this encoder does not have. EXIT is part of its fixed tail.
+priv fn inst_from(x: gpuc.Slot) -> Option<Inst> {
+    .Some(Inst { op: op_from(x.op)?, d: operand_from(x.d), a: operand_from(x.a), b: operand_from(x.b), c: operand_from(x.c) })
+}
+
+priv fn graph_from(slots: Vec<gpuc.Slot>) -> Vec<Inst> {
+    let g: Vec<Inst> = []
+    for x in slots { if inst_from(x) is .Some(i) { g.push(i) } }
+    g
+}
+
+test "bridge pointwise cubins" {
+    // Hashes of NVIDIA's files, from evidence/sm37/reference.sha256.
+    for (name, elem, add, want) in [
+        ("dequant", gpuc.Elem.S8, false, "2bb99992b2046ab578c908c461024d877b49dfd27e9d8e3d7c664af8162da1b9"),
+        ("offset", gpuc.Elem.S8, true, "1cdae19b55a5f686e46e9f6f1063735046b9b7fe9415943869780064971301cd"),
+        ("unsigned_weight", gpuc.Elem.U8, false, "750bce11f1c7027f31238e6f973c830018e4ccaf88d7f66657355ca439c5c7a6"),
+        ("unsigned_offset", gpuc.Elem.U8, true, "17b7455f32b4bb71b6f141e1686b859b3f8b534e2f6cf5a4624e06480ca0a1c1"),
+    ] {
+        let k = gpuc.pointwise(elem, add)
+        let built = gpuc.compile(k)?
+        let p = Program { symbol: name.clone(), input: if elem == .S8 { .Signed } else { .Unsigned }, steps: [.ScaleF32, if add { .AddF32 } else { .MulF32 }] }
+        // Through their encoder and their schedule check, then through our words and their container.
+        let g = graph_from(built.slots)
+        assert g == lower(p)?
+        let theirs = assemble(g.view_of(), p)?
+        let ours = std.bytes.Bytes.new()
+        for w in built.section { ours.push_u64_le(w) }
+        assert ours.view_of() == theirs.view_of()
+        assert std.enc.hex_32(std.crypto.sha256(link(name, ours).view_of())) == want
+        // Our own registers are legal, and their schedule check refuses them too.
+        let own = graph_from(gpuc.draft(k, 9)?)
+        assert own.len() == 15
+        let refused = false
+        let _ = assemble(own.view_of(), p) catch { Unsupported { .. } => {
+            refused = true
+            std.bytes.Bytes.new()
+        } }
+        assert refused
+    }
+}
+
+test "bridge pointwise words" {
+    // Every register their role check allows, in every register field.
+    let compared: u64 = 0
+    for elem in [gpuc.Elem.S8, gpuc.Elem.U8] {
+        for add in [false, true] {
+            for x in gpuc.compile(gpuc.pointwise(elem, add))?.slots {
+                let .Some(_) = inst_from(x) else { continue }
+                for r in 0..9 {
+                    for at in 0..4 {
+                        let y = x
+                        if at == 0 { y.d = .Reg(r) } else if at == 1 { y.a = .Reg(r) } else if at == 2 { y.b = .Reg(r) } else { y.c = .Reg(r) }
+                        let ours = gpuc.encode(y) catch { gpuc.Refused { .. } => continue }
+                        let .Some(i) = inst_from(y) else { continue }
+                        check_roles(i)?
+                        assert pack(i)? == ours
+                        compared += 1
+                    }
+                }
+            }
+        }
+    }
+    assert compared == 996
+}

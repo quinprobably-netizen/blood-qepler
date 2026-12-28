@@ -1,0 +1,43 @@
+namespace swap
+
+priv fn refused_requests() -> Vec<Vec<str>> {
+    let all: Vec<Vec<str>> = [
+        [], [""], ["swaps"], ["SWAP"], ["swap "], ["--help"], ["swap", "33"], ["swap", "exchange"],
+        ["exchange", "swap", "33"], ["swap", "Exchange", "33"], ["swap", "", "33"], ["swap", "exchange", "33", "x"],
+        ["emit", "swap", "exchange", "33"],
+    ]
+    for mask in ["", "0", "31", "64", "-1", "+33", "033", " 33", "33 ", "0x21", "3_3", "33.0", "4294967329", "18446744073709551649"] {
+        all.push(["swap", "exchange", mask.clone()])
+    }
+    for name in ["", "_", "_param", "Swap", "a1", "a-b"] { all.push([name.clone(), "exchange", "33"]) }
+    all
+}
+
+test "swap command statuses" {
+    let accepted: Vec<Vec<str>> = [["swap"], ["swap", "exchange", "33"], ["other_name", "exchange", "32"], ["swap", "exchange", "63"]]
+    assert refused_requests().len() == 33
+    // Every write fails here and returns 1, so 2 means nothing tried to write.
+    provide { std.sys.Stdio.Full } {
+        for args in refused_requests() { assert emit(args.view_of()) == 2 }
+        for args in accepted { assert emit(args.view_of()) == 1 }
+    }
+    provide { std.sys.Stdio.Null } {
+        for args in accepted { assert emit(args.view_of()) == 0 }
+    }
+    let short: Vec<str> = ["swap"]
+    let long: Vec<str> = ["swap", "exchange", "33"]
+    assert compile(request(short.view_of())?)?.view_of() == compile(request(long.view_of())?)?.view_of()
+}
+
+// Captured stdout needs the native engine.
+test "swap command bytes" {
+    let args: Vec<str> = ["swap"]
+    provide { std.sys.Stdio.Capture } {
+        for bad in refused_requests() {
+            assert emit(bad.view_of()) == 2
+            assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
+        }
+        assert emit(args.view_of()) == 0
+        assert std.sys.Stdio.Capture.stdout_bytes().view_of() == compile(Program { symbol: "swap", mask: 33 })?.view_of()
+    }
+}

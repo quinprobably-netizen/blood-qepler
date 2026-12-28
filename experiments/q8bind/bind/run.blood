@@ -1,0 +1,378 @@
+/// One slice of a Q8 panel sum on one die of a K80, as one transaction: `run` opens the context, loads the image,
+/// allocates, copies, launches, waits, reads back, and gives everything back, before it returns a byte. Handles and
+/// addresses stay in local variables here. None is a parameter, a result or part of any public type, so nobody
+/// outside can keep one, copy one, or use one after its release.
+///
+/// Each process has one context, on the thread that calls `run`, and it's current from its creation to its end. Two
+/// dies take two processes. README.md has the rules and PROTOCOL.md how two workers meet.
+namespace q8bind
+
+/// This package's own C function around `cuLaunchKernel`. A program provides this service but cannot call into it:
+/// a launch goes through `run`, and so through `q8.admit`.
+pub extern service Api {
+    priv fn launch_q8(
+        function: u64,
+        grid_x: u32, grid_y: u32, grid_z: u32,
+        block_x: u32, block_y: u32, block_z: u32,
+        part: u64, out: u64
+    ) -> i32 = "k80_launch_q8"
+}
+
+/// Same as in runtime/session.blood. A multiple of 16, so guards leave the alignment alone.
+priv const GUARD: u64 = 256
+
+/// A signaling NaN. No sum is one, so a lane that still holds it was never written.
+priv const POISON: u32 = 0x7fa5a5a5
+
+/// Another one, with no byte in common. The host copy holds it before the result is read for the first time.
+priv const STALE: u32 = 0xff9a5a5a
+
+/// `CUdevice_attribute` values that the binding doesn't name yet.
+priv const MAX_GRID_DIM_X: i32 = 5
+priv const MAX_REGISTERS_PER_BLOCK: i32 = 12
+priv const PCI_BUS_ID: i32 = 33
+priv const PCI_DEVICE_ID: i32 = 34
+priv const PCI_DOMAIN_ID: i32 = 50
+
+priv const LATCHED: str = "this process is quarantined"
+priv const NULL: str = "null handle"
+
+/// Everything a request needs, worked out without the driver. Its image fits the launch that q8 plans for the slice.
+priv struct Job {
+    slice: q8.Slice
+    entry: str
+    image: Vec<u8>
+    geometry: Geometry
+    rows: Vec<u8>
+    half: bool
+    /// SHA-256 of the whole reduction.
+    input: str
+}
+
+/// What a kernel may be doing to this request's memory.
+@derive(Copy, Eq)
+priv enum Kernel {
+    /// Never launched, or a synchronize has succeeded since.
+    Ended
+    /// Handed to the driver. Whatever that answered, it may run.
+    MayRun
+    /// The synchronize did not succeed. Nobody will ever know.
+    Lost
+}
+
+/// One allocation exactly as the driver gave it: guard, data, guard.
+@derive(Copy)
+priv struct Block { role: Role, address: u64, bytes: u64 }
+
+/// What the request holds. Filled only from successful driver replies.
+priv struct Held {
+    context: u64 = 0
+    module: u64 = 0
+    blocks: Vec<Block> = []
+    kernel: Kernel = Kernel.Ended
+    /// Something may be held that isn't listed here, or the driver wants a new process.
+    unsure: bool = false
+}
+
+/// Sum one slice of a reduction on the die with this ordinal. `whole` holds every panel of the complete reduction,
+/// from which the slice's rows are taken here. Returns the slice's result once it has been checked and the driver
+/// has taken everything back. If the slice is half of a cut, the kernel starts only after `Partner` has shown the
+/// other half ready, on another die and from the same input.
+///
+/// After a fault with `quarantined` set, the process gets nothing more from the driver, here or in the binding's
+/// other users that look at its latch. A process that has latched already makes no driver call at all.
+pub fn run(ordinal: i32, slice: q8.Slice, whole: [u8]) -> Vec<u8> needs { cuda.Api, Api, Partner } fails { Fault } {
+    // Before anything else, so that such a process gives one answer to every request, good or bad.
+    if cuda.quarantined() { fail latched() }
+    attempt(ordinal, slice, whole) catch {
+        fault => {
+            if fault.quarantined { cuda.quarantine() }
+            fail fault
+        }
+    }
+}
+
+/// What a process that has latched says to every request.
+priv fn latched() -> Fault { Fault { first: refused(.Check, LATCHED), cleanup: [], quarantined: true } }
+
+/// `run` without the latch.
+priv fn attempt(ordinal: i32, slice: q8.Slice, whole: [u8]) -> Vec<u8> needs { cuda.Api, Api, Partner } fails { Fault } {
+    let held = Held {}
+    let troubles: Vec<Trouble> = []
+    let result: Vec<u8> = []
+    try {
+        if ordinal < 0 { fail refused(.Check, "expected an ordinal from 0") }
+        let entry = entry_of(slice)?
+        let job = prepare(slice, entry, whole, move image_of(slice, entry)?)?
+        result = carry_out(mut held, ordinal, job)?
+    } catch { trouble => note(mut troubles, trouble) }
+    give_back(mut held, mut troubles)
+    if troubles.len() == 0 { return result }
+    // The partner may have latched the process when it heard of a fault that would not have.
+    fail Fault { first: troubles[0].clone(), cleanup: troubles.slice(1, troubles.len()), quarantined: held.unsure || cuda.quarantined() }
+}
+
+/// Keep one more trouble. The partner hears of the first right away, before anything else is asked of the driver.
+priv fn note(mut troubles: Vec<Trouble>, trouble: Trouble) needs { Partner } {
+    if troubles.len() == 0 { Partner.failing(trouble) }
+    troubles.push(trouble.clone())
+}
+
+/// This does not ask for `cuda.Api`, so whatever it refuses is refused before the first driver call: wrong rows, and an
+/// image that wants another launch than the one it would get.
+priv fn prepare(slice: q8.Slice, entry: str, whole: [u8], move image: Vec<u8>) -> Job fails { Trouble } {
+    let geometry = geometry_of(image.view_of())?
+    // The largest device there is, so only the slice and the image count here.
+    let any = q8.Device { session: 1, major: 3, minor: 7, block_limit: std.u32.MAX, grid_limit: std.u32.MAX }
+    fits_image(geometry, rehearsed(any, slice, .Check)?)?
+    let rows = rows_of(slice, whole)?
+    Job { slice, entry: entry.clone(), geometry, image: move image, rows, half: is_half(slice)?, input: hex(std.crypto.sha256(whole)) }
+}
+
+/// The launch that q8 plans for this slice, with made-up buffers that fit. So only the device can be what it refuses.
+/// Nothing but the session and the two addresses differs from the launch that is sent.
+priv fn rehearsed(device: q8.Device, slice: q8.Slice, step: Step) -> q8.Launch fails { Trouble } {
+    let bytes = out_bytes(slice)
+    let part = q8.Span { base: 16, bytes: slice.count.to_u64() * bytes, session: 1 }
+    let out = q8.Span { base: 16 + part.bytes, bytes, session: 1 }
+    q8.plan_slice(device, slice, part, out) catch { q8.InvalidLaunch { why } => fail refused(step, why) }
+}
+
+/// From the first call to the checked result. Leaves every release to `give_back`.
+priv fn carry_out(mut h: Held, ordinal: i32, job: Job) -> Vec<u8> needs { cuda.Api, Api, Partner } fails { Trouble } {
+    cuda.init() catch { cuda.Refused { code } => fail blame(mut h, .Init, code) }
+    let number = cuda.device(ordinal) catch { cuda.Refused { code } => fail blame(mut h, .Device, code) }
+    // `INVALID_DEVICE` if the driver wrote none, and -1 is the CPU.
+    if number < 0 { fail refused(.Device, "no device came back") }
+    let (device, ready) = qualify(mut h, number, job)?
+
+    let context = cuda.create_context(number, 0) catch { cuda.Refused { code } => fail blame(mut h, .Open, code) }
+    if context == 0 { fail h.nothing(.Open) }
+    h.context = context
+    let module = cuda.load_module(job.image.view_of()) catch { cuda.Refused { code } => fail blame(mut h, .Load, code) }
+    if module == 0 { fail h.nothing(.Load) }
+    h.module = module
+    let function = cuda.find_function(module, job.entry) catch { cuda.Refused { code } => fail blame(mut h, .Find, code) }
+    if function == 0 { fail refused(.Find, NULL) }
+
+    // The context is what tells q8 one session's buffers from another's.
+    device.session = context
+    let sent = framed(.Part, job.rows.view_of())
+    let blank = framed(.Out, filled(out_bytes(job.slice), POISON).view_of())
+    let part = allocate(mut h, .Part, sent.len())?
+    let out = allocate(mut h, .Out, blank.len())?
+    let launch = q8.plan_slice(device, job.slice, part, out) catch { q8.InvalidLaunch { why } => fail refused(.Check, why) }
+    for (role, frame) in [(Role.Part, sent.view_of()), (Role.Out, blank.view_of())] {
+        cuda.copy_in(h.address(role), frame) catch { cuda.Refused { code } => fail blame(mut h, .Write(role), code) }
+    }
+    // A copy that never arrived could leave an earlier request's rows or result there.
+    for (role, frame) in [(Role.Part, sent.view_of()), (Role.Out, blank.view_of())] {
+        if h.read(role, frame)? != frame { fail refused(.Write(role), "the copy did not arrive") }
+    }
+
+    // Everything is in place and nothing runs. This is the last moment at which both halves can still be dropped.
+    if job.half {
+        let .Some(other) = Partner.meet(ready) else { fail Trouble { step: .Meet, cause: .Stopped } }
+        agree(ready, other) catch { Mismatch { why } => fail refused(.Meet, why) }
+    }
+    start(mut h, function, device, job.slice, part, out, launch)?
+    cuda.synchronize() catch {
+        cuda.Refused { code } => {
+            h.kernel = .Lost
+            fail blame(mut h, .Wait, code)
+        }
+    }
+    h.kernel = .Ended
+    collect(mut h, sent.view_of(), out_bytes(job.slice))?
+}
+
+/// A driver error, and what it leaves unknown about this process.
+priv fn blame(mut h: Held, step: Step, code: i32) -> Trouble {
+    // The binding turned it down before the driver heard of it.
+    if code == cuda.NOT_CALLED { return refused(step, "the binding made no call") }
+    if is_unsure(step, code) { h.unsure = true }
+    Trouble { step, cause: .Driver(code) }
+}
+
+/// The driver made something and nobody said what.
+priv fn Held.nothing(mut h: Held, step: Step) -> Trouble {
+    h.unsure = true
+    refused(step, NULL)
+}
+
+priv fn Held.address(h: Held, role: Role) -> u64 {
+    for b in h.blocks { if b.role == role { return b.address } }
+    0
+}
+
+/// What the driver says about the die, before anything is acquired. Fails unless this slice could run there.
+priv fn qualify(mut h: Held, number: i32, job: Job) -> (q8.Device, Ready) needs { cuda.Api } fails { Trouble } {
+    let device = q8.Device {
+        session: 1
+        major: h.attribute(number, cuda.COMPUTE_CAPABILITY_MAJOR)?
+        minor: h.attribute(number, cuda.COMPUTE_CAPABILITY_MINOR)?
+        block_limit: std.num.min(h.attribute(number, cuda.MAX_THREADS_PER_BLOCK)?, h.attribute(number, cuda.MAX_BLOCK_DIM_X)?)
+        grid_limit: h.attribute(number, MAX_GRID_DIM_X)?
+    }
+    let _ = rehearsed(device, job.slice, .Qualify)?
+    // cuda.h has 65,536 for a K80. The largest image takes 10,240 of them.
+    let registers = h.attribute(number, MAX_REGISTERS_PER_BLOCK)?
+    if block_registers(q8.BLOCK, job.geometry.registers) > registers { fail refused(.Qualify, "too many registers for this device") }
+    let ready = Ready {
+        domain: h.attribute(number, PCI_DOMAIN_ID)?.to_i32()
+        bus: h.attribute(number, PCI_BUS_ID)?.to_i32()
+        device: h.attribute(number, PCI_DEVICE_ID)?.to_i32()
+        count: job.slice.count
+        from: job.slice.from
+        fours: job.slice.fours
+        input: job.input.clone()
+    }
+    // The other worker would refuse it. This one can do so before it has a context.
+    can_be(ready) catch { Mismatch { why } => fail refused(.Qualify, why) }
+    (device, move ready)
+}
+
+/// One attribute. The binding gives -1 if the driver reported success and wrote none.
+priv fn Held.attribute(mut h: Held, number: i32, which: i32) -> u32 needs { cuda.Api } fails { Trouble } {
+    let value = cuda.attribute(number, which) catch { cuda.Refused { code } => fail blame(mut h, .Qualify, code) }
+    if value < 0 { fail refused(.Qualify, "attribute $which has no value") }
+    value.to_u32()
+}
+
+/// An address that can't be right is not kept, and so never freed: that could free the other buffer twice. Closing
+/// the context gives it back.
+priv fn allocate(mut h: Held, role: Role, bytes: u64) -> q8.Span needs { cuda.Api } fails { Trouble } {
+    let address = cuda.alloc(bytes) catch { cuda.Refused { code } => fail blame(mut h, .Allocate(role), code) }
+    if address == 0 { fail h.nothing(.Allocate(role)) }
+    let wraps = bytes > std.u64.MAX - address
+    if wraps || h.blocks.any({ b => address < b.address + b.bytes && b.address < address + bytes }) {
+        h.unsure = true
+        fail refused(.Allocate(role), if wraps { "allocation wraps around" } else { "allocations overlap" })
+    }
+    h.blocks.push(Block { role, address, bytes })
+    q8.Span { base: address + GUARD, bytes: bytes - 2 * GUARD, session: h.context }
+}
+
+/// Hand the kernel to the driver, after the last checks of what is sent.
+priv fn start(mut h: Held, function: u64, device: q8.Device, slice: q8.Slice, part: q8.Span, out: q8.Span, launch: q8.Launch) needs { cuda.Api, Api } fails { Trouble } {
+    let call = q8.Call {
+        session: launch.session
+        symbol: launch.symbol.clone()
+        grid: launch.grid
+        block: launch.block
+        cells: [q8.Cell { bytes: 8, value: launch.args[0] }, q8.Cell { bytes: 8, value: launch.args[1] }]
+    }
+    // On the very values that are sent. Checking the plan instead would leave the last copy unchecked.
+    q8.admit(device, slice, part, out, call) catch { q8.InvalidLaunch { why } => fail refused(.Launch, why) }
+    // Another part of the process may have latched it while this one waited for the other half.
+    if cuda.quarantined() { fail refused(.Launch, LATCHED) }
+    h.kernel = .MayRun
+    let code = Api.launch_q8(
+        function,
+        call.grid[0], call.grid[1], call.grid[2],
+        call.block[0], call.block[1], call.block[2],
+        call.cells[0].value, call.cells[1].value
+    )
+    if code != 0 { fail blame(mut h, .Launch, if code < 0 { cuda.UNKNOWN } else { code }) }
+}
+
+/// Read both buffers back whole. The result counts only if the kernel wrote every lane of it, and both guards of each
+/// buffer and all rows are as they were sent.
+priv fn collect(mut h: Held, sent: [u8], bytes: u64) -> Vec<u8> needs { cuda.Api } fails { Trouble } {
+    if h.read(.Part, sent)? != sent { fail refused(.Verify, "the rows or a guard changed") }
+    // What the result should be isn't known here, so it is read twice. The second copy starts out as the opposite of
+    // what the first read left. If they end up equal, the second read brought every byte, whatever its value, and
+    // `first` is what the die holds.
+    //
+    // The first read alone can't be shown to be complete. A byte it left out goes unnoticed if the copy happened to
+    // start out with what the die holds, and is right then. That can't be a guard, which starts out as its opposite,
+    // or a whole lane, since a result with `STALE` in it is refused below.
+    let first = h.read(.Out, framed(.Out, filled(bytes, STALE ^ 0xffffffff).view_of()).view_of())?
+    let again = h.read(.Out, first.view_of())?
+    if first != again { fail refused(.Verify, "a copy came back short") }
+    let data = first.slice(GUARD, first.len() - GUARD)
+    if first != framed(.Out, data.view_of()) { fail refused(.Verify, "a guard of the result changed") }
+    for i in 0..data.len() / 4 {
+        // Any signaling NaN, so half a lane of `POISON` counts too. The K80 stores whole lanes.
+        let lane = std.bytes.load_u32_le(data, 4 * i)
+        if lane & 0x7fc00000 == 0x7f800000 && lane & 0x3fffff != 0 { fail refused(.Verify, "a lane was never written") }
+    }
+    data
+}
+
+/// A whole allocation. The host copy starts out as the opposite of `like`, so no byte looks right until the driver
+/// has written it. It doesn't say how much it wrote.
+priv fn Held.read(mut h: Held, role: Role, like: [u8]) -> Vec<u8> needs { cuda.Api } fails { Trouble } {
+    let copy = flipped(like)
+    cuda.copy_out(mut copy, h.address(role)) catch { cuda.Refused { code } => fail blame(mut h, .Read(role), code) }
+    copy
+}
+
+priv fn flipped(bytes: [u8]) -> Vec<u8> { [b ^ 0xff for b in bytes] }
+
+// Each allocation has its own guard byte, so a stray copy of one shows up.
+priv fn mark(role: Role) -> u8 {
+    match role {
+        .Part => 0xb6
+        .Out => 0xc5
+    }
+}
+
+priv fn framed(role: Role, data: [u8]) -> Vec<u8> {
+    let guard: Vec<u8> = Vec.filled(GUARD, mark(role))
+    let all = std.bytes.Bytes.with_capacity(data.len() + 2 * GUARD)
+    all.push_bytes(guard.view_of())
+    all.push_bytes(data)
+    all.push_bytes(guard.view_of())
+    std.bytes.Bytes.into_vec(move all)
+}
+
+/// The same lane over and over.
+priv fn filled(bytes: u64, lane: u32) -> Vec<u8> {
+    let all = std.bytes.Bytes.with_capacity(bytes)
+    for _ in 0..bytes / 4 { all.push_u32_le(lane) }
+    std.bytes.Bytes.into_vec(move all)
+}
+
+/// Give back what is held, newest first, each thing once, and list what went wrong on the way.
+priv fn give_back(mut h: Held, mut troubles: Vec<Trouble>) needs { cuda.Api, Partner } {
+    // The launch went wrong before its synchronize. That comes first now.
+    if h.kernel == .MayRun && !cuda.quarantined() {
+        h.kernel = .Ended
+        cuda.synchronize() catch {
+            cuda.Refused { code } => {
+                h.kernel = .Lost
+                note(mut troubles, blame(mut h, .Wait, code))
+            }
+        }
+    }
+    while (try h.blocks.pop()).ok() is .Some(b) {
+        let step = Step.Free(b.role)
+        if !h.keeps(step, mut troubles) {
+            cuda.free(b.address) catch { cuda.Refused { code } => note(mut troubles, blame(mut h, step, code)) }
+        }
+    }
+    if h.module != 0 {
+        if !h.keeps(.Unload, mut troubles) {
+            cuda.unload_module(h.module) catch { cuda.Refused { code } => note(mut troubles, blame(mut h, .Unload, code)) }
+        }
+        h.module = 0
+    }
+    if h.context != 0 {
+        if !h.keeps(.Close, mut troubles) {
+            cuda.destroy_context(h.context) catch { cuda.Refused { code } => note(mut troubles, blame(mut h, .Close, code)) }
+        }
+        h.context = 0
+    }
+}
+
+/// Whether this one is listed and not released. If the kernel may still run, or the process has been latched, the
+/// driver hears nothing more: freeing memory that is being written to is worse than leaking it until the process ends.
+/// Asked before each release, since the partner can latch the process when one fails.
+priv fn Held.keeps(mut h: Held, step: Step, mut troubles: Vec<Trouble>) -> bool needs { cuda.Api, Partner } {
+    let latched = cuda.quarantined()
+    if !latched && h.kernel == .Ended { return false }
+    h.unsure = true
+    note(mut troubles, refused(step, if latched { LATCHED } else { "not released, the device may still be using it" }))
+    true
+}

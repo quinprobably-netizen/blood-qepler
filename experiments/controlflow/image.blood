@@ -1,0 +1,124 @@
+namespace flow
+
+// Reads an image that ptxas made for sm_37, as far as the meaning of its code goes. A listing shows
+// neither the words of constant bank 2 nor which literals are the halves of an address that the loader
+// fills in. The images themselves are not part of this package.
+
+pub struct Image { pub name: str, pub words: Vec<u64>, constants: Vec<u64>, data: Vec<Data>, links: Vec<Link> }
+
+/// The loader writes half of the address of `data` into the instruction at this byte address.
+@derive(Copy)
+priv struct Link { at: u64, data: u64, high: bool }
+
+priv struct Section { name: str, kind: u64, from: u64, size: u64, link: u64 }
+
+/// `size` bytes, the lowest first.
+priv fn little(b: [u8], at: u64, size: u64) -> u64 fails { Refused } {
+    if at > b.len() || size > b.len() - at { fail Refused { why: .Image(at) } }
+    let out: u64 = 0
+    for k in 0..size { out = out | b[at + k].to_u64() << (8 * k) }
+    out
+}
+
+priv fn name_at(b: [u8], at: u64) -> str fails { Refused } {
+    let out = std.bytes.Bytes.new()
+    let next = at
+    while little(b, next, 1)? != 0 {
+        out.push_byte(b[next])
+        next += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => fail Refused { why: .Image(at) } }
+}
+
+const NO_BITS: u64 = 8
+
+priv fn sections(b: [u8]) -> Vec<Section> fails { Refused } {
+    // ELF for 64 bits and low bytes first, machine 190, and 37 in the lowest byte of its flags.
+    if little(b, 0, 6)? != 0x01_02_46_4c_45_7f || little(b, 18, 2)? != 190 || little(b, 48, 1)? != 37 || little(b, 58, 2)? != 64 { fail Refused { why: .Image(0) } }
+    let table = little(b, 40, 8)?
+    let count = little(b, 60, 2)?
+    let names = little(b, 62, 2)?
+    if names >= count || table > b.len() { fail Refused { why: .Image(62) } }
+    let names_from = little(b, table + 64 * names + 24, 8)?
+    let out: Vec<Section> = []
+    for k in 0..count {
+        let at = table + 64 * k
+        let s = Section { name: "", kind: little(b, at + 4, 4)?, from: little(b, at + 24, 8)?, size: little(b, at + 32, 8)?, link: little(b, at + 40, 4)? }
+        if s.kind != NO_BITS && (s.from > b.len() || s.size > b.len() - s.from) { fail Refused { why: .Image(at) } }
+        let name_offset = little(b, at, 4)?
+        if name_offset > b.len() || names_from > b.len() { fail Refused { why: .Image(at) } }
+        s.name = name_at(b, names_from + name_offset)?
+        out.push(s)
+    }
+    out
+}
+
+priv fn section_named(all: Vec<Section>, name: str) -> Option<Section> { if all.find_index({ s => s.name == name }) is .Some(k) { .Some(all[k].clone()) } else { .None } }
+
+/// Every kernel of an image with what its code refers to. A kind of reference that is not known is refused.
+pub fn read_image(b: [u8]) -> Vec<Image> fails { Refused } {
+    let all = sections(b)?
+    let out: Vec<Image> = []
+    for s in all {
+        if !s.name.starts_with(".text.") { continue }
+        let name: str = s.name[6..s.name.len()].clone()
+        if s.kind != 1 || s.size % 8 != 0 { fail Refused { why: .Image(s.from) } }
+        let image = Image { name: name.clone(), words: [little(b, s.from + 8 * k, 8)? for k in 0..s.size / 8], constants: [], data: [], links: [] }
+        if section_named(all, ".nv.constant2.$name") is .Some(c) {
+            if c.kind != 1 || c.size % 4 != 0 { fail Refused { why: .Image(c.from) } }
+            image.constants = [little(b, c.from + 4 * k, 4)? for k in 0..c.size / 4]
+        }
+        if section_named(all, ".rela.text.$name") is .Some(r) { fail Refused { why: .Image(r.from) } }
+        if section_named(all, ".rel.text.$name") is .Some(r) {
+            if r.kind != 9 || r.size % 16 != 0 || r.link >= all.len() { fail Refused { why: .Image(r.from) } }
+            for k in 0..r.size / 16 { read_link(b, all, r, r.from + 16 * k, mut image)? }
+        }
+        out.push(image)
+    }
+    if out.is_empty() { fail Refused { why: .Image(0) } }
+    out
+}
+
+/// One entry of 16 bytes: a byte address in the code, then the kind of link and the number of a symbol.
+/// Kinds 13 and 14 write the low and the high half over the literal of MOV32I.
+priv fn read_link(b: [u8], all: Vec<Section>, r: Section, at: u64, mut image: Image) fails { Refused } {
+    let refused = Refused { why: .Image(at) }
+    let how = little(b, at + 8, 4)?
+    let symbols = all[r.link].clone()
+    let symbol = little(b, at + 12, 4)?
+    if (how != 13 && how != 14) || symbol >= symbols.size / 24 || symbols.link >= all.len() { fail refused }
+    let entry = symbols.from + 24 * symbol
+    let home = little(b, entry + 6, 2)?
+    if home >= all.len() || all[home].name != ".nv.global.init" { fail refused }
+    let value = little(b, entry + 8, 8)?
+    let size = little(b, entry + 16, 8)?
+    if value > all[home].size || size > all[home].size - value { fail refused }
+    let name_offset = little(b, entry, 4)?
+    let from = all[home].from + value
+    let bytes: Vec<u8> = []
+    for k in 0..size { bytes.push(b[from + k]) }
+    let d = Data { name: name_at(b, all[symbols.link].from + name_offset)?, bytes }
+    let place = image.data.find_index({ x => x.name == d.name }) ?? image.data.len()
+    if place == image.data.len() { image.data.push(d) }
+    image.links.push(Link { at: little(b, at, 8)?, data: place, high: how == 14 })
+}
+
+/// The program of a kernel, with its constants, its data and the places where addresses go.
+pub fn Image.read(image: Image, rows: Vec<Row>) -> Read fails { Refused } {
+    let out = read_section(rows, image.words)?
+    out.program.constants = image.constants.clone()
+    out.program.data = image.data.clone()
+    let first = starts(out.program)
+    for l in image.links {
+        let found = false
+        for b in 0..out.program.blocks.len() { for k in 0..out.program.blocks[b].insts.len() {
+            if address_of(first[b] + k) != l.at { continue }
+            // Zeros are what the loader writes over. Another number would have to be added.
+            if out.program.blocks[b].insts[k].op != .MovImm || out.program.blocks[b].insts[k].args[1] != .Imm(0) { fail Refused { why: .Image(l.at) } }
+            out.program.blocks[b].insts[k].args[1] = .Half { data: l.data, high: l.high }
+            found = true
+        } }
+        if !found { fail Refused { why: .Image(l.at) } }
+    }
+    out
+}

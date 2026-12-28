@@ -1,0 +1,14 @@
+Package {
+    name: "q8bind"
+    version: "0.2.0"
+    ffi: Ffi {
+        symbols: ["k80_launch_q8"]
+        // The library to link comes with the binding.
+        linux: Link { c_sources: ["launch.c"] }
+    }
+    deps: [
+        Dep { name: "q8", source: .Path { path: "../../q8" } }
+        Dep { name: "cuda", source: .Path { path: "../../../driver/cuda" }, allow_ffi: true }
+    ]
+    test_deps: [Dep { name: "q8fake", source: .Path { path: "../fake" }, allow_ffi: true }]
+}

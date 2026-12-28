@@ -1,0 +1,12 @@
+namespace app
+
+// refused: privacy_violation: priv struct literal
+/// A review of an earlier version made one of these for a store through registers that nobody had set.
+test "another package writes down a proof itself" {
+    let t = flow.Typed.new()
+    let start = t.block("start", [])
+    let y = t.step(start, .LongSetting(0x148))
+    let _ = t.step(start, .Store { at: y, values: [t.step(start, .Setting(0x150))] })
+    let p = flow.Proven { blocks: 1, instructions: 2, loads: 0, effects: 1, assumes: [] } // here
+    assert flow.emit(t)?.proven.blocks == 1
+}

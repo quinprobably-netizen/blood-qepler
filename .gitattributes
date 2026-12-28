@@ -1,0 +1,4 @@
+# Many files are pinned by SHA-256 elsewhere, so no line ending may change.
+* -text
+*.cubin binary
+*.elf binary

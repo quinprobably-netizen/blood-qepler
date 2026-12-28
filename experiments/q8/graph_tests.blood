@@ -1,0 +1,241 @@
+namespace q8
+
+priv fn proved(g: [Inst], s: Shape) -> bool {
+    let _ = prove(g, s) catch { Unsupported { .. } => return false }
+    true
+}
+
+priv fn emitted(g: [Inst], s: Shape) -> bool {
+    let _ = assemble(g, s) catch { Unsupported { .. } => return false }
+    true
+}
+
+priv fn operand(i: Inst, field: u64) -> Operand {
+    if field == 0 { i.d } else if field == 1 { i.a } else if field == 2 { i.b } else { i.c }
+}
+
+priv fn with_operand(i: Inst, field: u64, o: Operand) -> Inst {
+    if field == 0 { Inst { d: o, ..i } } else if field == 1 { Inst { a: o, ..i } } else if field == 2 { Inst { b: o, ..i } } else { Inst { c: o, ..i } }
+}
+
+/// Everything up to the first addition, `steps` as additions of (target, left, right) register groups, then the store.
+priv fn summed(s: Shape, steps: [(u32, u32, u32)], result: u32) -> Vec<Inst> fails { Unsupported } {
+    let g: Vec<Inst> = []
+    let all = lower(s)?
+    for i in all { if i.op != .Add && i.op != .Store4 && i.op != .Exit { g.push(i) } }
+    for (d, a, b) in steps {
+        for lane in 0u32..4 { g.push(Inst { op: .Add, d: .Reg(d + lane), a: .Reg(a + lane), b: .Reg(b + lane) }) }
+    }
+    g.push(Inst { op: .Store4, d: .Reg(result), a: .Reg(plan_of(s)?.output) })
+    g.push(Inst { op: .Exit })
+    g
+}
+
+test "panel order proof" {
+    let two = shape(2)?
+    let eight = shape(8)?
+    assert prove(lower(two)?.view_of(), two)? == 16
+    assert prove(lower(eight)?.view_of(), eight)? == 37
+    assert !proved(lower(two)?.view_of(), eight)
+    assert !proved(lower(eight)?.view_of(), two)
+
+    // Panels 0 to 7 are in 28, 32, 24, 20, 16, 8, 4 and 12. The same additions, written out, are accepted.
+    let ascending: Vec<(u32, u32, u32)> = [
+        (28, 28, 32), (24, 28, 24), (20, 24, 20), (16, 20, 16), (8, 16, 8), (4, 8, 4), (12, 4, 12),
+    ]
+    assert proved(summed(eight, ascending.view_of(), 12)?.view_of(), eight)
+    // Seven panels, or the last one never stored.
+    assert !proved(summed(eight, ascending.view_of()[0..6], 4)?.view_of(), eight)
+    assert !proved(summed(eight, ascending.view_of(), 4)?.view_of(), eight)
+    let wrong: Vec<Vec<(u32, u32, u32)>> = [
+        // Descending.
+        [(12, 12, 4), (8, 12, 8), (16, 8, 16), (20, 16, 20), (24, 20, 24), (32, 24, 32), (12, 32, 28)],
+        // Pairwise.
+        [(28, 28, 32), (24, 24, 20), (16, 16, 8), (4, 4, 12), (28, 28, 24), (16, 16, 4), (12, 28, 16)],
+        // The last two exchanged, then the first two after the rest of the chain.
+        [(28, 28, 32), (24, 28, 24), (20, 24, 20), (16, 20, 16), (8, 16, 8), (12, 8, 12), (12, 12, 4)],
+        [(28, 28, 24), (28, 28, 32), (20, 28, 20), (16, 20, 16), (8, 16, 8), (4, 8, 4), (12, 4, 12)],
+        // Panel 1 twice.
+        [(28, 28, 32), (28, 28, 32), (24, 28, 24), (20, 24, 20), (16, 20, 16), (8, 16, 8), (4, 8, 4), (12, 4, 12)],
+    ]
+    for steps in wrong {
+        let g = summed(eight, steps.view_of(), 12)?
+        assert !proved(g.view_of(), eight) && !emitted(g.view_of(), eight)
+    }
+}
+
+/// Change one operand at a time in instructions `from` to `to`. The proof alone has to refuse every one.
+priv fn change_operands(count: u32, from: u64, to: u64) -> u64 fails { Unsupported } {
+    let others: Vec<Operand> = [
+        .Absent, .Reg(255), .Reg(256), .Reg(0xffffffff), .Const(0x44), .Const(0x140), .Const(0x142), .Const(0x144),
+        .Const(0x148), .Const(0x14c), .Const(0x150), .Imm(0), .Imm(4), .Imm(16), .Imm(255), .Imm(256), .Imm(844), .Imm(845),
+        .Imm(846), .Imm(6655), .Imm(6656), .Imm(13504), .Imm(13520), .Imm(106480), .Imm(106496), .Imm(0xffffffff),
+    ]
+    for n in 0u32..40 { others.push(.Reg(n)) }
+    let s = shape(count)?
+    let g = lower(s)?
+    let tried: u64 = 0
+    for i in from..to {
+        let was = g[i]
+        for field in 0..4 {
+            for o in others {
+                if operand(was, field) == o { continue }
+                g[i] = with_operand(was, field, o)
+                assert !proved(g.view_of(), s)
+                tried += 1
+            }
+        }
+        g[i] = was
+    }
+    tried
+}
+
+// 4 fields × 66 values for each of 17 and 49 instructions, less the 258 already there, 17,166 in all. In parts for the VM's memory cap.
+test "panel graph operands, 2 panels" { assert change_operands(2, 0, 17)? == 4420 }
+test "panel graph operands, 8 panels, setup and loads" { assert change_operands(8, 0, 25)? == 6506 }
+test "panel graph operands, 8 panels, first sums" { assert change_operands(8, 25, 37)? == 3120 }
+test "panel graph operands, 8 panels, later sums" { assert change_operands(8, 37, 43)? == 1560 }
+test "panel graph operands, 8 panels, end" { assert change_operands(8, 43, 49)? == 1560 }
+
+test "panel graph left out" {
+    for count in [2u32, 8] {
+        let s = shape(count)?
+        let g = lower(s)?
+        assert emitted(g.view_of(), s)
+        for skip in 0..g.len() {
+            let shorter: Vec<Inst> = []
+            for i in 0..g.len() { if i != skip { shorter.push(g[i]) } }
+            assert !proved(shorter.view_of(), s)
+        }
+    }
+}
+
+priv fn inserted(g: [Inst], at: u64, extra: Inst) -> Vec<Inst> {
+    let out: Vec<Inst> = []
+    for i in 0..g.len() {
+        if i == at { out.push(extra) }
+        out.push(g[i])
+    }
+    if at == g.len() { out.push(extra) }
+    out
+}
+
+/// Move registers `from` to `from + size` to `to`, in instructions `first` to `last` only.
+priv fn renamed(g: [Inst], first: u64, last: u64, from: u32, size: u32, to: u32) -> Vec<Inst> {
+    let out: Vec<Inst> = []
+    for i in 0..g.len() {
+        let x = g[i]
+        for field in 0..4 {
+            if i < first || i >= last { continue }
+            if operand(x, field) is .Reg(n) && n >= from && n < from + size { x = with_operand(x, field, .Reg(to + n - from)) }
+        }
+        out.push(x)
+    }
+    out
+}
+
+// Each refusal sits beside a harmless change of the same kind that is accepted, so it cannot be refused for another reason.
+test "panel graph extra steps" {
+    let s = shape(8)?
+    let all = lower(s)?
+    let g = all.view_of()
+    assert g[5].op == .ExitPast && g[10].op == .Load4 && g[17].op == .AddressLow && g[47].op == .Store4 && g[48].op == .Exit
+
+    assert proved(inserted(g, 1, g[0]).view_of(), s)
+    assert !proved(inserted(g, 49, g[0]).view_of(), s) // after the exit
+    assert !proved(inserted(g, 49, g[48]).view_of(), s)
+    assert !proved(inserted(g, 48, g[47]).view_of(), s) // stores twice
+
+    // An unused load of panel 7, then of a ninth panel that does not exist.
+    assert proved(inserted(g, 17, Inst { op: .Load4, d: .Reg(40), a: .Reg(2), b: .Imm(7 * 13520) }).view_of(), s)
+    assert !proved(inserted(g, 17, Inst { op: .Load4, d: .Reg(40), a: .Reg(2), b: .Imm(8 * 13520) }).view_of(), s)
+
+    // The bound, one step later and then after the first load.
+    let late: Vec<Inst> = []
+    for i in 0..g.len() { if i != 5 { late.push(g[i]) } }
+    assert proved(inserted(late.view_of(), 6, g[5]).view_of(), s)
+    assert !proved(inserted(late.view_of(), 9, g[5]).view_of(), s)
+
+    // Panel 1 and the input pointer in other registers, aligned and not.
+    assert proved(renamed(g, 9, 23, 32, 4, 40).view_of(), s)
+    assert !proved(renamed(g, 9, 23, 32, 4, 41).view_of(), s)
+    assert proved(renamed(g, 6, 17, 2, 2, 42).view_of(), s)
+    assert !proved(renamed(g, 6, 17, 2, 2, 41).view_of(), s)
+}
+
+test "panel graph stack pointer at both exits" {
+    let s = shape(8)?
+    let all = lower(s)?
+    let g = all.view_of()
+    assert g[0].op == .LoadStack && g[4].op == .PastEnd && g[5].op == .ExitPast
+    // R1 is loaded last thing before the early exit, then right after it. Threads 845 to 1,023 take that exit.
+    let rest: Vec<Inst> = []
+    for i in 1..g.len() { rest.push(g[i]) }
+    assert proved(inserted(rest.view_of(), 4, g[0]).view_of(), s)
+    assert !proved(inserted(rest.view_of(), 5, g[0]).view_of(), s)
+    // R1 is overwritten, and restored before the early exit, then after it.
+    let lost = inserted(g, 1, Inst { op: .MovImm, d: .Reg(1), b: .Imm(16) })
+    assert lost[6].op == .ExitPast
+    assert proved(inserted(lost.view_of(), 6, g[0]).view_of(), s)
+    assert !proved(inserted(lost.view_of(), 7, g[0]).view_of(), s)
+}
+
+test "panel schedule" {
+    // Graphs the proof accepts, because they still compute the right sums, but that no control word was observed with.
+    let swapped: u64 = 0
+    for count in [2u32, 8] {
+        let s = shape(count)?
+        let g = lower(s)?
+        for i in 0..g.len() - 1 {
+            let other = g.clone()
+            other[i] = g[i + 1]
+            other[i + 1] = g[i]
+            assert !emitted(other.view_of(), s)
+            if proved(other.view_of(), s) { swapped += 1 }
+        }
+        for i in 0..g.len() {
+            let twice: Vec<Inst> = []
+            for j in 0..g.len() {
+                twice.push(g[j])
+                if j == i { twice.push(g[j]) }
+            }
+            assert !emitted(twice.view_of(), s)
+            if g[i].op == .Add {
+                let turned = g.clone()
+                turned[i] = Inst { a: g[i].b, b: g[i].a, ..g[i] }
+                assert proved(turned.view_of(), s) && !emitted(turned.view_of(), s)
+            }
+        }
+        assert !emitted([], s)
+    }
+    assert swapped == 49
+}
+
+test "panel field widths" {
+    let refused: Vec<Inst> = [
+        Inst { op: .Add, d: .Reg(256) },
+        Inst { op: .Add, a: .Reg(256) },
+        Inst { op: .Add, b: .Reg(256) },
+        Inst { op: .Index, c: .Reg(256) },
+        Inst { op: .Add, b: .Imm(1) },
+        Inst { op: .AddressLow, b: .Const(0x142) },
+        Inst { op: .AddressLow, b: .Const(0x10000) },
+        Inst { op: .Load4, b: .Imm(0x800000) },
+        Inst { op: .Index, b: .Imm(0x40000) },
+        Inst { op: .PastEnd, b: .Imm(0x40000) },
+        Inst { op: .Add, d: .Const(4) },
+        Inst { op: .Add, a: .Imm(4) },
+    ]
+    for i in refused {
+        let ok = true
+        let _ = pack(i) catch { Unsupported { .. } => { ok = false; 0u64 } }
+        assert !ok
+    }
+    // Words from oracle/q8_panels8, as cuobjdump prints them.
+    assert pack(Inst { op: .Index, d: .Reg(0), a: .Reg(0), b: .Imm(256), c: .Reg(3) })? == 0xa1080c00801c0001
+    assert pack(Inst { op: .PastEnd, a: .Reg(0), b: .Imm(845) })? == 0xb3601c01a69c001d
+    assert pack(Inst { op: .Load4, d: .Reg(12), a: .Reg(2), b: .Imm(0x171b0) })? == 0xc68000b8d81c0830
+    assert pack(Inst { op: .AddressHigh, d: .Reg(3), a: .Reg(0), b: .Const(0x14c), c: .Reg(36) })? == 0x92109000299c000e
+    assert pack(Inst { op: .Add, d: .Reg(12), a: .Reg(12), b: .Reg(8) })? == 0xe2c00000041c3032
+    assert pack(Inst { op: .Store4, d: .Reg(12), a: .Reg(2) })? == 0xe6800000001c0830
+}

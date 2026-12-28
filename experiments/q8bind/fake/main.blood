@@ -1,0 +1,26 @@
+namespace q8fake
+
+/// For ../faults.sh. `q8input COUNT` writes that complete reference input, and `q8input cuts` one line for each cut:
+/// COUNT FIRST SECOND and the digest of the whole result.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let count: u32 = match std.sys.Env.arg(0) ?? "" {
+            "cuts" => {
+                let text = ""
+                for cut in known() { text.push("${cut.count} ${cut.first} ${cut.second} ${whole_digests(cut.count).1}\n") }
+                return written(std.bytes.of_str(text).view_of())
+            }
+            "2" => 2
+            "8" => 8
+            _ => return 2
+        }
+        let data = whole(count)
+        if hex(data.view_of()) != whole_digests(count).0 { return 1 }
+        written(data.view_of())
+    }
+}
+
+priv fn written(data: [u8]) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(data) catch { std.sys.IoError { .. } => return 1 }
+    0
+}

@@ -1,0 +1,21 @@
+namespace q8compile
+
+// The one way from a typed panel sum to a Q8 image. gpuc makes the code for the launch that q8 has
+// in mind. q8 reads the words back, checks them for itself and puts them in a container. This package
+// uses nothing but the public names of both.
+
+/// What gpuc makes for a slice, for the one launch that q8 gives it.
+priv fn built(s: q8.Slice) -> gpuc.Built fails { q8.Unsupported } {
+    let at = q8.shape_of(s)?
+    let count = at.count.to_u64()
+    let fours = at.fours.to_u64()
+    let sum = gpuc.PanelSum { count, fours, guarded: at.guarded }
+    let launch = gpuc.Launch { blocks: q8.blocks(at).to_u64(), lanes: q8.BLOCK.to_u64(), extents: [count * fours, fours] }
+    gpuc.compile_panel_sum(sum, launch) catch { gpuc.Refused { .. } => fail q8.Unsupported {} }
+}
+
+/// The code section for a slice, control words and padding included.
+pub fn section(s: q8.Slice) -> Vec<u64> fails { q8.Unsupported } { built(s)?.section }
+
+/// The cubin for a slice. It fits the one launch that `q8.plan_slice` gives for it.
+pub fn image(s: q8.Slice) -> std.bytes.Bytes fails { q8.Unsupported } { q8.image_of_section(s, section(s)?.view_of())? }

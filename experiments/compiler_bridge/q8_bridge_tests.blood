@@ -1,0 +1,102 @@
+namespace q8
+
+// The panel sums from gpuc through the encoder, the meaning check, the schedule and the container
+// in experiments/q8. Nothing there changes.
+
+priv fn op_from(op: gpuc.Op) -> Option<Op> {
+    .Some(match op {
+        .StackTop => .LoadStack,
+        .BlockX => .BlockX,
+        .LaneX => .ThreadX,
+        .MovImm => .MovImm,
+        .MulAddImm => .Index,
+        .ScaleAddLow16 => .AddressLow,
+        .MulHighU32 => .AddressHigh,
+        .Load128 => .Load4,
+        .AddF32 => .Add,
+        .Store128 => .Store4,
+        .TestAtLeast => .PastEnd,
+        .ExitIf => .ExitPast,
+        .Exit => .Exit,
+        _ => return .None,
+    })
+}
+
+priv fn operand_from(f: gpuc.Field) -> Operand {
+    match f {
+        .Absent => .Absent,
+        .Reg(r) => .Reg(r.to_u32()),
+        .Bank(offset) => .Const(offset.to_u32()),
+        .Imm(x) => .Imm(x.to_u32()),
+    }
+}
+
+priv fn inst_from(x: gpuc.Slot) -> Option<Inst> {
+    .Some(Inst { op: op_from(x.op)?, d: operand_from(x.d), a: operand_from(x.a), b: operand_from(x.b), c: operand_from(x.c) })
+}
+
+priv fn graph_from(slots: Vec<gpuc.Slot>) -> Vec<Inst> {
+    let g: Vec<Inst> = []
+    for x in slots { if inst_from(x) is .Some(i) { g.push(i) } }
+    g
+}
+
+test "bridge q8 cubins" {
+    // The SHA-256 of NVIDIA's cubins, from reference.sha256 in experiments/q8/oracle and
+    // experiments/q8/slices/reference.
+    let cubins: Vec<(str, u64, u64, str)> = [
+        ("q8_panels2", 2, 6656, "346102cbdfa0395bea8624161a55f618962b16ef838b77eff0a8f83c09ae02df"),
+        ("q8_slice2_3251", 2, 3251, "642d65f4697e6ad330b632c39077ebfbc29bc4f76c1173b7d624d993c9849a1e"),
+        ("q8_slice2_3328", 2, 3328, "36d2555735055df1f2cd980344b1d33a1264673a88e68a38e6fd1c5a730f3bbd"),
+        ("q8_slice2_3405", 2, 3405, "b315a09137c34573e256cbf74b30657b755e13034db63e07ca07c6ed15966283"),
+        ("q8_panels8", 8, 845, "bc1219805938f5150750eda8903dc92c2aa359e937e4382d7ec9133f08a34266"),
+        ("q8_slice8_333", 8, 333, "689c511664c9da2ef6b00cc7a8938b5d1e93fbb4e93e475d1bc9f8a0e1cdc34d"),
+        ("q8_slice8_422", 8, 422, "0f8a8fed36adf90090ca4067d8243ed1e21eeef652dd814f52f4fa04ea3dd3d9"),
+        ("q8_slice8_423", 8, 423, "53330b05b03b2337537bab4ffc74ea532df34567c390b01187d38a279079303e"),
+        ("q8_slice8_512", 8, 512, "9e9424a626da3248b89b7a83c6789d886e7040a8098b84561002a651eb7ea0b1"),
+    ]
+    for (name, count, fours, want) in cubins {
+        let built = gpuc.compile(gpuc.panel_sum(count, fours, fours != 6656))?
+        // Their hand written program for this shape, instruction by instruction, and what they find in ours.
+        let s = Shape { count: count.to_u32(), fours: fours.to_u32(), guarded: fours != 6656 }
+        assert graph_from(built.slots) == lower(s)? && prove(graph_from(built.slots).view_of(), s)?.to_u64() == built.registers
+        // A container filled only from what our compiler reports.
+        let bytes = std.bytes.Bytes.new()
+        for w in built.section { bytes.push_u64_le(w) }
+        let image = link(name, Code { bytes, registers: built.registers.to_u32(), block_reads: [at.to_u32() for at in built.block_reads], exits: [at.to_u32() for at in built.exits] })
+        assert std.enc.hex_32(std.crypto.sha256(image.view_of())) == want
+    }
+}
+
+test "bridge q8 drafts" {
+    // Their check follows every register by meaning and was written separately. It accepts our own
+    // order and registers. Their schedule does not.
+    for (count, least) in [(2u32, 12u64), (8, 36)] {
+        let s = shape(count)?
+        for n in least..least + 6 {
+            let g = graph_from(gpuc.draft(gpuc.panel_sum(count.to_u64(), s.fours.to_u64(), s.guarded), n)?)
+            assert g.len() == (if count == 2 { 17 } else { 49 })
+            assert prove(g.view_of(), s)?.to_u64() <= n
+            assert (try { assemble(g.view_of(), s)?.registers }) is .Err(_)
+        }
+    }
+}
+
+test "bridge q8 words" {
+    // Every register in every field. What gpuc encodes, they encode to the same word.
+    let compared: u64 = 0
+    for x in gpuc.compile(gpuc.panel_sum(2, 3405, true))?.slots {
+        for r in 0..256 {
+            for at in 0..4 {
+                let y = x
+                if at == 0 { y.d = .Reg(r) } else if at == 1 { y.a = .Reg(r) } else if at == 2 { y.b = .Reg(r) } else { y.c = .Reg(r) }
+                let ours = gpuc.encode(y) catch { gpuc.Refused { .. } => continue }
+                let .Some(i) = inst_from(y) else { continue }
+                assert pack(i)? == ours
+                compared += 1
+            }
+        }
+    }
+    // 255 numbers per plain register, 127 per address pair and 63 per four.
+    assert compared == 30 * 255 + 3 * 127 + 3 * 63
+}

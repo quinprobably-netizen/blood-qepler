@@ -1,0 +1,22 @@
+namespace launch
+
+priv extern service Recorder {
+    fn submit(n: u32, q: u64, scale: f32, x: u64, out: u64) -> i32 = "submit_pointwise"
+}
+
+test "native argument recorder" {
+    let d = Device { session: 7, major: 3, minor: 7, limit: 1024 }
+    let a = Buffers {
+        q: Span { base: 0x100000018, bytes: 33, session: 7 }
+        scale: -0.125
+        x: Span { base: 0x200000080, bytes: 132, session: 7 }
+        out: Span { base: 0x300000084, bytes: 132, session: 7 }
+    }
+    let p = plan(d, a, 33) catch { InvalidLaunch { .. } => { assert false; return } }
+    provide { Recorder } {
+        assert Recorder.submit(p.block[0], p.args.q, p.args.scale, p.args.x, p.args.out) == 0
+        assert Recorder.submit(p.block[0], p.args.q, p.args.scale, p.args.out, p.args.x) == 3
+        assert Recorder.submit(32, p.args.q, p.args.scale, p.args.x, p.args.out) == 1
+        assert Recorder.submit(33, p.args.q, 1.0, p.args.x, p.args.out) == 2
+    }
+}

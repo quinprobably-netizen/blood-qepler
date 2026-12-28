@@ -1,0 +1,142 @@
+namespace globals
+
+const LOW_AT: u64 = 0x18
+const HIGH_AT: u64 = 0x38
+
+/// The code of global.cubin, control words included, copied from global.sass.
+const REFERENCE: [u64; 16] = [
+    0x08b010a010a010c0, 0x64c03c00089c0006, 0x86400000109c0002, 0x74000000001fc00e,
+    0x20000000019c0000, 0x74000000021fc016, 0xa0040c00021c0009, 0x74000000001fc00e,
+    0x0800bc10fcb010a0, 0xa2100c00021c000d, 0xc4800000001c0808, 0x60c40800281c0012,
+    0x92101400289c0016, 0xe4800000001c1008, 0x18000000001c003c, 0x12007ffffc1c003c,
+]
+
+priv fn low() -> Relocation { Relocation { place: LOW_AT, kind: .Low32, symbol: "table", addend: 0 } }
+priv fn high() -> Relocation { Relocation { place: HIGH_AT, kind: .High32, symbol: "table", addend: 0 } }
+
+/// What the whole container says about these records in the reference code. Nothing means it wrote an image.
+priv fn refusal_in(code: std.bytes.Bytes, records: Vec<Relocation>) -> Option<Reason> {
+    let array = Array { name: "table", words: [1, 2, 3, 4] }
+    let _ = container("global", array, Text { code: code.clone(), exit: 0x70, relocations: records.clone() }) catch {
+        Refused { reason } => return .Some(reason),
+    }
+    .None
+}
+
+priv fn refusal(records: Vec<Relocation>) -> Option<Reason> {
+    let code = std.bytes.Bytes.new()
+    for w in REFERENCE { code.push_u64_le(w) }
+    refusal_in(code, records)
+}
+
+test "relocation records of the reference" {
+    let t = assemble(lower(4), "table")?
+    assert t.code.len() == 128 && t.exit == 0x70
+    for i in 0..16 { assert std.bytes.load_u64_le(t.code.view_of(), 8 * i) == REFERENCE[i] }
+    assert t.relocations.len() == 2
+    assert t.relocations[0].place == LOW_AT && t.relocations[0].kind == .Low32
+    assert t.relocations[1].place == HIGH_AT && t.relocations[1].kind == .High32
+    let b = std.bytes.Bytes.new()
+    push_relocations(mut b, t.relocations.view_of(), 3)
+    let want: [u64; 4] = [0x38, 0x30000000e, 0x18, 0x30000000d]
+    assert b.len() == 32
+    for i in 0..4 { assert std.bytes.load_u64_le(b.view_of(), 8 * i) == want[i] }
+    assert refusal([low(), high()]) == .None
+}
+
+test "relocation refuses another kind" {
+    // The numbers of the two halves have to be asked for by name. 0x4b is the first entry of ptxas' own table.
+    for n in [0u32, 1, 0xc, 0xd, 0xe, 0xf, 0x4b] {
+        assert refusal([Relocation { kind: .Other(n), ..low() }, high()]) == .Some(.Kind)
+    }
+}
+
+test "relocation refuses an undefined symbol" {
+    // The kernel is defined, but it is no data.
+    for name in ["other", "tabl", "table1", "Table", "", "global", ".nv.global.init"] {
+        assert refusal([Relocation { symbol: name.clone(), ..low() }, Relocation { symbol: name.clone(), ..high() }]) == .Some(.Symbol)
+        assert refusal([low(), Relocation { symbol: name.clone(), ..high() }]) == .Some(.Symbol)
+    }
+}
+
+test "relocation refuses an addend before the array" {
+    for addend in [-1i64, -4, -16, std.i64.MIN] {
+        assert refusal([Relocation { addend, ..low() }, Relocation { addend, ..high() }]) == .Some(.AddendOutside)
+    }
+}
+
+test "relocation refuses an addend past the array" {
+    for addend in [16i64, 17, 20, 0x100000000, std.i64.MAX] {
+        assert refusal([Relocation { addend, ..low() }, Relocation { addend, ..high() }]) == .Some(.AddendOutside)
+    }
+}
+
+test "relocation refuses an addend inside the array" {
+    for addend in [1i64, 4, 12, 15] {
+        assert refusal([Relocation { addend, ..low() }, Relocation { addend, ..high() }]) == .Some(.AddendUnproven)
+    }
+}
+
+test "relocation refuses other instructions" {
+    // Every word but the three MOV32I, control words included.
+    for i in 0..16 {
+        if i == 3 || i == 5 || i == 7 { continue }
+        assert refusal([Relocation { place: 8 * i, ..low() }, high()]) == .Some(.Place)
+    }
+}
+
+test "relocation refuses a place between instructions" {
+    assert refusal([Relocation { place: LOW_AT + 4, ..low() }, high()]) == .Some(.Place)
+    // Here the eight bytes at 12 do read as a MOV32I.
+    let code = std.bytes.Bytes.new()
+    code.push_u64_le(REFERENCE[0])
+    code.push_u32_le(0)
+    code.push_u64_le(MOV32I)
+    code.push_u32_le(0)
+    for i in 3..16 { code.push_u64_le(REFERENCE[i]) }
+    assert refusal_in(code, [Relocation { place: 12, ..low() }, high()]) == .Some(.Place)
+}
+
+test "relocation refuses a control word that reads as MOV32I" {
+    // At offset 0 and at 64, with an empty immediate. Only the place is wrong.
+    for at in [0u64, 64] {
+        let code = std.bytes.Bytes.new()
+        for i in 0..16 { code.push_u64_le(if 8 * i == at { MOV32I | 3 << 2 } else { REFERENCE[i] }) }
+        assert refusal_in(code, [low(), high()]) == .None
+        assert refusal_in(code, [Relocation { place: at, ..low() }, high()]) == .Some(.Place)
+    }
+}
+
+test "relocation refuses a place past the code" {
+    for place in [128u64, 136, 0x100000018, 0xfffffffffffffff8] {
+        assert refusal([Relocation { place, ..low() }, high()]) == .Some(.Place)
+    }
+}
+
+test "relocation refuses an occupied immediate" {
+    // MOV32I R5, 0x4 is the stride of the array.
+    assert refusal([Relocation { place: 0x28, ..low() }, high()]) == .Some(.Occupied)
+}
+
+test "relocation refuses two records on one place" {
+    assert refusal([low(), Relocation { place: LOW_AT, ..high() }]) == .Some(.Shared)
+    assert refusal([Relocation { place: HIGH_AT, ..low() }, high()]) == .Some(.Shared)
+}
+
+test "relocation refuses a high half without its low half" {
+    assert refusal([high()]) == .Some(.Unpaired)
+    assert refusal([]) == .Some(.Unpaired)
+}
+
+test "relocation refuses a low half without its high half" {
+    assert refusal([low()]) == .Some(.Unpaired)
+}
+
+test "relocation refuses a third half" {
+    // Three empty MOV32I, so only the count is wrong.
+    let code = std.bytes.Bytes.new()
+    for i in 0..16 { code.push_u64_le(if i == 5 { MOV32I | 5 << 2 } else { REFERENCE[i] }) }
+    assert refusal_in(code, [low(), high()]) == .None
+    assert refusal_in(code, [low(), Relocation { place: 0x28, ..low() }, high()]) == .Some(.Unpaired)
+    assert refusal_in(code, [low(), Relocation { place: 0x28, ..high() }, high()]) == .Some(.Unpaired)
+}

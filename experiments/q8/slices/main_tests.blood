@@ -1,0 +1,16 @@
+namespace q8.slices
+
+test "slice command" {
+    let bad: Vec<Vec<str>> = [[], ["q8_slice8_512", "q8_slice8_333"], ["emit", "q8_slice8_512"], ["q8_slice8_512", ""]]
+    for one in [
+        "", "q8_slice", "q8_slice8", "q8_slice8_", "q8_slice8_511", "q8_slice8_845", "q8_slice2_512", "q8_slice2_6656", "q8_panels2",
+        "q8_panels8", "Q8_SLICE8_512", "q8_slice8_512 ", "8_512", "--help",
+    ] { bad.push([one.clone()]) }
+    let good = ["q8_slice2_3251", "q8_slice2_3328", "q8_slice2_3405", "q8_slice8_333", "q8_slice8_422", "q8_slice8_423", "q8_slice8_512"]
+    // Every write fails here and gives 1, so 2 means nothing tried to write.
+    provide { std.sys.Stdio.Full } {
+        for args in bad { assert emit(args.view_of()) == 2 }
+        for one in good { assert emit([one.clone()]) == 1 }
+    }
+    provide { std.sys.Stdio.Null } { for one in good { assert emit([one.clone()]) == 0 } }
+}

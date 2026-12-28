@@ -1,0 +1,8 @@
+Package {
+    name: "q8compile"
+    entry: "q8compile.main"
+    deps: [
+        Dep { name: "gpuc", source: .Path { path: "../compiler" }, caps: [] }
+        Dep { name: "q8", source: .Path { path: "../q8" }, caps: [] }
+    ]
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "pairq8"
+    entry: "pairq8.main"
+    ffi: Ffi {
+        symbols: ["pairq8_*"]
+        linux: Link { c_sources: ["clock.c", "lookout.c"] }
+    }
+    // Only for the list of cuts. Nothing here may depend on q8bind or the binding: those would link a driver library.
+    deps: [Dep { name: "q8", source: .Path { path: "../../q8" } }]
+}

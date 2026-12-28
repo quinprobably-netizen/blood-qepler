@@ -1,0 +1,49 @@
+namespace launch
+
+/// The fake library exports this and NVIDIA's driver does not, so this program doesn't start with it by
+/// accident. The lock stops accidents, not somebody who means to.
+priv extern service Lock {
+    fn fake() -> i32 = "k80_fake_driver"
+}
+
+/// `seam IMAGE ENTRY` runs one 33-lane request through the session, the native layer and the fake
+/// library. With a third argument, `again`, it then runs a second one over a new layer. The digest is
+/// taken from the image itself, so this does not test the manifest check.
+pub fn main() -> u8 {
+    provide { std.sys.Host, cuda.Api, Lock, Driver.Native } {
+        if Lock.fake() != 1 { return 4 }
+        let args = std.os.args()
+        if args.len() != 2 && !(args.len() == 3 && args[2] == "again") { return 2 }
+        let image = std.sys.Fs.read(args[0]) catch { std.sys.IoError { .. } => return 2 }
+        let status = request(image, args[1])
+        if args.len() == 3 {
+            provide { Driver.Native } { status = request(image, args[1]) }
+        }
+        status
+    }
+}
+
+priv fn request(image: Vec<u8>, entry: str) -> u8 needs { Driver, std.sys.Stdio } {
+    let case = Case {
+        ordinal: 1
+        manifest: Manifest { entry: entry.clone(), bytes: image.len(), sha256: std.crypto.sha256(image) }
+        image: image.clone()
+        q: [((0xfd + 37 * i) % 256).to_u8() for i in 0..33]
+        scale: 0.5
+        x: [2.0 - 0.25 * (i % 32).to_f32() for i in 0..33]
+    }
+    let ys = run(case) catch {
+        Fault { first, cleanup, quarantined } => {
+            std.sys.Stdio.eprintln("$first cleanup=${cleanup.len()} quarantined=$quarantined")
+            for trouble in cleanup { std.sys.Stdio.eprintln("$trouble") }
+            return 3
+        }
+    }
+    let text = std.bytes.Bytes.new()
+    for y in ys {
+        text.push_u64(y.to_bits().to_u64())
+        text.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(text.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}

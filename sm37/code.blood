@@ -1,0 +1,214 @@
+namespace sm37
+
+// GK210 only. Fixed register assignment and issue schedule for this dependency
+// graph. Changing the graph requires new scheduling work.
+
+/// Instruction forms seen in the reference. Shift amounts, carry flags and the
+/// thread index selector belong to the form.
+@derive(Copy, Eq)
+priv enum Op {
+    LoadStack
+    ThreadX
+    MovImm
+    AddLow
+    AddHigh
+    ScaleAddLow
+    MulAddHigh
+    LoadS8
+    LoadU8
+    LoadF32
+    ConvertS16
+    ConvertU16
+    MulConst
+    Mul
+    Add
+    Store
+}
+
+/// Const is a byte offset in bank 0.
+@derive(Copy, Eq)
+priv enum Operand { Absent, Reg(u64), Const(u64), Imm(u64) }
+
+/// `d` is the destination, or the stored value. `a`, `b` and `c` are the fields at bits 10, 23 and 42.
+@derive(Copy, Eq)
+priv struct Inst { op: Op, d: Operand, a: Operand = .Absent, b: Operand = .Absent, c: Operand = .Absent }
+
+/// Every bit that is not an operand.
+priv fn base(op: Op) -> u64 {
+    match op {
+        .LoadStack => 0x64c03c00001c0002,
+        .ThreadX => 0x86400000109c0002,
+        .MovImm => 0x74000000001fc002,
+        .AddLow => 0x60840000001c0002,      // IADD.CC
+        .AddHigh => 0x60804000001c0002,     // IADD.X
+        .ScaleAddLow => 0x60c40800001c0002, // ISCADD.CC, shift 2
+        .MulAddHigh => 0x92100000001c0002,  // IMAD.U32.U32.HI.X, d = high(a × c) + b + carry
+        .LoadS8 => 0xc1800000001c0000,
+        .LoadU8 => 0xc0800000001c0000,
+        .LoadF32 => 0xc4800000001c0000,
+        .ConvertS16 => 0xe5c00000001c9802,
+        .ConvertU16 => 0xe5c00000001c1802,
+        .MulConst => 0x63400000001c0002,
+        .Mul => 0xe3400000001c0002,
+        .Add => 0xe2c00000001c0002,
+        .Store => 0xe4800000001c0000,
+    }
+}
+
+priv fn lower(p: Program) -> Vec<Inst> fails { Unsupported } {
+    let v = variant(p)?
+    [
+        Inst { op: .LoadStack, d: .Reg(1), b: .Const(0x44) },
+        Inst { op: .ThreadX, d: .Reg(7) },
+        Inst { op: .MovImm, d: .Reg(8), b: .Imm(4) }, // float stride
+        Inst { op: .AddLow, d: .Reg(2), a: .Reg(7), b: .Const(0x140) },
+        Inst { op: .AddHigh, d: .Reg(3), a: .Reg(255), b: .Const(0x144) },
+        Inst { op: .ScaleAddLow, d: .Reg(4), a: .Reg(7), b: .Const(0x150) },
+        Inst { op: v.load, d: .Reg(2), a: .Reg(2) },
+        Inst { op: .MulAddHigh, d: .Reg(5), a: .Reg(7), b: .Const(0x154), c: .Reg(8) },
+        Inst { op: .LoadF32, d: .Reg(4), a: .Reg(4) },
+        Inst { op: .ScaleAddLow, d: .Reg(6), a: .Reg(7), b: .Const(0x158) },
+        Inst { op: .MulAddHigh, d: .Reg(7), a: .Reg(7), b: .Const(0x15c), c: .Reg(8) },
+        Inst { op: v.convert, d: .Reg(0), b: .Reg(2) },
+        Inst { op: .MulConst, d: .Reg(0), a: .Reg(0), b: .Const(0x148) },
+        Inst { op: v.last, d: .Reg(0), a: .Reg(0), b: .Reg(4) },
+        Inst { op: .Store, d: .Reg(0), a: .Reg(6) },
+    ]
+}
+
+/// What one operand position may hold.
+@derive(Copy, Eq)
+priv enum Role {
+    Absent
+    /// R0 to R8, the nine registers declared in the metadata.
+    General
+    /// RZ and nothing else.
+    Zero
+    Literal(u64)
+    /// Either of two bank 0 offsets.
+    Slot(u64, u64)
+}
+
+priv struct Form { d: Role, a: Role = .Absent, b: Role = .Absent, c: Role = .Absent }
+
+priv fn form(op: Op) -> Form {
+    match op {
+        .LoadStack => Form { d: .General, b: .Slot(0x44, 0x44) },
+        .ThreadX => Form { d: .General },
+        .MovImm => Form { d: .General, b: .Literal(4) },
+        .AddLow => Form { d: .General, a: .General, b: .Slot(0x140, 0x140) },
+        .AddHigh => Form { d: .General, a: .Zero, b: .Slot(0x144, 0x144) },
+        .ScaleAddLow => Form { d: .General, a: .General, b: .Slot(0x150, 0x158) },
+        .MulAddHigh => Form { d: .General, a: .General, b: .Slot(0x154, 0x15c), c: .General },
+        .LoadS8 | .LoadU8 | .LoadF32 | .Store => Form { d: .General, a: .General },
+        .ConvertS16 | .ConvertU16 => Form { d: .General, b: .General },
+        .MulConst => Form { d: .General, a: .General, b: .Slot(0x148, 0x148) },
+        .Mul | .Add => Form { d: .General, a: .General, b: .General },
+    }
+}
+
+priv fn fits(o: Operand, role: Role) -> bool {
+    match role {
+        .Absent => o == .Absent,
+        .General => match o { .Reg(n) => n <= 8, _ => false },
+        .Zero => o == Operand.Reg(255),
+        .Literal(v) => o == Operand.Imm(v),
+        .Slot(x, y) => o == Operand.Const(x) || o == Operand.Const(y),
+    }
+}
+
+priv fn check_roles(i: Inst) fails { Unsupported } {
+    let f = form(i.op)
+    if !fits(i.d, f.d) || !fits(i.a, f.a) || !fits(i.b, f.b) || !fits(i.c, f.c) { fail Unsupported {} }
+}
+
+/// An eight-bit register field. An absent operand leaves the form's own bits alone.
+priv fn reg_bits(o: Operand) -> u64 fails { Unsupported } {
+    match o {
+        .Absent => 0,
+        .Reg(n) if n <= 255 => n,
+        _ => fail Unsupported {},
+    }
+}
+
+/// The field at bit 23 also takes a 14-bit constant word index or a 32-bit immediate.
+priv fn wide_bits(o: Operand) -> u64 fails { Unsupported } {
+    match o {
+        .Const(offset) if offset % 4 == 0 && offset / 4 <= 0x3fff => offset / 4,
+        .Imm(v) if v <= 0xffffffff => v,
+        .Const(_) | .Imm(_) => fail Unsupported {},
+        _ => reg_bits(o)?,
+    }
+}
+
+/// Encode one instruction. Refuses any value wider than its field, so no operand can
+/// set a neighboring bit. `check_roles` decides whether the value makes sense.
+priv fn pack(i: Inst) -> u64 fails { Unsupported } {
+    base(i.op) | (reg_bits(i.d)? << 2) | (reg_bits(i.a)? << 10) | (wide_bits(i.b)? << 23) | (reg_bits(i.c)? << 42)
+}
+
+/// No operand in this position.
+const NONE: u64 = 0xffff
+
+/// The d, a, b and c values of every slot when the control words were observed. The delays
+/// are only known to be long enough for these dependencies. Kept apart from `lower` on
+/// purpose, so an edit there cannot reuse the schedule unnoticed.
+const ISSUED: [[u64; 4]; 15] = [
+    [1, NONE, 0x44, NONE],
+    [7, NONE, NONE, NONE],
+    [8, NONE, 4, NONE],
+    [2, 7, 0x140, NONE],
+    [3, 255, 0x144, NONE],
+    [4, 7, 0x150, NONE],
+    [2, 2, NONE, NONE],
+    [5, 7, 0x154, 8],
+    [4, 4, NONE, NONE],
+    [6, 7, 0x158, NONE],
+    [7, 7, 0x15c, 8],
+    [0, NONE, 2, NONE],
+    [0, 0, 0x148, NONE],
+    [0, 0, 4, NONE],
+    [0, 6, NONE, NONE],
+]
+
+priv fn value(o: Operand) -> u64 {
+    match o {
+        .Absent => NONE,
+        .Reg(n) => n,
+        .Const(offset) => offset,
+        .Imm(v) => v,
+    }
+}
+
+/// Accept only the observed operation order and operands for this program.
+priv fn check_schedule(g: [Inst], p: Program) fails { Unsupported } {
+    let v = variant(p)?
+    let order: [Op; 15] = [
+        .LoadStack, .ThreadX, .MovImm, .AddLow, .AddHigh, .ScaleAddLow, v.load,
+        .MulAddHigh, .LoadF32, .ScaleAddLow, .MulAddHigh, v.convert, .MulConst, v.last, .Store,
+    ]
+    if g.len() != 15 { fail Unsupported {} }
+    for i in 0..15 {
+        let x = g[i]
+        let at = ISSUED[i]
+        if x.op != order[i] || value(x.d) != at[0] || value(x.a) != at[1] || value(x.b) != at[2] || value(x.c) != at[3] {
+            fail Unsupported {}
+        }
+    }
+}
+
+/// Check a whole graph, then emit its code section.
+priv fn assemble(g: [Inst], p: Program) -> std.bytes.Bytes fails { Unsupported } {
+    for i in g { check_roles(i)? }
+    check_schedule(g, p)?
+    let control: [u64; 3] = [0x08b010a0b0a010c0, 0x08a0b0a0fcb010a0, 0x080000000000bc10]
+    let code = std.bytes.Bytes.new()
+    for i in 0..g.len() {
+        if i % 7 == 0 { code.push_u64_le(control[i / 7]) }
+        code.push_u64_le(pack(g[i])?)
+    }
+    code.push_u64_le(0x18000000001c003c) // EXIT
+    code.push_u64_le(0x12007ffffc1c003c) // branch to self
+    for _ in 0..4 { code.push_u64_le(0x85800000001c3c02) }
+    code
+}

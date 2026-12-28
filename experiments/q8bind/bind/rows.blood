@@ -1,0 +1,35 @@
+namespace q8bind
+
+priv const NO_IMAGE: str = "no image for this slice"
+
+/// The entry of a slice's image. Everything below is only asked about slices that have one.
+priv fn entry_of(slice: q8.Slice) -> str fails { Trouble } {
+    q8.slice_symbol(slice) catch { q8.Unsupported { .. } => fail refused(.Check, NO_IMAGE) }
+}
+
+/// Bytes of the whole reduction that a slice belongs to.
+priv fn whole_bytes(slice: q8.Slice) -> u64 fails { Trouble } {
+    let _ = entry_of(slice)?
+    let full = q8.shape(slice.count) catch { q8.Unsupported { .. } => fail refused(.Check, NO_IMAGE) }
+    slice.count.to_u64() * 16 * full.fours.to_u64()
+}
+
+/// A slice's own rows out of `whole`, closed up: panel k starts at k × 16 × the slice's vectors, as its image reads
+/// them. Taking them here means that neither a contiguous part of the buffer nor the other half can be passed off.
+priv fn rows_of(slice: q8.Slice, whole: [u8]) -> Vec<u8> fails { Trouble } {
+    if whole.len() != whole_bytes(slice)? { fail refused(.Check, "expected all panels of the whole reduction") }
+    let step = whole.len() / slice.count.to_u64()
+    let from = 16 * slice.from.to_u64()
+    let width = out_bytes(slice)
+    let rows = std.bytes.Bytes.with_capacity(slice.count.to_u64() * width)
+    for k in 0..slice.count.to_u64() { rows.push_bytes(whole[k * step + from..k * step + from + width]) }
+    std.bytes.Bytes.into_vec(move rows)
+}
+
+/// Bytes of one panel, and of the result.
+priv fn out_bytes(slice: q8.Slice) -> u64 { 16 * slice.fours.to_u64() }
+
+/// Whether the slice is half of a cut. The other half is then somebody else's.
+priv fn is_half(slice: q8.Slice) -> bool fails { Trouble } {
+    slice.count.to_u64() * out_bytes(slice) != whole_bytes(slice)?
+}

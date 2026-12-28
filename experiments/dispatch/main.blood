@@ -1,0 +1,81 @@
+namespace dispatch
+
+// Write one part of a pointwise launch to stdout, or read one back from stdin.
+//   dispatch descriptor|bank|methods|fields KERNEL LANES
+//   dispatch read descriptor|methods
+// KERNEL is dequant, offset, unsigned_weight or unsigned_offset. LANES is 1 to 1024.
+// Exit status 0 on success, 1 if stdin or stdout fails, 2 with nothing on stdout for a refusal.
+// No files, driver calls or device discovery.
+pub fn main() -> u8 {
+    provide { std.sys.Host } { emit(std.os.args().view_of()) }
+}
+
+priv fn emit(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let bytes = try { if args.len() == 2 && args[0] == "read" { report(args[1])? } else { part(args)? } } catch {
+        std.sys.IoError { .. } => return 1,
+        e => {
+            std.sys.Stdio.eprintln("refused: ${reason(e)}")
+            return 2
+        }
+    }
+    std.sys.Stdio.write_out(bytes.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn reason(e: Refused) -> str {
+    match e {
+        .Unclaimed(bit) => "bit $bit is set, and no field we write covers it",
+        .Differs(bit) => "bit $bit is not what we would write",
+        _ => "$e",
+    }
+}
+
+priv fn part(args: [str]) -> std.bytes.Bytes fails { Refused } {
+    if args.len() != 3 { fail .Unsupported }
+    let lanes = std.num.parse_u64(args[2]) ?? 0
+    // One spelling per number.
+    if "$lanes" != args[2] { fail .Unsupported }
+    let d = dispatch(fixture(args[1], lanes)?)?
+    match args[0] {
+        "descriptor" => d.descriptor,
+        "bank" => d.bank,
+        "methods" => d.methods,
+        "fields" => table(d.rows.view_of()),
+        _ => fail .Unsupported,
+    }
+}
+
+/// What the bytes on stdin say, if they are exactly what this package would have written.
+priv fn report(kind: str) -> std.bytes.Bytes needs { std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    if kind != "descriptor" && kind != "methods" { fail .Unsupported }
+    let given = std.bytes.Bytes.new()
+    // Stop at the first byte too many, even if the other end stays open.
+    let whole: u64 = if kind == "methods" { 24 } else { 256 }
+    while given.len() <= whole && std.sys.Stdio.read_in(mut given)? > 0 {}
+    let b = std.bytes.Bytes.new()
+    if kind == "methods" {
+        b.push_str("descriptor 0x")
+        b.push_hex(read_words(given.view_of())?, 1, .Lower)
+    } else {
+        let r = read(given.view_of())?
+        b.push_str("lanes ${r.lanes}\nentry 0x")
+        b.push_hex(r.entry, 1, .Lower)
+        b.push_str("\nbank 0x")
+        b.push_hex(r.bank, 1, .Lower)
+    }
+    b.push_byte('\n')
+    b
+}
+
+/// One line per field. `mesa` marks the values that are only assumed.
+priv fn table(rows: [Row]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("bits\tfield\tvalue\tvalue_from\n")
+    for r in rows {
+        let from = match r.from { .Image => "image", .Request => "request", .Mesa => "mesa" }
+        b.push_str("${r.low + r.width - 1}:${r.low}\t${r.name}\t0x")
+        b.push_hex(r.value, 1, .Lower)
+        b.push_str("\t$from\n")
+    }
+    b
+}

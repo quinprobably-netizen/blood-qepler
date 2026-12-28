@@ -1,0 +1,142 @@
+namespace dispatch
+
+// One launch of a pointwise kernel from sm37/. The four of them need the same resources, so only
+// the entry offset tells their descriptors apart. The numbers come from the reference listings in
+// evidence/sm37, which reference/layout.py reads again.
+
+const REGISTERS: u64 = 9
+const CODE_BYTES: u64 = 192
+/// Mesa's alignment for a code segment (nvc0_screen.c:946-947).
+const SEGMENT: u64 = 0x20000
+/// Where the arguments start in c[0]. The kernel also loads c[0][0x44], its stack pointer, and never uses it.
+const ARGUMENTS: u64 = 0x140
+/// The kernel's own bank ends at 0x160. The field holds a number of bytes, as Mesa writes it for this
+/// layout. Rounding up to 256 only helps if the card ignores the low bits of that number. If it counted
+/// in 16s instead, 512 would stand for 8 KB, far past the end of this bank.
+const BANK_BYTES: u64 = 512
+
+pub struct Request {
+    /// Threads in the only block.
+    pub lanes: u64
+    /// Finite, as in runtime/launch.blood.
+    pub scale: f32
+    pub q: Span
+    pub x: Span
+    pub out: Span
+    /// The mapped code segment. The card has to know its base already.
+    pub code: Span
+    /// First instruction, in bytes from the start of `code`.
+    pub entry: u64
+    pub bank: Span
+    pub descriptor: Span
+}
+
+/// Bytes for memory at `descriptor` and `bank`, and the words that would launch them.
+pub struct Dispatch {
+    pub rows: Vec<Row>
+    pub descriptor: std.bytes.Bytes
+    pub bank: std.bytes.Bytes
+    pub methods: std.bytes.Bytes
+}
+
+/// What a descriptor of this family says.
+@derive(Copy, Eq)
+pub struct Reading {
+    pub lanes: u64
+    pub entry: u64
+    pub bank: u64
+}
+
+/// Check one launch and write its bytes. The addresses are only compared and copied, never used.
+/// Checked in this order: lanes, scale, each range as listed in `Request`, overlap, and the entry.
+pub fn dispatch(r: Request) -> Dispatch fails { Refused } {
+    check_lanes(r.lanes)?
+    if !r.scale.is_finite() { fail .NotFinite }
+    check_span(r.q, r.lanes, 1)?
+    check_span(r.x, 4 * r.lanes, 4)?
+    check_span(r.out, 4 * r.lanes, 4)?
+    check_span(r.code, CODE_BYTES + CODE_TAIL, SEGMENT)?
+    check_span(r.bank, BANK_BYTES, 256)?
+    check_span(r.descriptor, 256, 256)?
+    check_apart([r.q, r.x, r.out, r.code, r.bank, r.descriptor])?
+    if r.entry > r.code.bytes - CODE_BYTES - CODE_TAIL { fail .OutOfRange }
+
+    let rows = describe(launch(Reading { lanes: r.lanes, entry: r.entry, bank: r.bank.base }))?
+    let bank = std.bytes.Bytes.zeroed(BANK_BYTES)
+    bank.put_u64_le(ARGUMENTS, r.q.base)
+    bank.put_u32_le(ARGUMENTS + 8, r.scale.to_bits())
+    bank.put_u64_le(ARGUMENTS + 16, r.x.base)
+    bank.put_u64_le(ARGUMENTS + 24, r.out.base)
+    let descriptor = little(pack(rows.view_of())?.view_of())
+    let methods = little(launch_words(r.descriptor.base)?.view_of())
+    Dispatch { rows, descriptor, bank, methods }
+}
+
+/// Read a descriptor back. Accepts exactly the bytes that `dispatch` writes for some launch.
+///
+/// Refused for its length first. Then for the lowest bit that no descriptor of ours has, `Unclaimed` or
+/// `Differs`. Only if all of those are right, for a value that `describe` refuses: no lanes or more than
+/// 1,024, code that ends too late, or a bank outside the address range.
+pub fn read(bytes: [u8]) -> Reading fails { Refused } {
+    let got = words_of(bytes, 64)?
+    // 68 bits can change from launch to launch: 11 for up to 1,024 lanes, 25 for an entry on a multiple
+    // of 128, and 32 for a bank on a multiple of 256. Bits left out here count as wrong below.
+    let seen = Reading {
+        lanes: (got[18] >> 16).to_u64() & 0x7ff
+        entry: got[8].to_u64() & 0xffffff80
+        bank: got[29].to_u64() & 0xffffff00 | (got[30].to_u64() & 0xff) << 32
+    }
+    let rows = encode(launch(seen))?
+    if first_difference(got.view_of(), pack(rows.view_of())?.view_of()) is .Some(bit) {
+        if claims(rows.view_of(), bit) { fail .Differs(bit) } else { fail .Unclaimed(bit) }
+    }
+    let _ = describe(launch(seen))?
+    seen
+}
+
+priv fn claims(rows: [Row], bit: u64) -> bool {
+    for r in rows { if bit >= r.low && bit < r.low + r.width { return true } }
+    false
+}
+
+priv fn check_lanes(lanes: u64) fails { Refused } {
+    if lanes == 0 || lanes > 1024 { fail .Unsupported }
+}
+
+/// Both directions go through this and `describe`, so they accept the same lanes, entries and banks.
+/// Only bank 0. The kernel reads no other, so Mesa's own bank 7 has no use here.
+priv fn launch(r: Reading) -> Launch {
+    Launch {
+        program: r.entry, code: CODE_BYTES, grid: [1, 1, 1], block: [r.lanes, 1, 1], registers: REGISTERS, shared: 0, local: 0, barriers: 0
+        banks: [Bank { slot: 0, at: r.bank, bytes: BANK_BYTES }]
+    }
+}
+
+priv fn little(words: [u32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(4 * words.len())
+    for w in words { b.push_u32_le(w) }
+    b
+}
+
+/// Made-up addresses with something in the upper eight bits. Nothing is mapped there, on any card.
+/// `out` crosses a multiple of 4 GB.
+priv fn fixture(kernel: str, lanes: u64) -> Request fails { Refused } {
+    let place: u64 = match kernel {
+        "dequant" => 0,
+        "offset" => 1,
+        "unsigned_weight" => 2,
+        "unsigned_offset" => 3,
+        _ => fail .Unsupported,
+    }
+    check_lanes(lanes)?
+    Request {
+        lanes, scale: 0.5
+        q: Span { base: 0x7800000101, bytes: lanes }
+        x: Span { base: 0x9a00001004, bytes: 4 * lanes }
+        out: Span { base: 0xbcfffffe00, bytes: 4 * lanes }
+        code: Span { base: 0x1240000000, bytes: 0x1000 }
+        entry: 0x80 + 0x100 * place
+        bank: Span { base: 0x3456789a00, bytes: BANK_BYTES }
+        descriptor: Span { base: 0x56789abc00, bytes: 256 }
+    }
+}

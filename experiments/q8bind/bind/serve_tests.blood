@@ -1,0 +1,166 @@
+namespace q8bind
+
+// The worker program with stdin and stdout kept in memory. ../two.sh runs two real processes.
+
+priv struct Said { status: u8, out: Vec<u8>, err: str, unread: u64 }
+
+/// What a worker does with these arguments, one space apart, and this input.
+priv fn served(args: str, input: [u8]) -> Said needs { cuda.Api, Api, q8fake.Fake } {
+    q8fake.Fake.reset()
+    provide { std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(input)
+        let status = serve(args.split(" "))
+        Said { status, out: std.sys.Stdio.Capture.stdout_bytes(), err: std.sys.Stdio.Capture.stderr_text() ?? "?", unread: std.sys.Stdio.Capture.stdin_left() }
+    }
+}
+
+priv fn followed_by(whole: [u8], text: str) -> Vec<u8> {
+    let all = std.bytes.Bytes.with_capacity(whole.len() + text.len())
+    all.push_bytes(whole)
+    all.push_str(text)
+    std.bytes.Bytes.into_vec(move all)
+}
+
+/// The line of the worker with (8, 0, 512) on die 0 or (8, 512, 333) on die 1.
+priv fn line_of(die: i32) -> str {
+    let input = q8fake.whole_digests(8).0
+    let (from, fours) = if die == 0 { (0u32, 512u32) } else { (512u32, 333u32) }
+    "{\"domain\":0,\"bus\":${131 + die},\"device\":0,\"count\":8,\"from\":$from,\"fours\":$fours,\"input\":\"$input\"}"
+}
+
+test "a served whole reduction" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        for (args, count, size) in [("0 8 0 845", 8u32, 13520u64), ("1 2 0 6656", 2, 106496)] {
+            let whole = q8fake.whole(count)
+            let said = served(args, whole.view_of())
+            let digest = q8fake.whole_digests(count).1
+            let head = std.bytes.of_str("{\"bytes\":$size,\"sha256\":\"$digest\"}\n")
+            assert said.status == 0 && said.err == "" && said.unread == 0
+            assert said.out.slice(0, head.len()) == head
+            assert q8fake.hex(said.out.view_of()[head.len()..said.out.len()]) == digest
+            assert q8fake.Fake.launches() == 1 && q8fake.Fake.left() == 0
+        }
+    }
+}
+
+// A whole reduction has nothing to come after it. So this is another one, or the caller has lost count.
+test "a served whole reduction with more behind it" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        let (two, eight) = (q8fake.whole(2), q8fake.whole(8))
+        for (args, input, rest) in [
+            ("0 8 0 845", two.clone(), 212992u64 - 108160 - 1), ("0 8 0 845", followed_by(eight.view_of(), "\n"), 0),
+            ("0 8 0 845", followed_by(eight.view_of(), "${line_of(1)}\n"), line_of(1).len()), ("1 2 0 6656", followed_by(two.view_of(), "more"), 3),
+        ] {
+            let said = served(args, input.view_of())
+            // One byte is enough to tell, and nothing was asked of the driver.
+            assert said.status == 2 && said.out.is_empty() && said.err == "$USAGE\n" && said.unread == rest
+            assert q8fake.Fake.calls() == 0
+        }
+    }
+}
+
+test "a served half" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        let whole = q8fake.whole(8)
+        let said = served("1 8 512 333", followed_by(whole.view_of(), "${line_of(0)}\nmore").view_of())
+        let head = std.bytes.of_str("${line_of(1)}\n{\"bytes\":5328,\"sha256\":\"$RIGHT\"}\n")
+        assert said.status == 0 && said.err == "" && said.unread == 4
+        assert said.out.slice(0, head.len()) == head
+        assert q8fake.hex(said.out.view_of()[head.len()..said.out.len()]) == RIGHT
+        assert q8fake.Fake.launches() == 1 && q8fake.Fake.left() == 0
+    }
+}
+
+test "a served half without its other half" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        let whole = q8fake.whole(8)
+        let long = ""
+        while long.len() < 600 { long.push(" ") }
+        for text in [
+            "", "\n", "GO\n", line_of(0), "${line_of(0)} \n", "$long${line_of(0)}\n",
+            // Its own line sent back.
+            "${line_of(1)}\n",
+            // The right half from a die that cannot be there, or for an input without a digest.
+            "${line_of(0).replace("\"domain\":0,\"bus\":131,\"device\":0", "\"domain\":-1,\"bus\":-1,\"device\":-1")}\n",
+            "${line_of(0).replace("131", "387")}\n", "${line_of(0).replace(q8fake.whole_digests(8).0, "")}\n",
+        ] {
+            let cause = if text.starts_with(line_of(1)) { Cause.Refused("both halves are on one die") } else { Cause.Stopped }
+            let want = Trouble { step: .Meet, cause }
+            let said = served("1 8 512 333", followed_by(whole.view_of(), text).view_of())
+            assert said.status == 3 && said.out == std.bytes.of_str("${line_of(1)}\n")
+            assert said.err == "failing: $want\n$want cleanup=0 quarantined=false\n"
+            assert q8fake.Fake.launches() == 0 && q8fake.Fake.left() == 0 && q8fake.Fake.misuse() == 0
+        }
+    }
+}
+
+test "a served request that is no good" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        let whole = q8fake.whole(8)
+        for args in [
+            "", "0 8 0", "0 8 0 845 0", "-1 8 0 845", "2147483648 8 0 845", "0 4294967304 0 845", "0 8 0 844", "0 4 0 845", "0 8 0 ", "0 8 0 0x34d",
+            // One spelling of each number.
+            "+0 8 0 845", "00 8 0 845", "0 08 0 845", "0 8 +0 845", "0 8 0 +845", "0 8 0 0845",
+        ] {
+            let said = served(args, whole.view_of())
+            assert said.status == 2 && said.out.is_empty() && said.err == "$USAGE\n"
+            assert q8fake.Fake.calls() == 0
+        }
+        // One byte short.
+        let said = served("0 8 0 845", whole.view_of()[0..whole.len() - 1])
+        assert said.status == 2 && said.out.is_empty() && q8fake.Fake.calls() == 0
+    }
+}
+
+priv fn driver(step: Step, code: i32) -> Trouble { Trouble { step, cause: .Driver(code) } }
+
+test "a served fault" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        let whole = q8fake.whole(8)
+        q8fake.Fake.reset()
+        provide { std.sys.Process.Test, std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed(whole)
+            // The wait after the kernel, so nothing may be released.
+            q8fake.Fake.fault(22, 0, 999)
+            assert serve("0 8 0 845".split(" ")) == 3
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            let want = "failing: ${driver(.Wait, 999)}\n${driver(.Wait, 999)} cleanup=4 quarantined=true\n"
+            for step in [Step.Free(.Out), .Free(.Part), .Unload, .Close] { want.push("${refused(step, KEPT)}\n") }
+            assert std.sys.Stdio.Capture.stderr_text()? == want
+        }
+        assert q8fake.Fake.calls() == 22 && q8fake.Fake.left() == 4
+        // The process has latched, so the next request hears that and nothing else.
+        let next = served("0 8 0 845", whole.view_of())
+        assert next.status == 3 && next.err == "${refused(.Check, LATCHED)} cleanup=0 quarantined=true\n" && q8fake.Fake.calls() == 0
+    }
+}
+
+test "a served release that fails" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        let whole = q8fake.whole(8)
+        q8fake.Fake.reset()
+        provide { std.sys.Process.Test, std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed(whole)
+            q8fake.Fake.fault(26, 0, 1)
+            assert serve("0 8 0 845".split(" ")) == 3 && std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            let first = driver(.Free(.Out), 1)
+            assert std.sys.Stdio.Capture.stderr_text()? == "failing: $first\n$first cleanup=0 quarantined=true\n"
+        }
+    }
+}
+
+test "a quarantined worker does not wait for a request" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        let whole = q8fake.whole(8)
+        cuda.quarantine()
+        // A good request, bad ones, and one whose input never comes. The answer is the same and nothing is read.
+        for (args, input) in [
+            ("0 8 0 845", whole.clone()), ("1 8 512 333", followed_by(whole.view_of(), "${line_of(0)}\n")), ("0 8 0 844", whole.clone()),
+            ("", []), ("0 8 0 845", []), ("0 8 0 845", whole.slice(0, 16)),
+        ] {
+            let said = served(args, input.view_of())
+            assert said.status == 3 && said.out.is_empty() && said.unread == input.len()
+            assert said.err == "${refused(.Check, LATCHED)} cleanup=0 quarantined=true\n" && q8fake.Fake.calls() == 0
+        }
+    }
+}

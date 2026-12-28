@@ -1,0 +1,10 @@
+Package {
+    name: "q8worker"
+    entry: "q8worker.main"
+    // The fake library has this, NVIDIA's does not. It stops accidents, not somebody who means to.
+    ffi: Ffi { symbols: ["k80_fake_driver"] }
+    deps: [
+        Dep { name: "q8bind", source: .Path { path: "../bind" }, allow_ffi: true }
+        Dep { name: "cuda", source: .Path { path: "../../../driver/cuda" }, allow_ffi: true }
+    ]
+}

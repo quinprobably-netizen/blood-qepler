@@ -1,0 +1,45 @@
+namespace q8
+
+// The last check before a driver call. It compares what a launcher is about to send with the one launch that fits the
+// slice. No driver here, and no claim that an address is mapped or that the buffer holds the slice's data.
+
+/// One kernel argument as the launcher stored it: the size of its cell and what it holds.
+@derive(Copy, Eq)
+pub struct Cell {
+    pub bytes: u32
+    pub value: u64
+}
+
+/// What a launcher is about to hand to the driver.
+pub struct Call {
+    pub session: u64
+    pub symbol: str
+    pub grid: [u32; 3]
+    pub block: [u32; 3]
+    pub cells: Vec<Cell>
+}
+
+/// The launch for one slice. The spans are the data itself, without any guards the launcher put around it, and exactly
+/// as long as the slice. Panels that are still at their distance in the whole buffer make it longer, and are refused:
+/// the code would stay inside such a buffer and add the wrong vectors.
+pub fn plan_slice(device: Device, s: Slice, part: Span, out: Span) -> Launch fails { InvalidLaunch } {
+    check_session(device)?
+    let at = slice_shape(s) catch { Unsupported { .. } => fail InvalidLaunch { why: "no image for this slice" } }
+    let symbol = slice_symbol(s) catch { Unsupported { .. } => fail InvalidLaunch { why: "no image for this slice" } }
+    let step = stride(at).to_u64()
+    if part.bytes != at.count.to_u64() * step || out.bytes != step { refuse("buffer is not exactly this slice")? }
+    launch_of(device, at, symbol, part, out)?
+}
+
+/// Accept `call` only if every field is that launch. Any other grid is refused, also where the image would survive it:
+/// too few blocks leave vectors unwritten, and q8_panels2 has no bound of its own.
+pub fn admit(device: Device, s: Slice, part: Span, out: Span, call: Call) fails { InvalidLaunch } {
+    let want = plan_slice(device, s, part, out)?
+    if call.session != want.session { refuse("call of another session")? }
+    if call.symbol != want.symbol { refuse("wrong entry")? }
+    if call.grid != want.grid { refuse("wrong grid")? }
+    if call.block != want.block { refuse("wrong block")? }
+    if call.cells.len() != want.args.len() { refuse("expected two arguments")? }
+    for cell in call.cells { if cell.bytes != 8 { refuse("arguments are 8-byte addresses")? } }
+    for i in 0..want.args.len() { if call.cells[i].value != want.args[i] { refuse("wrong address")? } }
+}

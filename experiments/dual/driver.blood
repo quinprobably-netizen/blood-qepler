@@ -1,0 +1,98 @@
+/// One request, split across the two dies of a K80. `Pair.run` is the way in. This file is everything
+/// it needs from outside. README.md says how a real driver would fill it.
+namespace dual
+
+/// The driver's handle of a context. A type of its own, since a driver may number its modules the same way.
+@derive(Copy, Eq)
+pub struct Context { pub id: u64 }
+
+/// The driver's handle of a loaded image.
+@derive(Copy, Eq)
+pub struct Module { pub id: u64 }
+
+/// A context on one die. Always pass both: two dies can hand out equal addresses, so an address alone does
+/// not say whose memory it is.
+@derive(Copy, Eq)
+pub struct Place {
+    pub die: u32
+    pub context: Context
+}
+
+/// What a die says about itself before anything is acquired.
+@derive(Copy)
+pub struct Traits {
+    /// The PCI address. Two ordinals with the same one are the same die.
+    pub bus: u64
+    pub major: u32
+    pub minor: u32
+    pub max_block: u32
+    pub max_grid: u32
+}
+
+/// The six graphs. The driver maps each to a verified image and its entry name.
+@derive(Copy, Eq, Show)
+pub enum Kernel {
+    Dequant
+    Offset
+    UnsignedWeight
+    UnsignedOffset
+    Swap
+    Panels
+}
+
+/// One kernel argument, in the order the kernel declares them.
+@derive(Copy, Eq)
+pub enum Cell {
+    Address(u64)
+    Word(u32)
+}
+
+/// `grid` blocks of `block` threads along x. y and z are always 1.
+pub struct Launch {
+    pub module: Module
+    pub grid: u32
+    pub block: u32
+    pub cells: Vec<Cell>
+}
+
+/// The driver's own error code. A layer that turned the call down and never made it says -1, as in
+/// runtime/session.blood. No driver status is negative.
+@derive(Copy)
+pub struct Refused { pub code: i32 }
+
+/// Both dies, one call at a time. No call names two dies, so nothing here can copy between them.
+/// Handles belong to the process. The coordinator refuses a context that is 0 or equal to the other die's, and
+/// a module likewise. A driver that numbers its contexts must not start over for each die, nor for modules.
+/// Whether a context and a module share a number does not matter. Addresses only have to differ within a die.
+pub service Driver {
+    fn traits(die: u32) -> Traits fails { Refused }
+    fn open(die: u32) -> Context fails { Refused }
+    fn load(at: Place, kernel: Kernel) -> Module fails { Refused }
+    fn alloc(at: Place, bytes: u64) -> u64 fails { Refused }
+    fn write(at: Place, to: u64, from: [u8]) fails { Refused }
+    /// Returns once the driver has accepted the kernel. A fault inside it shows up in `finished`. After a
+    /// refusal the kernel may run all the same, so `finished` is asked before anything is given back.
+    fn launch(at: Place, call: Launch) fails { Refused }
+    /// Whether the context is idle. Never blocks. "Not ready" is `false` and never a refusal: a refusal leaves
+    /// open whether the kernel ended, so the die gets no further call and keeps all it holds.
+    fn finished(at: Place) -> bool fails { Refused }
+    /// Fills all of `to`, whose length is the length to read. After a failure its contents mean nothing.
+    fn read(at: Place, mut to: [u8], from: u64) fails { Refused }
+    fn free(at: Place, address: u64) fails { Refused }
+    fn unload(at: Place, module: Module) fails { Refused }
+    fn close(at: Place) fails { Refused }
+    /// Latches for the life of the process, without calling the driver. From then on every call above fails
+    /// with -1 and reaches no driver. `Pair.run` does this after a fault, once nothing is left to give back.
+    /// A layer must not latch on its own in the middle of a request, since that would refuse the releases.
+    fn quarantine()
+    fn quarantined() -> bool
+}
+
+/// The caller's stop button, and a clock.
+pub service Watch {
+    fn stop() -> bool
+    /// Nanoseconds that never run backwards.
+    fn now() -> u64
+    /// Waits a moment between two looks at the dies.
+    fn pause()
+}

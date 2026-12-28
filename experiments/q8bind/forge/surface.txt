@@ -1,0 +1,77 @@
+pub enum Cause
+pub struct Fault
+pub enum Role
+pub enum Step
+pub struct Trouble
+pub struct Mismatch
+pub service Partner
+pub layer Partner.Absent: Partner
+pub struct Ready
+pub fn Ready.from_line(line: str) -> Option<Ready>
+pub fn Ready.to_line(r: Ready) -> str
+pub fn agree(a: Ready, b: Ready) fails { Mismatch }
+pub extern service Api
+pub fn run(ordinal: i32, slice: q8.Slice, whole: [u8]) -> Vec<u8> needs { cuda.Api, Api, Partner } fails { Fault }
+pub fn serve(args: [str]) -> u8 needs { cuda.Api, Api, std.sys.Stdio, std.sys.Process }
+@derive(Eq, Show, std.Json)
+pub struct Ready {
+    pub domain: i32
+    pub bus: i32
+    pub device: i32
+    pub count: u32
+    pub from: u32
+    pub fours: u32
+    pub input: str
+}
+@derive(Eq, Show)
+pub struct Fault {
+    pub first: Trouble
+    pub cleanup: Vec<Trouble>
+    pub quarantined: bool
+}
+@derive(Eq, Show)
+pub struct Trouble {
+    pub step: Step
+    pub cause: Cause
+}
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Check
+    Init
+    Device
+    Qualify
+    Open
+    Load
+    Find
+    Allocate(Role)
+    Write(Role)
+    Meet
+    Launch
+    Wait
+    Read(Role)
+    Verify
+    Free(Role)
+    Unload
+    Close
+}
+@derive(Eq, Show)
+pub enum Cause {
+    Driver(i32)
+    Refused(str)
+    Stopped
+}
+@derive(Copy, Eq, Show)
+pub enum Role { Part, Out }
+pub struct Mismatch { pub why: str }
+pub service Partner {
+    fn meet(mine: Ready) -> Option<Ready>
+    fn failing(first: Trouble)
+}
+pub extern service Api {
+    priv fn launch_q8(
+        function: u64,
+        grid_x: u32, grid_y: u32, grid_z: u32,
+        block_x: u32, block_y: u32, block_z: u32,
+        part: u64, out: u64
+    ) -> i32 = "k80_launch_q8"
+}

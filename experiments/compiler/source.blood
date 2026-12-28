@@ -1,0 +1,303 @@
+namespace gpuc
+
+// A kernel is a list of typed operations. Node i is the value named i. One lane runs all of
+// them in order, and Barrier is the only point where lanes of different warps meet.
+
+/// How one element of a buffer is stored. F32x4 is four floats moved at once, so such a buffer
+/// has to start at a multiple of 16.
+@derive(Copy, Eq)
+pub enum Elem { S8, U8, U32, F32, F32x4 }
+
+/// One launch argument.
+@derive(Copy, Eq)
+pub enum Param { Buffer(Elem), Scalar }
+
+@derive(Copy, Eq)
+pub enum Type { S8, U8, U32, S32, F32, F32x4, Unit }
+
+@derive(Copy, Eq)
+pub enum Node {
+    /// threadIdx.x and blockIdx.x.
+    LaneX
+    BlockX
+    /// Read an index as signed. This picks how a 64-bit address is widened.
+    AsSigned(u64)
+    XorImm { of: u64, imm: u64 }
+    /// of × by + plus.
+    MulAdd { of: u64, by: u64, plus: u64 }
+    Load { buffer: u64, index: u64 }
+    /// The element `plus` places after `index` of a buffer of F32x4. The sum has 64 bits.
+    LoadPlus { buffer: u64, index: u64, plus: u64 }
+    Store { buffer: u64, index: u64, value: u64 }
+    /// The block's shared words, by index.
+    SharedLoad(u64)
+    SharedStore { index: u64, value: u64 }
+    Barrier
+    /// A lane whose number `index` is `limit` or more ends here. Nothing after this may need every
+    /// lane of the block.
+    LeaveFrom { index: u64, limit: u64 }
+    /// The value held by lane i XOR 1 of the same warp.
+    ShuffleXor1(u64)
+    /// The FP32 launch argument with this number.
+    Scalar(u64)
+    ToF32(u64)
+    /// Two F32, or two F32x4 float by float.
+    Mul(u64, u64)
+    Add(u64, u64)
+}
+
+pub struct Kernel {
+    pub params: Vec<Param>
+    /// The most lanes a launch may put in one block. With a shuffle, every block needs an even
+    /// number of them.
+    pub lanes: u64 = MAX_LANES
+    pub shared_words: u64 = 0
+    pub nodes: Vec<Node>
+}
+
+/// The most the launch contract allows.
+const MAX_LANES: u64 = 1024
+/// 48 KiB, the block limit the swap launcher's test device has. Nobody read it from a card, and a
+/// launcher has to compare with the real one. Byte offsets stay far inside 32 bits.
+const MAX_SHARED_WORDS: u64 = 12288
+/// 4 KiB of arguments, so the last word ends at 0x1140 of bank 0. That is the limit CUDA documents for the
+/// arguments of a kernel on cards of this age, and experiments/swap stops there too. It was not read from
+/// a card. The field of an instruction reaches further.
+const MAX_ARGUMENT_BYTES: u64 = 4096
+
+/// The reason nothing was produced.
+@derive(Copy)
+pub struct Refused { pub why: Why }
+
+@derive(Copy, Eq, std.Show)
+pub enum Why {
+    /// Node with a wrong operand type, a missing parameter or a use before the definition.
+    Type(u64)
+    /// A shared index that could pass the end of the block's words, or a shuffle whose partner lane
+    /// could be missing.
+    OutOfBounds(u64)
+    /// Another lane could touch the same shared word with no Barrier between, or the same element of
+    /// a buffer in this launch.
+    Race(u64)
+    /// A shared word that no lane is known to have stored could be loaded here.
+    Unwritten(u64)
+    /// Well typed, but no observed instruction does it, or none does it in this place.
+    Unsupported(u64)
+    /// The machine code itself is ill formed at this instruction.
+    Malformed(u64)
+    Undefined { at: u64, value: u64 }
+    /// Another instruction overwrote the carry flag first, or nothing set it.
+    CarryLost { at: u64, value: u64 }
+    /// Another test set P0 first, or none did.
+    PredicateLost { at: u64, value: u64 }
+    NotAnOrder
+    /// `after` needs `before` to stay first.
+    Order { before: u64, after: u64 }
+    WrongSize
+    OutOfRange { value: u64, reg: u64 }
+    Reserved { value: u64, reg: u64 }
+    PinIgnored { value: u64, reg: u64 }
+    /// The first and last of the values that need registers side by side.
+    PairBroken { low: u64, high: u64 }
+    /// Two values need one register at the same time.
+    Overlap { a: u64, b: u64, reg: u64 }
+    /// Every assignment was ruled out. `live` is the most values alive at once.
+    NoCapacity { registers: u64, live: u64 }
+    /// Gave up before finding an assignment or ruling all of them out.
+    SearchLimit
+    NoEncoding(Op)
+    UnknownWord(u64)
+    /// This instruction does not belong to the lowered kernel.
+    Unmatched(u64)
+    /// Every static check passed, and there are no observed delays for this exact code and launch.
+    TimingUnproven
+}
+
+priv fn index_type(t: Type) -> bool { t == .U32 || t == .S32 }
+
+/// The type of every node, or the first node that is wrong. Every shared index must stay inside
+/// the block's words for every lane, only a barrier lets a lane use a word another one wrote, and a
+/// word has to be written before it is loaded. All of that is for a block of `lanes`, no fewer.
+pub fn check(k: Kernel) -> Vec<Type> fails { Refused } {
+    if k.lanes == 0 || k.lanes > MAX_LANES { fail Refused { why: .WrongSize } }
+    if argument_bytes(k.params) > MAX_ARGUMENT_BYTES { fail Refused { why: .WrongSize } }
+    let types: Vec<Type> = []
+    let most: Vec<Option<u64>> = []
+    // Whether no two lanes of a block hold the same number.
+    let apart: Vec<bool> = []
+    // Shared accesses since the last barrier, as the index node and whether it is a store.
+    let phase: Vec<(u64, bool)> = []
+    let some_left = false
+    for at in 0..k.nodes.len() {
+        let n = k.nodes[at]
+        let .Some(t) = type_of(k, types, n) else { fail Refused { why: .Type(at) } }
+        let index: Option<u64> = match n {
+            .SharedLoad(i) => .Some(i),
+            .SharedStore { index, .. } => .Some(index),
+            _ => .None,
+        }
+        if index is .Some(i) && (most[i] ?? std.u64.MAX) >= k.shared_words { fail Refused { why: .OutOfBounds(at) } }
+        if n == .Barrier { phase.clear() }
+        if index is .Some(i) {
+            let stores = n is .SharedStore { .. }
+            phase.push((i, stores))
+            // Lanes run in no known order here. With a store involved, two accesses are only safe
+            // if each lane keeps to its own word, which takes one index that differs per lane. A
+            // store is checked against itself as well.
+            for (other, stored) in phase { if (stores || stored) && !(other == i && apart[i]) { fail Refused { why: .Race(at) } } }
+        }
+        apart.push(match n {
+            .LaneX => true,
+            .XorImm { of, .. } => apart[of],
+            .ShuffleXor1(v) => apart[v],
+            _ => false,
+        })
+        if n is .ShuffleXor1(_) && (k.lanes % 2 != 0 || some_left) { fail Refused { why: .OutOfBounds(at) } }
+        // No listing shows what a barrier does once lanes have ended.
+        if n == .Barrier && some_left { fail Refused { why: .Unsupported(at) } }
+        if n is .LeaveFrom { .. } { some_left = true }
+        types.push(t)
+        most.push(largest(k, most, n))
+    }
+    if k.shared_words > MAX_SHARED_WORDS { fail Refused { why: .WrongSize } }
+    check_written(k, most)?
+    types
+}
+
+/// Every shared word a lane loads has been stored, by any lane before the last barrier or by the lane itself
+/// since then. A shared index passed the bounds, so `largest` knows it, and what `largest` knows depends on
+/// the lane alone. That makes it a number that can be worked out for every lane.
+priv fn check_written(k: Kernel, most: Vec<Option<u64>>) fails { Refused } {
+    if k.nodes.find_index({ n => n is .SharedLoad(_) }) is .None { return }
+    // By node and lane. Empty if the lane is not enough to know it.
+    let number: Vec<Vec<u64>> = []
+    let written = Vec.filled(k.shared_words, false)
+    // The indexes of the stores since the last barrier.
+    let fresh: Vec<u64> = []
+    let stays = Vec.filled(k.lanes, true)
+    for at in 0..k.nodes.len() {
+        let n = k.nodes[at]
+        match n {
+            .SharedStore { index, .. } => fresh.push(index),
+            .Barrier => {
+                for i in fresh { for word in number[i] { written[word] = true } }
+                fresh.clear()
+            }
+            // The race check leaves only one index for a word that is stored and loaded in one phase.
+            .SharedLoad(i) => if !fresh.contains(i) {
+                for t in 0..k.lanes { if stays[t] && !written[number[i][t]] { fail Refused { why: .Unwritten(at) } } }
+            },
+            .LeaveFrom { index, limit } => for t in 0..number[index].len() { if number[index][t] >= limit { stays[t] = false } },
+            _ => {}
+        }
+        number.push(if most[at] is .None { [] } else { [match n {
+            .LaneX => t,
+            .XorImm { of, imm } => number[of][t] ^ imm,
+            .MulAdd { of, by, plus } => number[of][t] * by + number[plus][t],
+            .ShuffleXor1(v) => number[v][t ^ 1],
+            _ => 0,
+        } for t in 0..k.lanes] })
+    }
+}
+
+/// The largest number this node can be, if one is known. `known` covers the nodes before it.
+priv fn largest(k: Kernel, known: Vec<Option<u64>>, n: Node) -> Option<u64> {
+    match n {
+        .LaneX => .Some(k.lanes - 1),
+        .XorImm { of, imm } => {
+            // XOR can set any bit up to the highest one in either number.
+            let bits = known[of]? | imm
+            let all: u64 = 0
+            while all < bits { all = all * 2 + 1 }
+            .Some(all)
+        }
+        .MulAdd { of, by, plus } => {
+            let x = known[of]? * by + known[plus]?
+            if x <= 0xffffffff { .Some(x) } else { .None }
+        }
+        .ShuffleXor1(v) => known[v],
+        _ => .None,
+    }
+}
+
+priv fn buffer_of(k: Kernel, i: u64) -> Option<Elem> {
+    if i < k.params.len() && k.params[i] is .Buffer(e) { return .Some(e) }
+    .None
+}
+
+/// None if any operand is wrong. `known` holds the types of the nodes before this one.
+priv fn type_of(k: Kernel, known: Vec<Type>, n: Node) -> Option<Type> {
+    match n {
+        .LaneX | .BlockX => .Some(.U32),
+        .AsSigned(v) => if known.get_cloned(v)? == .U32 { .Some(.S32) } else { .None },
+        .XorImm { of, imm } => if known.get_cloned(of)? == .U32 && imm <= 0xffffffff { .Some(.U32) } else { .None },
+        .MulAdd { of, by, plus } => {
+            if known.get_cloned(of)? == .U32 && known.get_cloned(plus)? == .U32 && by <= 0xffffffff { .Some(.U32) } else { .None }
+        }
+        .Load { buffer, index } => {
+            if !index_type(known.get_cloned(index)?) { return .None }
+            match buffer_of(k, buffer)? {
+                .S8 => .Some(.S8),
+                .U8 => .Some(.U8),
+                .U32 => .Some(.U32),
+                .F32 => .Some(.F32),
+                .F32x4 => .Some(.F32x4),
+            }
+        }
+        .LoadPlus { buffer, index, plus } => {
+            if index_type(known.get_cloned(index)?) && buffer_of(k, buffer)? == .F32x4 && plus <= 0xffffffff { .Some(.F32x4) } else { .None }
+        }
+        .Store { buffer, index, value } => {
+            if !index_type(known.get_cloned(index)?) { return .None }
+            let want: Type = match buffer_of(k, buffer)? {
+                .U32 => .U32,
+                .F32 => .F32,
+                .F32x4 => .F32x4,
+                .S8 | .U8 => return .None,
+            }
+            if known.get_cloned(value)? == want { .Some(.Unit) } else { .None }
+        }
+        .SharedLoad(index) => if k.shared_words > 0 && known.get_cloned(index)? == .U32 { .Some(.U32) } else { .None },
+        .SharedStore { index, value } => {
+            if k.shared_words > 0 && known.get_cloned(index)? == .U32 && known.get_cloned(value)? == .U32 { .Some(.Unit) } else { .None }
+        }
+        .Barrier => .Some(.Unit),
+        .LeaveFrom { index, limit } => if known.get_cloned(index)? == .U32 && limit <= 0xffffffff { .Some(.Unit) } else { .None },
+        .ShuffleXor1(v) => match known.get_cloned(v)? {
+            .U32 => .Some(.U32),
+            .F32 => .Some(.F32),
+            _ => .None,
+        },
+        .Scalar(p) => if p < k.params.len() && k.params[p] == .Scalar { .Some(.F32) } else { .None },
+        .ToF32(v) => match known.get_cloned(v)? {
+            .S8 | .U8 => .Some(.F32),
+            _ => .None,
+        },
+        .Mul(a, b) | .Add(a, b) => {
+            let t = known.get_cloned(a)?
+            if (t == .F32 || t == .F32x4) && known.get_cloned(b)? == t { .Some(t) } else { .None }
+        }
+    }
+}
+
+/// Byte offsets of the arguments in constant bank 0. Pointers take eight bytes and floats four,
+/// each at a multiple of its size, from 0x140.
+pub fn bank_offsets(params: Vec<Param>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0x140
+    for p in params {
+        let size: u64 = if p is .Buffer(_) { 8 } else { 4 }
+        at = (at + size - 1) / size * size
+        out.push(at)
+        at += size
+    }
+    out
+}
+
+/// Size of the argument area, rounded up to eight bytes like the listings.
+pub fn argument_bytes(params: Vec<Param>) -> u64 {
+    let end: u64 = 0
+    let offsets = bank_offsets(params)
+    for i in 0..params.len() { end = offsets[i] - 0x140 + (if params[i] is .Buffer(_) { 8 } else { 4 }) }
+    (end + 7) / 8 * 8
+}

@@ -1,0 +1,101 @@
+namespace q8bind
+
+// One `run` as a program that another process drives through two pipes. PROTOCOL.md describes the exchange.
+
+priv const USAGE: str = "expected ORDINAL COUNT FROM FOURS of a slice with an image, then exactly the whole reduction on stdin"
+
+/// Longer than any line of the protocol.
+priv const LONGEST_LINE: u64 = 512
+
+/// The other worker, by way of whoever holds both pipes.
+priv layer Partner.Pipe: Partner needs { std.sys.Stdio } {
+    /// A closed pipe, the end of the input and any other line all mean the same: don't start.
+    fn meet(mine: Ready) -> Option<Ready> {
+        std.sys.Stdio.write_out(std.bytes.of_str("${mine.to_line()}\n").view_of()) catch { std.sys.IoError { .. } => return .None }
+        let .Some(line) = read_line() else { return .None }
+        Ready.from_line(line)
+    }
+    fn failing(first: Trouble) { std.sys.Stdio.eprintln("failing: $first") }
+}
+
+/// Written before the result itself, so a reader knows when it has all of it.
+@derive(std.Json)
+priv struct Done { bytes: u64, sha256: str }
+
+/// The whole worker program. Returns its exit status: 0 once the result is written, 1 if stdout failed, 2 for a bad
+/// request, 3 after a fault. Only 0 comes with a complete result.
+pub fn serve(args: [str]) -> u8 needs { cuda.Api, Api, std.sys.Stdio, std.sys.Process } {
+    // A coordinator that dies closes our stdout. That may not end this process while it holds a context.
+    std.sys.Process.ignore_sigpipe()
+    // Before the arguments and before waiting for any input, since neither could change the answer.
+    if cuda.quarantined() { return report(latched()) }
+    let (ordinal, slice) = request(args) catch { std.NotFound { .. } | std.Malformed { .. } | std.Overflow { .. } => return refuse() }
+    let (bytes, half) = try { (whole_bytes(slice)?, is_half(slice)?) } catch { Trouble { .. } => return refuse() }
+    let .Some(whole) = read_exactly(bytes) else { return refuse() }
+    // Behind a half's input comes GO. Behind a whole one nothing can come, so there is more only if it is the wrong one.
+    if !half && !at_end() { return refuse() }
+    provide { Partner.Pipe } {
+        let result = run(ordinal, slice, whole.view_of()) catch { fault => return report(fault) }
+        let text = std.bytes.Bytes.new()
+        text.push_str(std.json.encode(Done { bytes: result.len(), sha256: hex(std.crypto.sha256(result)) }))
+        text.push_byte('\n')
+        text.push_bytes(result.view_of())
+        std.sys.Stdio.write_out(text.view_of()) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}
+
+priv fn refuse() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}
+
+/// The first trouble, then one line for each that followed.
+priv fn report(fault: Fault) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${fault.first} cleanup=${fault.cleanup.len()} quarantined=${fault.quarantined}")
+    for trouble in fault.cleanup { std.sys.Stdio.eprintln("$trouble") }
+    3
+}
+
+priv fn request(args: [str]) -> (i32, q8.Slice) fails { std.NotFound, std.Malformed, std.Overflow } {
+    if args.len() != 4 { fail std.NotFound {} }
+    (number(args[0], 0x7fffffff)?.to_i32(), q8.Slice { count: number(args[1], 0xffffffff)?, from: number(args[2], 0xffffffff)?, fours: number(args[3], 0xffffffff)? })
+}
+
+priv fn number(text: str, most: u64) -> u32 fails { std.Malformed, std.Overflow } {
+    let n = std.num.parse_u64(text)?
+    // It also takes a sign and zeros in front.
+    if "$n" != text { fail std.Malformed { at: 0 } }
+    if n > most { fail std.Overflow {} }
+    n.to_u32()
+}
+
+priv fn read_exactly(bytes: u64) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    let all = std.bytes.Bytes.with_capacity(bytes)
+    while all.len() < bytes {
+        let n = std.sys.Stdio.read_in_max(mut all, bytes - all.len()) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 { return .None }
+    }
+    .Some(std.bytes.Bytes.into_vec(move all))
+}
+
+/// Whether the input stops here. Waits until it does or one more byte comes.
+priv fn at_end() -> bool needs { std.sys.Stdio } {
+    let more = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in_max(mut more, 1) catch { std.sys.IoError { .. } => return false }
+    n == 0
+}
+
+/// Up to the end of the line, one byte at a time, so nothing behind it is taken.
+priv fn read_line() -> Option<str> needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    while line.len() < LONGEST_LINE {
+        let n = std.sys.Stdio.read_in_max(mut line, 1) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 { return .None }
+        if line.view_of()[line.len() - 1] == '\n' {
+            line.truncate(line.len() - 1)
+            return (try line.to_str()).ok()
+        }
+    }
+    .None
+}

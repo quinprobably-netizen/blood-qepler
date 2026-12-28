@@ -1,0 +1,792 @@
+namespace flow
+
+// Whether machine code with branches does what a typed program says, for every input. Each machine
+// block is run once on expressions and compared with its typed block. The caller only says which block
+// belongs to which and where each block parameter is kept. A wrong hint can lead to a refusal, never
+// to a wrong yes.
+//
+// One machine block can do several typed blocks. Where the typed program branches around a store, the
+// machine code can run on with all lanes and put a guard on the store. This is right for every lane by
+// itself, because the guard of each effect is compared with the condition for getting to the typed block,
+// both as expressions over what this lane holds. Lanes that differ get different answers from the same
+// expression. It is right for the lanes together for three reasons. Stores and barriers have to come in the
+// typed order, so between two of them no lane sees memory that the typed program would not show it.
+// A typed block that not all lanes reach cannot have a barrier or a shuffle. And after it the typed
+// lanes are together again by definition (see typed.blood), as the machine lanes are, which never parted.
+//
+// Loads, stores and barriers. Every load of the machine code is one that the typed program does in the same
+// place: after the same stores and barriers, for the same lanes. Two loads that do the same are still told
+// apart. So what the machine code can see is what the typed program can see, also if another lane writes
+// there at that moment. The one exception is memory that nobody writes to. The typed program has to say so
+// (`never_written`), and `Proven` repeats it.
+//
+// The checks of graph.blood follow the ways from the first machine block, so every block that counts here has
+// to be on one. What a proof takes for granted because of its program stands in `Proven`. What all of them
+// take for granted is one list in README.md.
+
+/// Where the machine code keeps a block parameter when the block begins.
+@derive(Copy, Eq)
+pub enum Home {
+    Reg(u64)
+    /// A 64-bit value, low and high half.
+    Two { low: u64, high: u64 }
+    Flag(Flag)
+}
+
+/// The machine block for a typed block, and the home of each parameter. Without a machine block it is
+/// either the first typed block, which then stands for all code that comes before the part, or a
+/// block that ends in Outside. Typed blocks with the same machine block are a group. Only its first
+/// block has homes. After that come, by number, blocks that a branch goes around and the blocks where the
+/// two ways meet. What the ways hand over there is picked by the condition of the branch.
+pub struct Place { pub at: Option<u64>, pub homes: Vec<Home> }
+
+/// What a proof rests on because of its program, and nothing here can check. README.md has what all of them rest on.
+@derive(Copy, Eq, std.Show)
+pub enum Assumed {
+    /// While the kernel runs, no store of it, by way of any pointer and in any part of its code, and nobody else
+    /// writes to global memory where the typed program loads by way of this address, wherever the offsets lead.
+    NeverWritten(Area)
+    /// So the stores that the typed program does by way of this address, whatever their offsets are, stay out of all
+    /// those places. An offset from a parameter or from memory can lead anywhere, and two launch values can be the
+    /// same address.
+    StoresStayOut(Area)
+    /// TEXDEPBAR counts a texture load also for lanes where its predicate is false, even if that is all of them,
+    /// and so does .T.
+    GuardedLoadsCount
+    /// threadIdx.x / 32 is the same for all lanes of a warp.
+    WarpNumber
+    /// Every warp has all of its 32 lanes, since a shuffle may ask any of them.
+    FullWarps
+    /// The proof begins at this instruction. The code in front of it is not compared with anything. The registers
+    /// named as homes of the first typed block hold what its parameters mean when a lane gets here, and of what that
+    /// code stores only the plainest contradictions to `NeverWritten` are seen.
+    CodeBefore(u64)
+    /// The proof ends at this instruction. What the code from here on does is not compared with anything either.
+    CodeBehind(u64)
+}
+
+/// The result of `prove`, for the program, the typed program and the places that it was given. `priv` means that other
+/// packages can read these fields, but not write one or make a value like this. A field without a word in front would be
+/// open to them.
+pub struct Proven {
+    /// Machine blocks and instructions that the proof covers, the loads in them, and the stores and barriers.
+    priv blocks: u64
+    priv instructions: u64
+    priv loads: u64
+    priv effects: u64
+    /// The numbers of the global loads from places that nobody writes to, as `assumes` says. timing asks for them.
+    priv steady: Vec<u64>
+    /// Everything that has to hold because of this program. If one of them does not, the proof says nothing.
+    priv assumes: Vec<Assumed>
+}
+
+/// A store or barrier of the lanes for which `when` holds.
+@derive(Eq)
+priv struct Effect { kind: Kind, at: u64, values: Vec<u64>, when: u64 }
+
+/// A load for the lanes for which `when` holds. If nobody writes there, `stays` is set and the rest is zero.
+/// Otherwise `after` stores and barriers that it can see came before it, and since the last of them `turn`
+/// loads just like it.
+@derive(Copy, Eq)
+priv struct Seen { shared: bool, at: u64, bytes: u64, when: u64, stays: bool, after: u64, turn: u64 }
+
+/// The instruction behind a load.
+@derive(Copy)
+priv struct LoadSite { at: u64, texture: bool, when: Flag }
+
+/// What one pass over a block or a group collects. `quiet` has the addresses that nobody writes to.
+priv struct Pass { block: u64, effects: Vec<Effect>, loads: Vec<Seen>, places: Vec<LoadSite>, quiet: Vec<u64> }
+
+priv fn Pass.new(block: u64, quiet: Vec<u64>) -> Pass { Pass { block, effects: [], loads: [], places: [], quiet: quiet.clone() } }
+
+/// An edge with the terms of what it hands over. Without a block the lane ends.
+@derive(Eq)
+priv struct Exit { block: Option<u64>, args: Vec<u64> }
+
+priv enum Leaving { Outside, One(Exit), Two { on: u64, yes: Exit, no: Exit } }
+
+/// What a group of typed blocks does and how it ends.
+priv struct Wanted { pass: Pass, end: Leaving }
+
+/// Loads see the barriers and the stores to the same kind of memory before them.
+priv fn note_load(mut e: Pass, shared: bool, at: u64, bytes: u64, when: u64) -> Seen {
+    let s = Seen { shared, at, bytes, when, stays: !shared && e.quiet.contains(at), after: 0, turn: 0 }
+    if !s.stays {
+        let unseen: Kind = if shared { .GlobalStore } else { .SharedStore }
+        for x in e.effects { if x.kind != unseen { s.after += 1 } }
+        for x in e.loads { if x.shared == shared && x.at == at && x.bytes == bytes && x.after == s.after { s.turn += 1 } }
+    }
+    e.loads.push(s)
+    s
+}
+
+priv fn load_words(mut p: Pool, mut e: Pass, shared: bool, at: u64, words: u64, when: u64) -> Vec<u64> {
+    let s = note_load(mut e, shared, at, 4 * words, when)
+    let out: Vec<u64> = []
+    for k in 0..words {
+        if s.stays {
+            let step = long_number(mut p, 4 * k)
+            let there = add_long(mut p, at, step, 1)
+            out.push(load(mut p, there))
+        } else { out.push(seen_word(mut p, e.block, s, k)) }
+    }
+    out
+}
+
+priv fn seen_word(mut p: Pool, block: u64, s: Seen, k: u64) -> u64 { seen(mut p, block, [if s.shared { 1 } else { 0 }, s.bytes, s.after, s.turn, k], s.at) }
+
+priv fn one_byte(mut p: Pool, mut e: Pass, at: u64, when: u64) -> Vec<u64> {
+    let s = note_load(mut e, false, at, 1, when)
+    [if s.stays { load_byte(mut p, at) } else { seen_word(mut p, e.block, s, 0) }]
+}
+
+priv fn one_half(mut p: Pool, mut e: Pass, at: u64, when: u64) -> Vec<u64> {
+    let s = note_load(mut e, false, at, 2, when)
+    [if s.stays { load_half(mut p, at) } else { seen_word(mut p, e.block, s, 0) }]
+}
+
+// The typed side
+
+/// The terms of all values of one group, written to `of`. Nobody else gets into the middle of a group,
+/// since `prove` lets edges lead only to its first block.
+priv fn typed_terms(mut p: Pool, t: Typed, still: Vec<bool>, group: Vec<u64>, mut of: Vec<u64>) -> Wanted fails { Refused } {
+    let now = group[0]
+    let e = Pass.new(now, [])
+    let always = truth(mut p, true)
+    for v in t.regions[now].params { of[v] = if t.types[v] == .Long { given_long(mut p, now, v) } else { given(mut p, now, v) } }
+    block_terms(mut p, mut e, t, still, now, always, mut of)?
+    let end = leaving(t, now, of)
+    let k: u64 = 1
+    while k < group.len() {
+        // A block that one way of the branch goes through and the other one around.
+        let part = group[k]
+        let refused = Refused { why: .OtherShape(part) }
+        let .Two { on, yes, no } = end else { fail refused }
+        let through = yes.block == .Some(part)
+        let when = if through { on } else { not(mut p, on) }
+        let (into, around) = if through { (yes, no) } else { (no, yes) }
+        if into.block != .Some(part) { fail refused }
+        take_over(t, part, into.args, mut of)
+        block_terms(mut p, mut e, t, still, part, when, mut of)?
+        let .One(out) = leaving(t, part, of) else { fail refused }
+        if out.block != around.block { fail refused }
+        let args: Vec<u64> = []
+        for n in 0..out.args.len() {
+            // Halves of a picked address have no term here.
+            if out.args[n] != around.args[n] && out.block is .Some(b) && t.types[t.regions[b].params[n]] == .Long { fail refused }
+            args.push(pick(mut p, when, out.args[n], around.args[n]))
+        }
+        end = .One(Exit { block: out.block, args: args.clone() })
+        k += 1
+        if k < group.len() && out.block == .Some(group[k]) {
+            // All lanes that began the group are here again.
+            now = group[k]
+            take_over(t, now, args, mut of)
+            block_terms(mut p, mut e, t, still, now, always, mut of)?
+            end = leaving(t, now, of)
+            k += 1
+        }
+    }
+    Wanted { pass: e, end }
+}
+
+priv fn take_over(t: Typed, block: u64, args: Vec<u64>, mut of: Vec<u64>) { for n in 0..args.len() { of[t.regions[block].params[n]] = args[n] } }
+
+priv fn leaving(t: Typed, block: u64, of: Vec<u64>) -> Leaving {
+    match t.regions[block].end {
+        .Outside => .Outside,
+        .Go(to) => .One(exit_of(to, of)),
+        .Branch { on, yes, no } => .Two { on: of[on], yes: exit_of(yes, of), no: exit_of(no, of) },
+    }
+}
+
+priv fn exit_of(to: To, of: Vec<u64>) -> Exit { match to { .Stop => Exit { block: .None, args: [] }, .Next { block, args } => Exit { block: .Some(block), args: [of[a] for a in args] } } }
+
+/// The address value of a load from global memory.
+priv fn global_from(act: Act) -> Option<u64> { match act { .Load { at, .. } => .Some(at), .LoadByte { at } | .LoadHalf { at } => .Some(at), _ => .None } }
+
+/// The steps of one block, for the lanes for which `when` holds. `still` says which values are addresses
+/// that nobody writes to.
+priv fn block_terms(mut p: Pool, mut e: Pass, t: Typed, still: Vec<bool>, block: u64, when: u64, mut of: Vec<u64>) fails { Refused } {
+    let always = truth(mut p, true)
+    for s in t.regions[block].steps {
+        if when != always && (s.act is .Barrier { .. } | .Lookup { .. } | .Above { .. }) { fail Refused { why: .OtherShape(block) } }
+        if global_from(s.act) is .Some(at) && still[at] && !e.quiet.contains(of[at]) { e.quiet.push(of[at]) }
+        let out = act_terms(mut p, mut e, s.act, of, when)
+        for k in 0..s.count { of[s.first + k] = out[k] }
+    }
+}
+
+priv fn act_terms(mut p: Pool, mut e: Pass, act: Act, of: Vec<u64>, here: u64) -> Vec<u64> {
+    let zero = number(mut p, 0)
+    match act {
+        .Number(x) | .FloatBits(x) => [number(mut p, x)],
+        .Known(x) => [truth(mut p, x)],
+        .LaneX => [special(mut p, 0x21)],
+        .BlockX => [special(mut p, 0x25)],
+        .BlockY => [special(mut p, 0x26)],
+        .Setting(x) => [bank(mut p, 0, x)],
+        .LongSetting(x) => [bank_long(mut p, 0, x)],
+        .AddressOf(x) => [data_long(mut p, x)],
+        .Add(a, b) => [add(mut p, of[a], of[b])],
+        .Minus(a, b) => [add_times(mut p, of[a], of[b], LOW)],
+        .Scaled { of: a, factor, plus } => [add_times(mut p, of[plus], of[a], factor)],
+        .Product(a, b) => [product(mut p, of[a], of[b])],
+        .Field { of: a, at, size } => [field(mut p, of[a], at, size)],
+        .Insert { from, at, size, over } => [insert(mut p, of[from], at, size, of[over])],
+        .ShiftBy(a, b) => [shift_by(mut p, of[a], of[b])],
+        .Widen { of: a, signed } => [widen(mut p, of[a], signed)],
+        .AddLong { a, b, factor } => [add_long(mut p, of[a], of[b], factor)],
+        .Test { rel, signed, a, b } => [compare(mut p, rel, signed, of[a], of[b])],
+        .Not(a) => [not(mut p, of[a])],
+        .Both(a, b) => [both(mut p, of[a], of[b])],
+        .Either(a, b) => [either(mut p, of[a], of[b])],
+        .Pick { on, a, b } => [pick(mut p, of[on], of[a], of[b])],
+        .Fp { f, of: xs } => [float(mut p, f, [of[x] for x in xs])],
+        .LoadByte { at } => one_byte(mut p, mut e, of[at], here),
+        .LoadHalf { at } => one_half(mut p, mut e, of[at], here),
+        .Load { at, words, when, .. } => {
+            let on = if when is .Some(f) { both(mut p, here, of[f]) } else { here }
+            load_words(mut p, mut e, false, of[at], words, on)
+        }
+        .SharedLoad { at, plus, words, .. } => {
+            let there = number(mut p, plus)
+            there = add(mut p, of[at], there)
+            load_words(mut p, mut e, true, there, words, here)
+        }
+        .Store { at, values } => {
+            e.effects.push(Effect { kind: .GlobalStore, at: of[at], values: [of[v] for v in values], when: here })
+            []
+        }
+        .SharedStore { at, plus, values } => {
+            let there = number(mut p, plus)
+            there = add(mut p, of[at], there)
+            e.effects.push(Effect { kind: .SharedStore, at: there, values: [of[v] for v in values], when: here })
+            []
+        }
+        .Barrier { when } => {
+            e.effects.push(Effect { kind: .Barrier, at: zero, values: [], when: if when is .Some(f) { of[f] } else { here } })
+            []
+        }
+        .Lookup { of: a, index } => [lookup(mut p, of[a], of[index])],
+        .Above { of: a, by } => [above(mut p, of[a], by)],
+    }
+}
+
+// The machine side
+
+priv struct Lane { block: u64, at: u64, on: u64, state: Vec<u64>, constants: Vec<u64> }
+
+/// Launch values are in bank 0. This one comes with the image and is the same in every launch.
+const IMAGE_BANK: u64 = 2
+
+priv fn flag_term(mut p: Pool, state: Vec<u64>, f: Flag) -> u64 {
+    let t = if f.index == TRUE_FLAG { truth(mut p, true) } else { state[FLAGS_AT + f.index] }
+    if f.not { not(mut p, t) } else { t }
+}
+
+/// An operand as a lane sees it that runs this instruction.
+priv fn arg_term(mut p: Pool, l: Lane, a: Arg) -> u64 {
+    match a {
+        .Reg(r) => if r == ZERO_REG { number(mut p, 0) } else { given_that(p, l.on, l.state[r]) },
+        .Bank { bank: number_of, offset } => if number_of == IMAGE_BANK && l.constants.get_cloned(offset / 4) is .Some(x) { number(mut p, x) } else { bank(mut p, number_of, offset) },
+        .Imm(x) => number(mut p, x),
+        .Flag(f) => {
+            let t = flag_term(mut p, l.state, f)
+            given_that(p, l.on, t)
+        }
+        // Addresses and targets are read by their own instructions.
+        .At { .. } | .To(_) => other(mut p, l.block, l.at),
+        .Half { data, high } => {
+            let long = data_long(mut p, data)
+            if high { high_half(mut p, long) } else { low_half(mut p, long) }
+        }
+    }
+}
+
+priv fn reg_term(mut p: Pool, l: Lane, r: u64) -> u64 { arg_term(mut p, l, .Reg(r)) }
+
+/// The address in two registers, if they are the halves of one 64-bit value.
+priv fn wide_term(mut p: Pool, l: Lane, a: Arg) -> u64 fails { Refused } {
+    let .At { reg, plus } = a else { fail Refused { why: .Unmodelled(l.at) } }
+    let low = reg_term(mut p, l, reg)
+    let high = reg_term(mut p, l, reg + 1)
+    let .Some(base) = whole(mut p, low, high) else { fail Refused { why: .OtherLoad { block: l.block, at: l.at } } }
+    let step = long_number(mut p, plus)
+    add_long(mut p, base, step, 1)
+}
+
+priv fn near_term(mut p: Pool, l: Lane, a: Arg) -> u64 fails { Refused } {
+    let .At { reg, plus } = a else { fail Refused { why: .Unmodelled(l.at) } }
+    let base = reg_term(mut p, l, reg)
+    let step = number(mut p, plus)
+    add(mut p, base, step)
+}
+
+/// a × k as 64 bits, if k is a known number.
+priv fn long_times(mut p: Pool, a: u64, k: u64, signed: bool) -> Option<u64> {
+    let factor = as_number(p, k)?
+    let wide = widen(mut p, a, signed)
+    let zero = long_number(mut p, 0)
+    let whole_factor = if signed && factor >> 31 == 1 { factor | (LOW << 32) } else { factor }
+    .Some(add_long(mut p, zero, wide, whole_factor))
+}
+
+/// The values an instruction writes, first the registers, then a predicate or the carry.
+priv fn inst_terms(mut p: Pool, mut e: Pass, l: Lane, i: Inst) -> Vec<u64> fails { Refused } {
+    let x: Vec<u64> = [arg_term(mut p, l, a) for a in i.args]
+    let zero = number(mut p, 0)
+    let lost = other(mut p, l.block, l.at)
+    let carry = given_that(p, l.on, l.state[CARRY_AT])
+    match i.op {
+        .MovBank | .MovReg | .MovImm => [x[1]],
+        .ReadSpecial => if i.args[1] is .Imm(n) { [special(mut p, n)] } else { [lost] },
+        .Add | .AddBank | .AddImm => [add(mut p, x[1], x[2])],
+        .AddCarry | .AddBankCarry | .AddImmCarry => [add(mut p, x[1], x[2]), carry_of(mut p, x[1], x[2])],
+        .AddHigh | .AddBankHigh => [finish_long(mut p, .None, x[1], x[2], carry) ?? lost],
+        .BankMinus => [add_times(mut p, x[1], x[2], LOW)],
+        .ScaleAddBankCarry | .ScaleAddImmCarry | .ScaleAddImm => {
+            let .Imm(by) = i.args[3] else { return [lost, lost] }
+            let part = add_times(mut p, zero, x[1], 1 << by)
+            [add(mut p, part, x[2]), carry_of(mut p, part, x[2])]
+        }
+        .MulBankAdd | .MulImmAdd | .MulImmAddCarry | .UMulImmAddCarry | .UMulBankCarry => {
+            let swapped = i.op == .UMulBankCarry
+            let part = product(mut p, x[1], x[2])
+            let rest = x[3]
+            // The lower word is the same for signed and unsigned factors.
+            [add(mut p, part, rest), if swapped || i.op == .UMulImmAddCarry || i.op == .MulImmAddCarry { carry_of(mut p, part, rest) } else { lost }]
+        }
+        .MulHighImm | .MulHighBank | .UMulHighImm | .UMulHighBank => {
+            let signed = i.op == .MulHighImm || i.op == .MulHighBank
+            let .Some(scaled) = long_times(mut p, x[1], x[2], signed) else { return [lost] }
+            [finish_long(mut p, .Some(scaled), zero, x[3], carry) ?? lost]
+        }
+        .ShiftLeft => if i.args[2] is .Imm(n) && n < 32 { [add_times(mut p, zero, x[1], 1 << n)] } else { [lost] },
+        // The sign bit in every place is the upper half of the value widened with its sign.
+        .ShiftRight if i.args[2] == .Imm(31) => {
+            let wide = widen(mut p, x[1], true)
+            [high_half(mut p, wide)]
+        }
+        // The upper word of a × 2^n is a shifted right by 32 - n.
+        .UMulHighBank2 => {
+            let k = as_number(p, x[2]) ?? 0
+            if k < 2 || k & (k - 1) != 0 { return [lost] }
+            let n: u64 = 0
+            while k >> n != 1 { n += 1 }
+            let part = field(mut p, x[1], 32 - n, n)
+            [add(mut p, part, x[3])]
+        }
+        .UShiftRight => [shift_by(mut p, x[1], x[2])],
+        // The upper word of a pair shifted left, of which the lower one is zero.
+        .ShiftLeftHigh => if i.args[1] == .Reg(ZERO_REG) && i.args[2] is .Imm(n) && n < 32 { [add_times(mut p, zero, x[3], 1 << n)] } else { [lost] },
+        // The upper half of a 64-bit value shifted left. Its lower half is the second operand.
+        .ShiftLeftPair => {
+            let .Imm(n) = i.args[2] else { return [lost] }
+            if n >= 64 { return [lost] }
+            let .Some(long) = whole(mut p, x[1], x[3]) else { return [lost] }
+            let none = long_number(mut p, 0)
+            let moved = add_long(mut p, none, long, 1 << n)
+            [high_half(mut p, moved)]
+        }
+        .ShiftRightPair if i.args[3] == .Reg(ZERO_REG) => [shift_by(mut p, x[1], x[2])],
+        .AndImm => {
+            let .Imm(mask) = i.args[2] else { return [lost] }
+            if mask == 0 || mask & (mask + 1) != 0 { return [lost] }
+            let n: u64 = 0
+            while mask >> n != 0 { n += 1 }
+            [field(mut p, x[1], 0, n)]
+        }
+        .And => [masked(mut p, x[1], x[2]) ?? lost],
+        // All ones where the first is less.
+        .LessMask => {
+            let on = compare(mut p, .Lt, false, x[1], x[2])
+            let ones = number(mut p, LOW)
+            [pick(mut p, on, ones, zero)]
+        }
+        .PickBytes => if i.args[2] is .Imm(which) { [bytes_of(mut p, x[1], x[3], which) ?? lost] } else { [lost] },
+        .Extract => if i.args[2] is .Imm(n) && n >> 8 >= 1 && (n & 255) + (n >> 8) <= 32 { [field(mut p, x[1], n & 255, n >> 8)] } else { [lost] },
+        .Insert => if i.args[2] is .Imm(n) && n >> 8 >= 1 && (n & 255) + (n >> 8) <= 32 { [insert(mut p, x[1], n & 255, n >> 8, x[3])] } else { [lost] },
+        .SelectBank => [pick(mut p, x[3], x[1], x[2])],
+        .Test { rel, signed, either: joins_or, .. } => {
+            let t = compare(mut p, rel, signed, x[1], x[2])
+            [if joins_or { either(mut p, t, x[3]) } else { both(mut p, t, x[3]) }]
+        }
+        .SetFlag => [x[1]],
+        .FAdd => [float(mut p, .Add, [x[1], x[2]])],
+        .FAddFlush => [float(mut p, .AddFlush, [x[1], x[2]])],
+        .FMul | .FMulBank => [float(mut p, .Mul, [x[1], x[2]])],
+        .FMulFlush => [float(mut p, .MulFlush, [x[1], x[2]])],
+        .FFmaFlush => [float(mut p, .FmaFlush, [x[1], x[2], x[3]])],
+        .FFma => [float(mut p, .Fma, [x[1], x[2], x[3]])],
+        .F32FromS8 => [float(mut p, .FromS8, [x[1]])],
+        .MinImm => {
+            let on = compare(mut p, .Lt, false, x[1], x[2])
+            [pick(mut p, on, x[1], x[2])]
+        }
+        .F32FromF16 => [float(mut p, .FromF16, [x[1]])],
+        .F32FromS16 => [float(mut p, .FromS16, [x[1]])],
+        .F32FromU16 => [float(mut p, .FromU16, [x[1]])],
+        .F32FromS32 => [float(mut p, .FromS32, [x[1]])],
+        .Load32 | .Load128 | .Tex32 | .Tex32Then | .Tex64 | .Tex64Then | .Tex128 | .Tex128Then => {
+            let words: u64 = match i.op { .Load32 | .Tex32 | .Tex32Then => 1, .Tex64 | .Tex64Then => 2, _ => 4 }
+            let at = wide_term(mut p, l, i.args[1])?
+            e.places.push(LoadSite { at: l.at, texture: kind(i.op) == .TexLoad, when: i.when })
+            load_words(mut p, mut e, false, at, words, l.on)
+        }
+        .TexS8 => {
+            let at = wide_term(mut p, l, i.args[1])?
+            e.places.push(LoadSite { at: l.at, texture: true, when: i.when })
+            one_byte(mut p, mut e, at, l.on)
+        }
+        .LoadU16 => {
+            let at = wide_term(mut p, l, i.args[1])?
+            e.places.push(LoadSite { at: l.at, texture: false, when: i.when })
+            one_half(mut p, mut e, at, l.on)
+        }
+        .SharedLoad32 | .SharedLoad64 => {
+            let at = near_term(mut p, l, i.args[1])?
+            e.places.push(LoadSite { at: l.at, texture: false, when: i.when })
+            load_words(mut p, mut e, true, at, if i.op == .SharedLoad32 { 1 } else { 2 }, l.on)
+        }
+        .Store32 | .Store128 | .SharedStore32 | .SharedStore64 | .Barrier => {
+            if i.op == .Barrier {
+                e.effects.push(Effect { kind: .Barrier, at: zero, values: [], when: l.on })
+                return []
+            }
+            let shared = kind(i.op) == .SharedStore
+            let at = if shared { near_term(mut p, l, i.args[0])? } else { wide_term(mut p, l, i.args[0])? }
+            let .Reg(r) = i.args[1] else { fail Refused { why: .Unmodelled(l.at) } }
+            let n: u64 = match i.op { .Store128 => 4, .SharedStore64 => 2, _ => 1 }
+            let values: Vec<u64> = []
+            for k in 0..n { values.push(reg_term(mut p, l, if r == ZERO_REG { r } else { r + k })) }
+            e.effects.push(Effect { kind: kind(i.op), at, values, when: l.on })
+            []
+        }
+        .ShuffleIndex => [lookup(mut p, x[1], x[2])],
+        .ShuffleDown => if i.args[2] is .Imm(n) { [above(mut p, x[1], n)] } else { [lost] },
+        // TEXDEPBAR changes no value, and what it waits for is checked by check_waits.
+        .WaitTex | .Nop | .Branch | .Exit => [],
+        .LoadS8 | .LoadU8 | .SetJoin | .JoinHere => fail Refused { why: .Unmodelled(l.at) },
+        _ => [lost, lost],
+    }
+}
+
+/// Run a machine block from this state. A guard that does not hold leaves the old value.
+priv fn machine_terms(mut p: Pool, block: u64, first: u64, insts: Vec<Inst>, constants: Vec<u64>, quiet: Vec<u64>, mut state: Vec<u64>) -> Pass fails { Refused } {
+    let e = Pass.new(block, quiet)
+    for k in 0..insts.len() {
+        let i = insts[k].clone()
+        let on = flag_term(mut p, state, i.when)
+        let l = Lane { block, at: first + k, on, state: state.clone(), constants: constants.clone() }
+        let values = inst_terms(mut p, mut e, l, i)?
+        write_values(mut p, block, first + k, i, on, values, mut state)
+    }
+    e
+}
+
+/// Put the results of an instruction where it writes them. One without a value is unknown.
+priv fn write_values(mut p: Pool, block: u64, at: u64, i: Inst, on: u64, values: Vec<u64>, mut state: Vec<u64>) {
+    let writes = touches(i).writes
+    // A result that goes to RZ is dropped, but a carry written beside it stays the last one.
+    let skip = if i.args.len() > 0 && i.args[0] == .Reg(ZERO_REG) && writes.contains(CARRY_AT) { 1u64 } else { 0u64 }
+    let old: Vec<u64> = [state[n] for n in writes]
+    for w in 0..writes.len() {
+        let new = values.get_cloned(w + skip) ?? other(mut p, block, at)
+        state[writes[w]] = pick(mut p, on, new, old[w])
+    }
+}
+
+// Edges
+
+priv fn as_home(mut p: Pool, block: u64, v: u64, h: Home, mut state: Vec<u64>) {
+    match h {
+        .Reg(r) => state[r] = given(mut p, block, v),
+        .Two { low, high } => {
+            let long = given_long(mut p, block, v)
+            state[low] = low_half(mut p, long)
+            state[high] = high_half(mut p, long)
+        }
+        .Flag(f) => {
+            let t = given(mut p, block, v)
+            state[FLAGS_AT + f.index] = if f.not { not(mut p, t) } else { t }
+        }
+    }
+}
+
+priv fn is_home(mut p: Pool, t: u64, h: Home, state: Vec<u64>) -> bool {
+    match h {
+        .Reg(r) => state[r] == t,
+        .Two { low, high } => state[low] == low_half(mut p, t) && state[high] == high_half(mut p, t),
+        .Flag(f) => flag_term(mut p, state, f) == t,
+    }
+}
+
+/// Typed blocks with the same machine block, in the order of their numbers. A block that has none is alone.
+priv fn groups_of(places: Vec<Place>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for b in 0..places.len() {
+        if places[b].at.is_some() && out.find_index({ g => places[g[0]].at == places[b].at }) is .Some(k) { out[k].push(b) } else { out.push([b]) }
+    }
+    out
+}
+
+priv fn homes_fit(t: Typed, places: Vec<Place>, groups: Vec<Vec<u64>>) -> bool {
+    for g in groups {
+        for b in g.slice(1, g.len()) { if !places[b].homes.is_empty() { return false } }
+        let b = g[0]
+        if places[b].homes.len() != t.regions[b].params.len() { return false }
+        let used: Vec<u64> = []
+        for k in 0..places[b].homes.len() {
+            let want = t.types[t.regions[b].params[k]]
+            let names: Vec<u64> = match places[b].homes[k] {
+                .Reg(r) if (want == .Word || want == .Float) && r < ZERO_REG => [r],
+                .Two { low, high } if want == .Long && low < ZERO_REG && high < ZERO_REG => [low, high],
+                .Flag(f) if want == .Flag && f.index < TRUE_FLAG => [FLAGS_AT + f.index],
+                _ => return false,
+            }
+            for n in names {
+                if used.contains(n) { return false }
+                used.push(n)
+            }
+        }
+    }
+    true
+}
+
+/// The state in which a lane arrives at a block. Nothing that was known about an earlier visit of the
+/// block survives, except through its parameters.
+priv fn arrive_in(mut p: Pool, t: Typed, places: Vec<Place>, to: u64, state: Vec<u64>) -> Vec<u64> {
+    let out = state.clone()
+    for n in 0..NAMES { if rests_on(p, out[n], to) { out[n] = unknown(mut p, to, n) } }
+    for k in 0..places[to].homes.len() { as_home(mut p, to, t.regions[to].params[k], places[to].homes[k], mut out) }
+    out
+}
+
+/// Proves that `m`, or the part of it that `places` names, does what `t` does.
+pub fn prove(m: Program, t: Typed, places: Vec<Place>) -> Proven fails { Refused } {
+    // A program that somebody put together by hand may have instructions that no word stands for.
+    let _ = place(m)?
+    check_written(m)?
+    check_waits(m, true)?
+    check_typed(t)?
+    let from = areas(t)
+    let still: Vec<bool> = [stays(t, a) for a in from]
+    // The image may bring more than the typed program knows of. Nothing is known about that.
+    for k in 0..t.data.len() { if k >= m.data.len() || m.data[k] != t.data[k] { fail Refused { why: .OtherData(k) } } }
+    if places.len() != t.regions.len() { fail Refused { why: .OtherShape(0) } }
+    let groups = groups_of(places)
+    if !homes_fit(t, places, groups) { fail Refused { why: .OtherShape(0) } }
+    check_places(m, t, places, groups)?
+    // The group that begins with each typed block.
+    let begins: Vec<Option<u64>> = Vec.filled(t.regions.len(), .None)
+    for g in 0..groups.len() { begins[groups[g][0]] = .Some(g) }
+    let w = Work { pool: Pool.new(), first: starts(m), of: Vec.filled(t.types.len(), 0), wanted: [] }
+    // Blocks that a value comes from have to stand before those that use it.
+    let over = dominators(t)
+    for b in 0..t.regions.len() { for d in b + 1..t.regions.len() { if over[b][d] { fail Refused { why: .OtherShape(b) } } } }
+    for g in groups {
+        let wanted = typed_terms(mut w.pool, t, still, g, mut w.of)?
+        w.wanted.push(wanted)
+    }
+    // What every register holds at the start of every group. This only has to be a good guess, since
+    // the last pass checks that it holds on every edge.
+    let entry: Vec<Option<Vec<u64>>> = Vec.filled(groups.len(), .None)
+    let start: Vec<u64> = [unknown(mut w.pool, 0, n) for n in 0..NAMES]
+    entry[0] = .Some(arrive_in(mut w.pool, t, places, 0, start))
+    let again = true
+    while again {
+        again = false
+        for g in 0..groups.len() {
+            let .Some(state) = entry[g].clone() else { continue }
+            let b = groups[g][0]
+            let _ = run_block(mut w, m, t, places, b, g, mut state)?
+            for e in ends(mut w, m, places, b, g, state)? {
+                let .Some(next) = e.to.block else { continue }
+                let next_group = begun_by(begins, next)?
+                let there = arrive_in(mut w.pool, t, places, next, e.state)
+                let .Some(old) = entry[next_group].clone() else {
+                    entry[next_group] = .Some(there)
+                    again = true
+                    continue
+                }
+                for n in 0..NAMES {
+                    let none = unknown(mut w.pool, next, n)
+                    if old[n] != there[n] && old[n] != none {
+                        old[n] = none
+                        again = true
+                    }
+                }
+                entry[next_group] = .Some(old)
+            }
+        }
+    }
+    // The proof, group by group and edge by edge.
+    let out = Proven { blocks: 0, instructions: 0, loads: 0, effects: 0, steady: [], assumes: [] }
+    let unwritten: Vec<u64> = []
+    let used = Vec.filled(m.blocks.len(), false)
+    for g in 0..groups.len() {
+        let b = groups[g][0]
+        let .Some(state) = entry[g].clone() else { fail Refused { why: .OtherShape(b) } }
+        let did = run_block(mut w, m, t, places, b, g, mut state)?
+        let wanted = w.wanted[g].pass.clone()
+        compare_block(w.pool, b, wanted, did)?
+        for k in 0..did.loads.len() { if did.loads[k].stays { unwritten.push(did.places[k].at) } }
+        out.loads += did.loads.len()
+        out.effects += did.effects.len()
+        if t.regions[b].end != .Outside && places[b].at is .Some(at) { used[at] = true }
+        for e in ends(mut w, m, places, b, g, state)? {
+            for x in e.through { used[x] = true }
+            let .Some(next) = e.to.block else { continue }
+            for k in 0..e.to.args.len() {
+                if !is_home(mut w.pool, e.to.args[k], places[next].homes[k], e.state) { fail Refused { why: .OtherValue { block: b, to: next, param: k } } }
+            }
+            let there = arrive_in(mut w.pool, t, places, next, e.state)
+            let .Some(held_there) = entry[begun_by(begins, next)?].clone() else { fail Refused { why: .OtherShape(next) } }
+            for n in 0..NAMES { if held_there[n] != there[n] && held_there[n] != unknown(mut w.pool, next, n) { fail Refused { why: .OtherShape(next) } } }
+        }
+    }
+    check_ways_in(m, t, places, used)?
+    let on_a_way = reached(m)
+    let warps = parting(m, unwritten)?
+    out.steady = unwritten.clone()
+    // Where the proof relied on nobody writing, and by way of what the typed program stores.
+    let leaned: Vec<Area> = []
+    let to: Vec<Area> = []
+    for r in t.regions { for s in r.steps {
+        if global_from(s.act) is .Some(at) && still[at] { for a in from[at] { if !leaned.contains(a) { leaned.push(a) } } }
+        if s.act is .Store { at, .. } { for a in from[at] { if !to.contains(a) { to.push(a) } } }
+    } }
+    let shuffles = false
+    for at in 0..used.len() { if used[at] {
+        if !on_a_way[at] { fail Refused { why: .Unreached(at) } }
+        out.blocks += 1
+        out.instructions += m.blocks[at].insts.len()
+        for i in m.blocks[at].insts { if kind(i.op) == .Cross { shuffles = true } }
+    } }
+    let whole_code = walk(m)
+    check_never(whole_code)?
+    check_around(mut whole_code, t, places, used, leaned, to)?
+    for a in leaned { out.assumes.push(.NeverWritten(a)) }
+    if !leaned.is_empty() { for a in to { out.assumes.push(.StoresStayOut(a)) } }
+    if (try check_waits(m, false)).is_err() { out.assumes.push(.GuardedLoadsCount) }
+    if warps.by_warp_number { out.assumes.push(.WarpNumber) }
+    if shuffles { out.assumes.push(.FullWarps) }
+    if places[0].at.is_none() && t.regions[0].end is .Go(.Next { block, .. }) && places[block].at is .Some(at) { out.assumes.push(.CodeBefore(w.first[at])) }
+    for b in 0..t.regions.len() { if t.regions[b].end == .Outside && places[b].at is .Some(at) { out.assumes.push(.CodeBehind(w.first[at])) } }
+    out
+}
+
+/// The group that an edge to this block enters. There is no way into the middle of one.
+priv fn begun_by(begins: Vec<Option<u64>>, b: u64) -> u64 fails { Refused } { begins[b] ?? { fail Refused { why: .OtherShape(b) } } }
+
+/// What one proof works with: the terms, the number of the first instruction of every machine block,
+/// the term of every typed value and what the typed groups load, store and hand over.
+priv struct Work { pool: Pool, first: Vec<u64>, of: Vec<u64>, wanted: Vec<Wanted> }
+
+/// Nothing is run for the code before the part and after it.
+priv fn run_block(mut w: Work, m: Program, t: Typed, places: Vec<Place>, b: u64, g: u64, mut state: Vec<u64>) -> Pass fails { Refused } {
+    let .Some(at) = places[b].at else { return Pass.new(b, []) }
+    if t.regions[b].end == .Outside { return Pass.new(b, []) }
+    let quiet = w.wanted[g].pass.quiet.clone()
+    machine_terms(mut w.pool, b, w.first[at], m.blocks[at].insts, m.constants, quiet, mut state)?
+}
+
+/// The machine blocks exist, and only the first and the last typed block can stand for other code.
+priv fn check_places(m: Program, t: Typed, places: Vec<Place>, groups: Vec<Vec<u64>>) fails { Refused } {
+    for g in groups { for b in g {
+        let end = t.regions[b].end.clone()
+        let .Some(at) = places[b].at else {
+            // The stand-in for the code before the part.
+            if b != 0 || !t.regions[0].steps.is_empty() || end is .Branch { .. } | .Outside | .Go(.Stop) { fail Refused { why: .OtherShape(b) } }
+            continue
+        }
+        if at >= m.blocks.len() || (end == .Outside && (g.len() > 1 || !t.regions[b].steps.is_empty())) { fail Refused { why: .OtherShape(b) } }
+    } }
+    if places[0].at is .Some(at) && at != 0 { fail Refused { why: .OtherShape(0) } }
+}
+
+/// If the part has code before it or behind it, that code can only come in where the part begins.
+priv fn check_ways_in(m: Program, t: Typed, places: Vec<Place>, used: Vec<bool>) fails { Refused } {
+    let begins: Option<u64> = .Some(0)
+    if places[0].at.is_none() {
+        let .Go(.Next { block, .. }) = t.regions[0].end else { fail Refused { why: .OtherShape(0) } }
+        if used[0] { fail Refused { why: .OtherShape(0) } }
+        begins = places[block].at
+    }
+    let on_a_way = reached(m)
+    for from in 0..m.blocks.len() {
+        if used[from] || (places[0].at.is_some() && !on_a_way[from]) { continue }
+        for to in successors(m, from) { if used[to] && begins != .Some(to) { fail Refused { why: .OtherShape(0) } } }
+    }
+}
+
+priv fn last_of(b: Block) -> Inst { b.insts[b.insts.len() - 1].clone() }
+
+/// The block a branch names, None for EXIT.
+priv fn target(i: Inst) -> Option<u64> { if i.op == .Branch && i.args[0] is .To(x) { .Some(x) } else { .None } }
+
+/// One way out of a group, the state a lane takes along, and the machine blocks in between.
+priv struct Way { to: Exit, state: Vec<u64>, through: Vec<u64> }
+
+/// The ways out of a group, after its machine block has been run to this state.
+priv fn ends(mut w: Work, m: Program, places: Vec<Place>, b: u64, g: u64, state: Vec<u64>) -> Vec<Way> fails { Refused } {
+    let end = w.wanted[g].end.clone()
+    let .Some(at) = places[b].at else {
+        let .One(to) = end else { fail Refused { why: .OtherShape(b) } }
+        return [Way { to, state: state.clone(), through: [] }]
+    }
+    let last = last_of(m.blocks[at])
+    let leaves = kind(last.op) == .Leave
+    match end {
+        .Outside => [],
+        .One(to) => {
+            if leaves && last.when != ALWAYS { fail Refused { why: .OtherShape(b) } }
+            [follow(mut w, m, places, b, if leaves { target(last) } else { .Some(at + 1) }, to, state)?]
+        }
+        .Two { on, yes, no } => {
+            if !leaves || last.when.index == TRUE_FLAG { fail Refused { why: .OtherShape(b) } }
+            // It asks the same thing and leads the same ways, or the opposite and the ways are swapped.
+            let asks = flag_term(mut w.pool, state, last.when)
+            let same = on == asks
+            if !same && on != not(mut w.pool, asks) { fail Refused { why: .OtherCondition(b) } }
+            let taken = follow(mut w, m, places, b, target(last), if same { yes } else { no }, state)?
+            let on_past = follow(mut w, m, places, b, .Some(at + 1), if same { no } else { yes }, state)?
+            [taken, on_past]
+        }
+    }
+}
+
+/// Go from the end of a block to where the edge leads. Machine blocks that belong to no typed block
+/// may lie in between, if they only move values.
+priv fn follow(mut w: Work, m: Program, places: Vec<Place>, b: u64, from: Option<u64>, to: Exit, state: Vec<u64>) -> Way fails { Refused } {
+    let out = Way { to: to.clone(), state: state.clone(), through: [] }
+    let goal: Option<u64> = if to.block is .Some(next) { places[next].at } else { .None }
+    let at = from
+    while at != goal {
+        let .Some(x) = at else { fail Refused { why: .OtherShape(b) } }
+        if x >= m.blocks.len() || out.through.contains(x) { fail Refused { why: .OtherShape(b) } }
+        for q in places { if q.at == at { fail Refused { why: .OtherShape(b) } } }
+        let pass = machine_terms(mut w.pool, b, w.first[x], m.blocks[x].insts, m.constants, [], mut out.state)?
+        let last = last_of(m.blocks[x])
+        if !pass.effects.is_empty() || !pass.loads.is_empty() || (kind(last.op) == .Leave && last.when != ALWAYS) { fail Refused { why: .OtherShape(b) } }
+        out.through.push(x)
+        at = if kind(last.op) == .Leave { target(last) } else { .Some(x + 1) }
+    }
+    out
+}
+
+priv fn compare_block(p: Pool, b: u64, wanted: Pass, did: Pass) fails { Refused } {
+    for k in 0..std.num.max(wanted.effects.len(), did.effects.len()) {
+        if k >= wanted.effects.len() || k >= did.effects.len() || wanted.effects[k] != did.effects[k] { fail Refused { why: .OtherEffect { block: b, step: k } } }
+    }
+    for k in 0..did.loads.len() {
+        let l = did.loads[k]
+        let i = did.places[k]
+        // The texture cache may still have what was there before a store.
+        if i.texture && !l.stays && wanted.loads.find_index({ w => !w.shared && w.at == l.at && w.bytes == l.bytes }).is_some() { fail Refused { why: .MayBeWritten { block: b, at: i.at } } }
+        if !wanted.loads.contains(l) { fail Refused { why: .OtherLoad { block: b, at: i.at } } }
+        // check_waits counts this one, but it never runs.
+        if i.texture && i.when != NEVER && as_truth(p, l.when) == .Some(false) { fail Refused { why: .Unmodelled(i.at) } }
+    }
+}

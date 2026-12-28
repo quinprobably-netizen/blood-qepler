@@ -1,0 +1,68 @@
+namespace q8bind
+
+// What can go wrong, in the words of the session in runtime/session.blood and with its rules.
+
+/// The two allocations of a request.
+@derive(Copy, Eq, Show)
+pub enum Role { Part, Out }
+
+/// Where a request was. `Check` and `Verify` run on the host. `Meet` waits for the other half.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Check
+    Init
+    Device
+    Qualify
+    Open
+    Load
+    Find
+    Allocate(Role)
+    Write(Role)
+    Meet
+    Launch
+    Wait
+    Read(Role)
+    Verify
+    Free(Role)
+    Unload
+    Close
+}
+
+@derive(Eq, Show)
+pub enum Cause {
+    /// The driver's own status, or 999 for a negative one.
+    Driver(i32)
+    /// Turned down here, by the binding or by q8.
+    Refused(str)
+    /// Nobody confirmed the other half, so nothing was started.
+    Stopped
+}
+
+@derive(Eq, Show)
+pub struct Trouble {
+    pub step: Step
+    pub cause: Cause
+}
+
+/// Why there is no result. Whatever could be given back has been, once.
+@derive(Eq, Show)
+pub struct Fault {
+    /// Never replaced by what cleanup ran into afterwards.
+    pub first: Trouble
+    pub cleanup: Vec<Trouble>
+    /// Something may still be held or running, the driver wants a new process, or the partner did. The process is latched.
+    pub quarantined: bool
+}
+
+priv fn refused(step: Step, why: str) -> Trouble { Trouble { step, cause: .Refused(why.clone()) } }
+
+/// Whether a refusal at this step leaves open what the process holds. An acquisition may have made something, and
+/// a release may have kept it.
+priv fn is_unsure(step: Step, code: i32) -> bool {
+    needs_restart(code) || step is .Open | .Load | .Allocate(_) | .Free(_) | .Unload | .Close
+}
+
+/// The CUDA 11.4 statuses that only a new process gets rid of. Same list as in runtime/session.blood.
+priv fn needs_restart(code: i32) -> bool {
+    code == 700 || code == 702 || (code >= 714 && code <= 719) || code == 911
+}

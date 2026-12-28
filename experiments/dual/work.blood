@@ -1,0 +1,111 @@
+/// What a caller may ask for, and how a request becomes one piece per die.
+namespace dual
+
+/// Bytes are little-endian and pass through untouched. Results come back the same way, 4 bytes a value.
+pub enum Job {
+    /// One of the four pointwise kernels: `q` holds a byte and `x` an FP32 value per lane. `x` and `scale`
+    /// have to be finite, as for one die in runtime/session.blood.
+    Pointwise { kernel: Kernel, q: Vec<u8>, scale: f32, x: Vec<u8> }
+    /// Blocks of 64 words. Word i of the result is word i XOR 33 of the input.
+    Swap { input: Vec<u8> }
+    /// `panels` partial results of `fours` x 4 FP32 values, one after the other. Each output is the sum
+    /// of its own value in every panel, added front to back.
+    Panels { part: Vec<u8>, fours: u64, panels: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum Arg {
+    Input(u64)
+    Output
+    Word(u32)
+}
+
+/// Everything one die needs. It never learns about the other half.
+priv struct Piece {
+    kernel: Kernel
+    inputs: Vec<Vec<u8>>
+    out_bytes: u64
+    args: Vec<Arg>
+    grid: u32
+    block: u32
+}
+
+priv const LANES: u64 = 1024
+priv const SWAP_WORDS: u64 = 64
+priv const PANEL_FOURS: u64 = 256
+
+/// Two pieces, die 0's first, or a refusal before anything touches a die.
+priv fn split(job: Job) -> Vec<Piece> fails { Error } {
+    match job {
+        .Pointwise { kernel, q, scale, x } => {
+            let n = q.len()
+            if kernel is .Swap | .Panels { fail Error.Invalid { why: "not a pointwise kernel" } }
+            if n > 2 * LANES { fail Error.Invalid { why: "more lanes than two blocks hold" } }
+            if x.len() != 4 * n { fail Error.Invalid { why: "x needs 4 bytes a lane" } }
+            if !scale.is_finite() || !are_finite(x) { fail Error.Invalid { why: "expected finite inputs" } }
+            let middle = cut(n, 1)?
+            [Piece {
+                kernel
+                inputs: [rows(q, 1, n, from, to), rows(x, 1, 4 * n, 4 * from, 4 * to)]
+                out_bytes: 4 * (to - from)
+                args: [Arg.Input(0), Arg.Word(scale.to_bits()), Arg.Input(1), Arg.Output]
+                grid: 1
+                block: (to - from).to_u32()
+            } for (from, to) in [(0u64, middle), (middle, n)]]
+        }
+        .Swap(input) => {
+            let block = 4 * SWAP_WORDS
+            if input.len() % block != 0 { fail Error.Invalid { why: "swap needs whole blocks of 64 words" } }
+            let middle = cut(input.len(), block)?
+            [Piece {
+                kernel: .Swap
+                inputs: [rows(input, 1, input.len(), from, to)]
+                out_bytes: to - from
+                args: [Arg.Input(0), Arg.Output]
+                grid: ((to - from) / block).to_u32()
+                block: SWAP_WORDS.to_u32()
+            } for (from, to) in [(0u64, middle), (middle, input.len())]]
+        }
+        .Panels { part, fours, panels } => {
+            if panels != 2 && panels != 8 { fail Error.Invalid { why: "expected 2 or 8 panels" } }
+            let stride = part.len() / panels
+            if part.len() % panels != 0 || stride % 16 != 0 || stride / 16 != fours {
+                fail Error.Invalid { why: "part needs 16 bytes per output group and panel" }
+            }
+            let middle = cut(fours, PANEL_FOURS)?
+            // The kernel has one number for both the bound and the distance between panels. A die's rows
+            // therefore have to be closed up. Its first panel starts mid-row, and so does every other.
+            [Piece {
+                kernel: .Panels
+                inputs: [rows(part, panels, stride, 16 * from, 16 * to)]
+                out_bytes: 16 * (to - from)
+                args: [Arg.Input(0), Arg.Output, Arg.Word((to - from).to_u32()), Arg.Word(panels.to_u32())]
+                grid: ((to - from + PANEL_FOURS - 1) / PANEL_FOURS).to_u32()
+                block: PANEL_FOURS.to_u32()
+            } for (from, to) in [(0u64, middle), (middle, fours)]]
+        }
+    }
+}
+
+/// Whether no FP32 value in `words` is an infinity or a NaN. Those have every exponent bit set.
+priv fn are_finite(words: Vec<u8>) -> bool {
+    for i in 0..words.len() / 4 {
+        if std.bytes.load_u32_le(words, 4 * i) & 0x7f800000 == 0x7f800000 { return false }
+    }
+    true
+}
+
+/// Where die 1 begins: on a whole block, with die 0 taking the odd one.
+priv fn cut(total: u64, block: u64) -> u64 fails { Error } {
+    let blocks = total / block + if total % block == 0 { 0 } else { 1 }
+    if blocks < 2 { fail Error.Invalid { why: "too small for two dies" } }
+    (blocks - blocks / 2) * block
+}
+
+/// Bytes `from..to` of each of `count` rows, one after the other.
+priv fn rows(all: Vec<u8>, count: u64, stride: u64, from: u64, to: u64) -> Vec<u8> {
+    let width = to - from
+    let out: Vec<u8> = Vec.filled(count * width, 0u8)
+    for r in 0..count { out.copy_from_slice(r * width, all, r * stride + from, width) }
+    out
+}

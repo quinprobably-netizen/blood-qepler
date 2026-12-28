@@ -1,0 +1,46 @@
+namespace swap
+
+priv fn compile_refused(symbol: str, mask: u64) -> bool {
+    let _ = compile(Program { symbol: symbol.clone(), mask }) catch { Unsupported { .. } => return true }
+    false
+}
+
+priv fn code_words(p: Program) -> Vec<u64> fails { Unsupported } {
+    let code = assemble(lower(p)?.view_of())?
+    let b = code.view_of()
+    let out: Vec<u64> = []
+    for i in 0..b.len() / 8 {
+        let v: u64 = 0
+        for j in 0..8 { v |= b[8 * i + j].to_u64() << (8 * j) }
+        out.push(v)
+    }
+    out
+}
+
+priv fn letters(n: u64) -> str {
+    let s: str = ""
+    for _ in 0..n { s.push("q") }
+    s
+}
+
+test "swap programs" {
+    let base = code_words(kernel_of(33))?
+    assert base.len() == 24
+    // The mask only moves the shuffle partner. Bits 23 to 27 of the word at 0x98 hold it.
+    for mask in 32..64 {
+        let w = code_words(kernel_of(mask))?
+        for i in 0..24 {
+            if i == 0x98 / 8 { assert w[i] == (base[i] & ~(0x1f << 23)) | ((mask & 31) << 23) } else { assert w[i] == base[i] }
+        }
+    }
+    let bad: Vec<u64> = [0, 1, 31, 64, 65, 96, 289, 0x100000021, std.u64.MAX]
+    for mask in bad {
+        assert compile_refused("swap", mask)
+        let _ = lower(kernel_of(mask)) catch { Unsupported { .. } => continue }
+        assert false
+    }
+    for name in ["", "_", "_param", "A", "swaP", "a1", "a b", "a.b", "a\n", "a\0", "é", letters(64)] {
+        assert compile_refused(name, 33)
+    }
+    for name in ["a", "__", "_a", "param", "tile", "entry", "shared", letters(63)] { assert !compile_refused(name, 33) }
+}

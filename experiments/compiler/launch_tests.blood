@@ -1,0 +1,293 @@
+namespace gpuc
+
+priv fn stays_safe(k: Kernel, blocks: u64, extents: Vec<u64>) -> Option<Why> { safe_with(k, Launch { blocks, lanes: k.lanes, extents: extents.clone() }) }
+
+priv fn safe_with(k: Kernel, l: Launch) -> Option<Why> {
+    check_launch(k, l) catch { Refused { why } => return .Some(why) }
+    .None
+}
+
+/// The nine sums that have a listing.
+priv fn nine_sums() -> Vec<PanelSum> {
+    let all: Vec<PanelSum> = [PanelSum { count: 2, fours: 6656, guarded: false }]
+    for (count, fours) in [(8u64, 845u64), (2, 3328), (2, 3405), (2, 3251), (8, 512), (8, 333), (8, 423), (8, 422)] { all.push(PanelSum { count, fours, guarded: true }) }
+    all
+}
+
+test "launch of the nine sums" {
+    for p in nine_sums() {
+        let k = p.kernel()?
+        let l = panel_launch(p)?
+        let (panels, out) = (p.count * p.fours, p.fours)
+        assert l == Launch { blocks: (p.fours + 255) / 256, lanes: 256, extents: [panels, out] }
+        assert safe_with(k, l) == .None
+        assert stays_safe(k, l.blocks, [panels - 1, out]) is .Some(.OutOfBounds(_)) && stays_safe(k, l.blocks, [panels, out - 1]) is .Some(.OutOfBounds(_))
+        // The bound stops the lanes of one more block. Without it they are outside.
+        assert (stays_safe(k, l.blocks + 1, [panels, out]) is .None) == p.guarded
+        if !p.guarded { continue }
+        // From block 2^24 on, the index wraps. Its lanes pass the bound and store where block 0 does.
+        let store = k.nodes.len() - 1
+        assert stays_safe(k, 1u64 << 24, [panels, out]) == .None
+        for blocks in [(1u64 << 24) + 1, 1u64 << 25, 0xffffffff] { assert stays_safe(k, blocks, [panels, out]) == .Some(.Race(store)) }
+        // The next panel, and a bound one too far.
+        let far = p.kernel()?
+        far.nodes[4] = .LoadPlus { buffer: 0, index: 2, plus: panels }
+        assert safe_with(far, l) == .Some(.OutOfBounds(4))
+        let late = p.kernel()?
+        late.nodes[3] = .LeaveFrom { index: 2, limit: out + 1 }
+        assert (safe_with(late, l) is .None) == (out % 256 == 0)
+        assert stays_safe(late, l.blocks + 1, [panels, out]) is .Some(.OutOfBounds(_))
+    }
+}
+
+/// NVIDIA's words for the panel sum in one block, with the buffers of the whole launch.
+priv fn block_alone(p: Panels, words: Vec<u64>, block: u64) -> Machine {
+    let m = panels_machine(p)
+    m.blocks = 1
+    m.first_block = block
+    run_vectors(words, mut m, false)
+    m
+}
+
+test "launch in single blocks" {
+    // What the listings do in blocks that are not the first.
+    for p in panel_listings() {
+        let words = words_of(compile(panel_sum(p.count, p.fours, p.fours != 6656))?.slots)?
+        let blocks = (p.fours + 255) / 256
+        for block in [1u64, blocks - 1] {
+            let m = block_alone(p, words, block)
+            assert !m.fault
+            for i in 0u64..4 * p.fours {
+                let sum = real(m.regions[0].cells[i])
+                for k in 1..p.count { sum += real(m.regions[0].cells[4 * k * p.fours + i]) }
+                // Its own vectors and no others.
+                assert m.regions[1].cells[i] == (if i / 1024 == block { bits_of(sum) } else { EMPTY })
+            }
+        }
+        // Past the end nothing happens, up to the last block whose index is right.
+        for block in [blocks, blocks + 1, 0xffffff] {
+            let m = block_alone(p, words, block)
+            assert m.fault == (p.fours == 6656) && m.regions[1].cells.find_index({ x => x != EMPTY }) is .None
+        }
+        // Block 2^24 has the numbers of block 0 and stores there again. The code cannot tell, so the
+        // launch has to be refused.
+        let again = block_alone(p, words, 1 << 24)
+        assert !again.fault && again.regions[1].cells[0] != EMPTY
+        let sum = PanelSum { count: p.count, fours: p.fours, guarded: p.fours != 6656 }
+        assert answer_for(sum, Launch { blocks: (1 << 24) + 1, ..panel_launch(sum)? }) == "Why.WrongSize"
+    }
+}
+
+test "launch sizes" {
+    let k = pointwise(.S8, false)
+    let good = Launch { blocks: 1, lanes: 77, extents: [77, 0, 77, 77] }
+    assert safe_with(k, good) == .None
+    for bad in [
+        Launch { blocks: 0, ..good.clone() }, Launch { blocks: 0x100000000, ..good.clone() }, Launch { blocks: std.u64.MAX, ..good.clone() },
+        Launch { lanes: 0, ..good.clone() }, Launch { lanes: 1025, ..good.clone() }, Launch { lanes: std.u64.MAX, ..good.clone() },
+        Launch { extents: [77, 0, 77], ..good.clone() }, Launch { extents: [77, 0, 77, 77, 0], ..good.clone() }, Launch { extents: [], ..good.clone() },
+        // A scalar has no elements.
+        Launch { extents: [77, 1, 77, 77], ..good.clone() }, Launch { extents: [77, 999999, 77, 77], ..good.clone() },
+    ] { assert safe_with(k, bad) == .Some(.WrongSize) }
+    assert safe_with(k, Launch { lanes: 78, ..good.clone() }) == .Some(.OutOfBounds(1))
+    // A kernel for 8 lanes may run with fewer and not with more, however large the buffers are.
+    for (lanes, want) in [(7u64, Option<Why>.None), (8, .None), (9, .Some(.WrongSize)), (1024, .Some(.WrongSize))] {
+        assert safe_with(Kernel { lanes: 8, ..k.clone() }, Launch { blocks: 1, lanes, extents: [9999, 0, 9999, 9999] }) == want
+    }
+    // A block with an odd number of lanes has one without a partner.
+    assert safe_with(swap(), Launch { blocks: 3, lanes: 64, extents: [192, 192] }) == .None
+    assert safe_with(swap(), Launch { blocks: 3, lanes: 63, extents: [192, 192] }) is .Some(.OutOfBounds(_))
+    // Nobody is left at limit 0. The empty buffer is refused all the same.
+    let none = Kernel { params: [.Buffer(.F32)], lanes: 4, nodes: [.LaneX, .LeaveFrom { index: 0, limit: 0 }, .Load { buffer: 0, index: 0 }] }
+    assert stays_safe(none, 1, [0]) == .Some(.OutOfBounds(2)) && stays_safe(none, 1, [1]) == .None
+    // The largest numbers there are.
+    let large = Kernel { params: [.Buffer(.F32)], lanes: 2, nodes: [.LaneX, .BlockX, .XorImm { of: 1, imm: 0xffffffff }, .MulAdd { of: 2, by: 0xffffffff, plus: 2 }, .Load { buffer: 0, index: 3 }] }
+    assert stays_safe(large, 0xffffffff, [std.u64.MAX]) == .Some(.OutOfBounds(4))
+    large.nodes[4] = .Load { buffer: 0, index: 2 }
+    assert stays_safe(large, 0xffffffff, [std.u64.MAX]) == .None
+}
+
+test "launch of a signed index" {
+    // 2^31 as a signed number is negative, however large the buffer is.
+    for (by, inside) in [(0x7fffffffu64, true), (0x80000000, false)] {
+        let k = Kernel { params: [.Buffer(.F32x4)], lanes: 2, nodes: [.LaneX, .BlockX, .MulAdd { of: 0, by, plus: 1 }, .AsSigned(2), .Load { buffer: 0, index: 3 }] }
+        assert (stays_safe(k, 1, [1u64 << 40]) is .None) == inside
+        k.nodes[4] = .Load { buffer: 0, index: 2 }
+        assert stays_safe(k, 1, [1u64 << 40]) == .None
+    }
+    let far = 1u64 << 40
+    assert stays_safe(swap(), 1 << 25, [far, far]) == .None && stays_safe(swap(), (1 << 25) + 1, [far, far]) == .Some(.OutOfBounds(4))
+}
+
+/// One store, or a load and a store, by lanes of 8. Node 2 is block × 8 + lane.
+priv fn stores(rest: Vec<Node>) -> Kernel {
+    let nodes: Vec<Node> = [.LaneX, .BlockX, .MulAdd { of: 1, by: 8, plus: 0 }]
+    nodes.append_copy(rest)
+    Kernel { params: [.Buffer(.F32x4), .Buffer(.F32x4)], lanes: 8, nodes }
+}
+
+test "launch keeps stores apart" {
+    let k = pointwise(.U8, true)
+    // Every block has the same lanes, so a second one stores again.
+    assert stays_safe(Kernel { lanes: 8, ..k.clone() }, 1, [8, 0, 8, 8]) == .None && stays_safe(Kernel { lanes: 8, ..k.clone() }, 2, [8, 0, 8, 8]) == .Some(.Race(7))
+    let put = Node.Store { buffer: 1, index: 2, value: 3 }
+    let cases: Vec<(Vec<Node>, Option<Why>)> = [
+        ([.Load { buffer: 0, index: 2 }, put], .None),
+        // In place, and through the same number read as signed.
+        ([.Load { buffer: 1, index: 2 }, put], .None),
+        ([.AsSigned(2), .Load { buffer: 1, index: 3 }, .Store { buffer: 1, index: 2, value: 4 }], .None),
+        ([.Load { buffer: 1, index: 2 }, put, put], .None),
+        // The element of a neighbor, before and after its store.
+        ([.LoadPlus { buffer: 1, index: 2, plus: 1 }, put], .Some(.Race(4))),
+        ([.Load { buffer: 0, index: 2 }, put, .LoadPlus { buffer: 1, index: 2, plus: 1 }], .Some(.Race(5))),
+        ([.XorImm { of: 2, imm: 1 }, .Load { buffer: 1, index: 3 }, .Store { buffer: 1, index: 2, value: 4 }], .Some(.Race(5))),
+        // Another order of the same numbers is still one per lane.
+        ([.XorImm { of: 2, imm: 5 }, .Load { buffer: 0, index: 3 }, .Store { buffer: 1, index: 3, value: 4 }], .None),
+        ([.ShuffleXor1(2), .Load { buffer: 0, index: 3 }, .Store { buffer: 1, index: 3, value: 4 }], .None),
+        // By lane or by block alone, and with blocks that lie over each other.
+        ([.Load { buffer: 0, index: 2 }, .Store { buffer: 1, index: 0, value: 3 }], .Some(.Race(4))),
+        ([.Load { buffer: 0, index: 2 }, .Store { buffer: 1, index: 1, value: 3 }], .Some(.Race(4))),
+        ([.MulAdd { of: 1, by: 7, plus: 0 }, .Load { buffer: 0, index: 2 }, .Store { buffer: 1, index: 3, value: 4 }], .Some(.Race(5))),
+        ([.MulAdd { of: 1, by: 9, plus: 0 }, .Load { buffer: 0, index: 2 }, .Store { buffer: 1, index: 3, value: 4 }], .None),
+        // lane × 8 + block has three blocks and is fine. Only block × n + lane is known to be.
+        ([.MulAdd { of: 0, by: 8, plus: 1 }, .Load { buffer: 0, index: 2 }, .Store { buffer: 1, index: 3, value: 4 }], .Some(.Race(5))),
+    ]
+    for (rest, want) in cases { assert stays_safe(stores(rest), 3, [100, 100]) == want }
+}
+
+priv fn roll(mut state: u64, below: u64) -> u64 {
+    state = state ^ ((state << 13) & 0xffffffffffffffff)
+    state = state ^ (state >> 7)
+    state = state ^ ((state << 17) & 0xffffffffffffffff)
+    (state >> 8) % below
+}
+
+/// Whether a lane really leaves a buffer or meets the store of another one, by running every lane.
+priv fn really_unsafe(k: Kernel, blocks: u64, extents: Vec<u64>) -> bool {
+    // Who touched each element, and whether it was stored.
+    let touched: Map<u64, (u64, bool)> = Map.new()
+    for owner in 0..blocks * k.lanes {
+        let v: Vec<u64> = []
+        for n in k.nodes {
+            let access: Option<(u64, u64, bool)> = match n {
+                .Load { buffer, index } => .Some((buffer, v[index], false)),
+                .LoadPlus { buffer, index, plus } => .Some((buffer, v[index] + plus, false)),
+                .Store { buffer, index, .. } => .Some((buffer, v[index], true)),
+                _ => .None,
+            }
+            if access is .Some((buffer, at, stores)) {
+                if at >= extents[buffer] { return true }
+                let key = buffer * (1u64 << 40) + at
+                let (first, stored) = touched.lookup(key) ?? (owner, false)
+                if first != owner && (stores || stored) { return true }
+                touched.insert(key, (first, stored || stores))
+            }
+            if n is .LeaveFrom { index: of, limit } && v[of] >= limit { break }
+            v.push(match n {
+                .LaneX => owner % k.lanes,
+                .BlockX => owner / k.lanes,
+                .XorImm { of, imm } => v[of] ^ imm,
+                .MulAdd { of, by, plus } => (v[of] * by + v[plus]) & 0xffffffff,
+                // A negative index is far outside.
+                .AsSigned(a) => if v[a] >= 0x80000000 { 1u64 << 39 } else { v[a] },
+                _ => 0,
+            })
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq, std.Show)
+priv struct Launches { safe: u64 = 0, safe_with_store: u64 = 0, refused_unsafe: u64 = 0, refused_safe: u64 = 0 }
+
+/// Random kernels, some with factors that wrap after a few blocks. Buffer 0 is only read.
+priv fn random_launches(seed: u64, kernels: u64) -> Launches {
+    let state = seed
+    let seen = Launches {}
+    for _ in 0..kernels {
+        let lanes = 1 + roll(mut state, 12)
+        let nodes: Vec<Node> = [.LaneX, .BlockX, .MulAdd { of: 1, by: lanes + roll(mut state, 2), plus: 0 }, .Load { buffer: 0, index: 0 }]
+        let numbers: Vec<u64> = [0, 1, 2]
+        let signed: Vec<u64> = []
+        let stored = false
+        for _ in 0..3 + roll(mut state, 6) {
+            // The usual index more often than others, or hardly any store would be safe.
+            let of = if roll(mut state, 2) == 0 { 2 } else { numbers[roll(mut state, numbers.len())] }
+            let plus = numbers[roll(mut state, numbers.len())]
+            // Accesses may also take a signed number.
+            let index = if signed.is_empty() || roll(mut state, 3) > 0 { of } else { signed[roll(mut state, signed.len())] }
+            let at = nodes.len()
+            match roll(mut state, 9) {
+                0 => nodes.push(.XorImm { of, imm: roll(mut state, 9) }),
+                1 => nodes.push(.MulAdd { of, by: roll(mut state, 9), plus }),
+                2 => nodes.push(.MulAdd { of: 1, by: (1u64 << 30) + roll(mut state, 2), plus: 0 }),
+                3 => {
+                    nodes.push(.AsSigned(of))
+                    signed.push(at)
+                    continue
+                }
+                4 => {
+                    nodes.push(.LeaveFrom { index: of, limit: roll(mut state, 60) })
+                    continue
+                }
+                5 => {
+                    nodes.push(.Load { buffer: roll(mut state, 2), index })
+                    continue
+                }
+                6 => {
+                    nodes.push(.LoadPlus { buffer: roll(mut state, 2), index, plus: roll(mut state, 20) })
+                    continue
+                }
+                _ => {
+                    nodes.push(.Store { buffer: 1, index, value: 3 })
+                    stored = true
+                    continue
+                }
+            }
+            numbers.push(at)
+        }
+        let k = Kernel { params: [.Buffer(.F32x4), .Buffer(.F32x4)], lanes, nodes }
+        let blocks = 1 + roll(mut state, 6)
+        let extents: Vec<u64> = [if roll(mut state, 3) == 0 { 1 + roll(mut state, 120) } else { 1u64 << 33 }, if roll(mut state, 3) == 0 { 1 + roll(mut state, 120) } else { 1u64 << 33 }]
+        let bad = really_unsafe(k, blocks, extents)
+        let why = stays_safe(k, blocks, extents)
+        assert why is .None | .Some(.OutOfBounds(_)) | .Some(.Race(_))
+        if why is .None {
+            assert !bad
+            if stored { seen.safe_with_store += 1 } else { seen.safe += 1 }
+        } else if bad { seen.refused_unsafe += 1 } else { seen.refused_safe += 1 }
+    }
+    seen
+}
+
+test "launch against running every lane" {
+    // The refused ones that are safe need more than the largest value of an index, or another reason
+    // why no two lanes share one.
+    assert random_launches(20261225, 3000) == Launches { safe: 758, safe_with_store: 714, refused_unsafe: 1317, refused_safe: 211 }
+}
+
+priv fn launch_refusal(k: Kernel, l: Launch) -> Option<Why> {
+    let _ = compile_for(k, l) catch { Refused { why } => return .Some(why) }
+    .None
+}
+
+test "launch and lanes in the result" {
+    // The pointwise listings are good for every number of lanes, the swap for
+    // 64, and only `compile_for` says which launch the bounds hold for.
+    let k = pointwise(.S8, false)
+    let l = Launch { blocks: 1, lanes: 77, extents: [77, 0, 77, 100] }
+    let b = compile_for(k, l)?
+    assert (b.least_lanes, b.lanes) == (1, 77) && b.launch == .Some(l.clone()) && b.exits == [b.exit_at] && b.block_reads.is_empty()
+    assert compile(k)?.lanes == 1024 && compile(k)?.launch is .None
+    let s = compile_for(swap(), Launch { blocks: 9, lanes: 64, extents: [576, 576] })?
+    assert (s.least_lanes, s.lanes) == (64, 64) && s.exits == [s.exit_at] && s.block_reads == [0x20u64]
+    // Both kernels have listings, so only the launch can be the reason.
+    let unsafe: Vec<(Kernel, Launch, Why)> = [
+        (k.clone(), Launch { lanes: 78, ..l.clone() }, .OutOfBounds(1)),
+        (k.clone(), Launch { blocks: 2, ..l.clone() }, .Race(7)),
+        (k.clone(), Launch { blocks: 0, ..l.clone() }, .WrongSize),
+        (swap(), Launch { blocks: 10, lanes: 64, extents: [576, 576] }, .OutOfBounds(4)),
+    ]
+    for (kernel, launch, want) in unsafe { assert launch_refusal(kernel, launch) == .Some(want) }
+    for lanes in [2u64, 32, 62] { assert (try { compile_for(swap(), Launch { blocks: 9, lanes, extents: [576, 576] })?.lanes }) is .Err(_) }
+}

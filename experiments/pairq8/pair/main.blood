@@ -1,0 +1,85 @@
+namespace pairq8
+
+priv const USAGE: str = "pairq8 WORKER INPUT COUNT FIRST DIE LIMIT RESERVE OUT"
+
+/// `pairq8 WORKER INPUT COUNT FIRST DIE LIMIT RESERVE OUT`
+///
+/// INPUT is a file with every panel of a reduction of COUNT panels. The first FIRST vectors go to die DIE, 0 or 1, and
+/// the rest to the other one. LIMIT is the milliseconds from now until everything has to be over, and without RESERVE of
+/// them left nothing is launched any more. OUT is made here and gets the file `result`, or none.
+///
+/// One line of JSON on stdout says what happened. Exit status 0 with a result, 1 without one, 2 if nothing was started,
+/// 3 if a process cannot even be killed. SIGTERM, SIGINT and SIGHUP stop it.
+pub fn main() -> u8 {
+    provide { std.sys.Host, Boot, Lookout } {
+        let began = Boot.now()
+        if Boot.failed() != 0 {
+            std.sys.Stdio.eprintln("the clock cannot be read, so there is no deadline")
+            return 2
+        }
+        std.sys.Process.ignore_sigpipe()
+        // Before anything that takes time, and before there are children.
+        let stop = std.sys.Signals.open([.Term, .Int, .Hup]) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("cannot listen to signals")
+                return 2
+            }
+        }
+        let status = try { serve(began, stop)? } catch {
+            Refused { why } => {
+                std.sys.Stdio.eprintln("$why\n$USAGE")
+                2
+            }
+        }
+        std.sys.Signals.close(move stop) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("the signals stay blocked") }
+        status
+    }
+}
+
+priv fn serve(began: u64, stop: std.sys.SignalWatcher) -> u8 needs { std.sys.Host, Boot, Lookout } fails { Refused } {
+    let job = request(began, std.os.args())?
+    // What can't be checked afterwards isn't run at all.
+    let .Some(want) = reference(job.halves[0].count, job.whole.view_of()) else { fail Refused { why: "an input or a sum is not finite, so the reference cannot check it" } }
+    let signals = if std.sys.Signals.poll_fd(stop) is .Some(fd) { fd.raw_fd() } else { -1 }
+    if Lookout.start(signals, began) != 0 { fail Refused { why: "cannot watch over processes here" } }
+    std.sys.Fs.create_dir_mode(job.out, 0o700) catch { std.sys.IoError { .. } => fail Refused { why: "cannot make ${job.out}" } }
+    let record = run(job, want.view_of(), stop)
+    // The exit status says it too, if nobody reads this.
+    std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(record)}\n").view_of()) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("nobody reads the record") }
+    match record.verdict {
+        "committed" => 0,
+        "stuck" => 3,
+        _ => 1,
+    }
+}
+
+priv fn request(began: u64, args: Vec<str>) -> Job needs { std.sys.Fs } fails { Refused } {
+    if args.len() != 8 { fail Refused { why: "expected 8 arguments" } }
+    let (count, first, die) = (number(args[2], 8)?, number(args[3], 6656)?, number(args[4], 1)?)
+    let limit = number(args[5], LONGEST_LIMIT)?
+    let reserve = number(args[6], LONGEST_LIMIT)?
+    if reserve == 0 || reserve >= limit { fail Refused { why: "expected 0 < RESERVE < LIMIT" } }
+    let halves = q8.cut(count.to_u32(), first.to_u32()) catch { q8.Unsupported { .. } => fail Refused { why: "there are no images for this cut" } }
+    let bytes = count * 16 * (halves[0].fours + halves[1].fours).to_u64()
+    let whole = std.sys.Fs.read_regular_bounded_nofollow(args[1], bytes) catch { std.sys.IoError { .. } => fail Refused { why: "expected a file with $bytes bytes of input" } }
+    if whole.len() != bytes { fail Refused { why: "expected a file with $bytes bytes of input" } }
+    Job {
+        worker: args[0].clone()
+        whole: std.bytes.Bytes.into_vec(move whole)
+        halves
+        die: die.to_u32()
+        until: began + limit * 1000000
+        reserve: reserve * 1000000
+        out: args[7].clone()
+    }
+}
+
+/// Milliseconds.
+priv const LONGEST_LIMIT: u64 = 600000
+
+priv fn number(text: str, most: u64) -> u64 fails { Refused } {
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => fail Refused { why: "expected a number instead of '$text'" } }
+    if "$n" != text { fail Refused { why: "expected '$n' instead of '$text'" } }
+    if n > most { fail Refused { why: "$n is more than $most" } }
+    n
+}

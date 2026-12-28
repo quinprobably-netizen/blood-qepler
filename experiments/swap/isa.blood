@@ -1,0 +1,160 @@
+namespace swap
+
+// sm_37 instruction forms. A form lists where each operand goes and how wide its field is, so
+// a value that does not fit is refused, never masked. Modifiers belong to the fixed bits.
+
+@derive(Copy, Eq)
+priv enum Op {
+    MovConst
+    MovImm
+    ReadLane
+    ReadBlock
+    XorImm
+    MulAddImm
+    ShiftImm
+    ScaleAddLow
+    MulAddHigh
+    LoadGlobal
+    StoreGlobal
+    LoadShared
+    StoreShared
+    Barrier
+    ShuffleXor
+    Exit
+}
+
+/// Const is a byte offset in bank 0.
+@derive(Copy, Eq)
+priv enum Operand { Absent, Reg(u64), Const(u64), Imm(u64) }
+
+/// `d` is the destination, or the value a store writes. `a` is the first source or the address.
+@derive(Copy, Eq)
+priv struct Inst { op: Op, d: Operand = .Absent, a: Operand = .Absent, b: Operand = .Absent, c: Operand = .Absent }
+
+@derive(Copy, Eq)
+priv enum Field {
+    Empty
+    /// Eight bits from this position. RZ (255) is refused, because no form here has been seen with it.
+    Gpr(u64)
+    /// The same for the low half of a 64-bit address, an even register and the next one.
+    Pair(u64)
+    /// Thirteen bits from bit 23, counting words of bank 0. The bit above makes the offset negative.
+    Slot
+    /// First bit and width of an unsigned number.
+    Num(u64, u64)
+}
+
+@derive(Copy)
+priv struct Form { base: u64, d: Field = .Empty, a: Field = .Empty, b: Field = .Empty, c: Field = .Empty }
+
+/// Every bit of a word that the field may set.
+priv fn field_mask(f: Field) -> u64 {
+    match f {
+        .Empty => 0,
+        .Gpr(at) | .Pair(at) => 0xff << at,
+        .Slot => 0x1fff << 23,
+        .Num(at, width) => ((1 << width) - 1) << at,
+    }
+}
+
+const ALL_OPS: [Op; 16] = [
+    .MovConst, .MovImm, .ReadLane, .ReadBlock, .XorImm, .MulAddImm, .ShiftImm, .ScaleAddLow,
+    .MulAddHigh, .LoadGlobal, .StoreGlobal, .LoadShared, .StoreShared, .Barrier, .ShuffleXor, .Exit,
+]
+
+priv fn form(op: Op) -> Form {
+    let d: Field = .Gpr(2)
+    let a: Field = .Gpr(10)
+    let address: Field = .Pair(10)
+    match op {
+        .MovConst => Form { base: 0x64c03c00001c0002, d, b: .Slot },
+        .MovImm => Form { base: 0x74000000001fc002, d, b: .Num(23, 32) },
+        .ReadLane => Form { base: 0x86400000109c0002, d },  // SR_TID.X
+        .ReadBlock => Form { base: 0x86400000129c0002, d }, // SR_CTAID.X
+        .XorImm => Form { base: 0x22000000001c0000, d, a, b: .Num(23, 32) },
+        // d = a × b + c, low 32 bits, signed sources. The sign of b sits at bit 59 and stays zero.
+        .MulAddImm => Form { base: 0xa1080000001c0001, d, a, b: .Num(23, 19), c: .Gpr(42) },
+        .ShiftImm => Form { base: 0xc2400000001c0001, d, a, b: .Num(23, 5) },
+        .ScaleAddLow => Form { base: 0x60c40800001c0002, d, a, b: .Slot }, // ISCADD.CC, shift 2
+        // IMAD.HI.X, d = high(a × c) + b + carry, signed sources.
+        .MulAddHigh => Form { base: 0x93180000001c0002, d, a, b: .Slot, c: .Gpr(42) },
+        .LoadGlobal => Form { base: 0xc4800000001c0000, d, a: address },  // LD.E, 32 bits
+        .StoreGlobal => Form { base: 0xe4800000001c0000, d, a: address }, // ST.E, 32 bits
+        .LoadShared => Form { base: 0x7a600000001c0002, d, a },
+        .StoreShared => Form { base: 0x7ae00000001c0002, d, a },
+        .Barrier => Form { base: 0x8540dc00001c0002 }, // BAR.SYNC 0
+        // SHFL.BFLY PT with an immediate partner mask. The limit of 31 keeps every lane in range.
+        .ShuffleXor => Form { base: 0x78b803e7801c0002, d, a, b: .Num(23, 5) },
+        .Exit => Form { base: 0x18000000001c003c },
+    }
+}
+
+priv fn put(o: Operand, f: Field) -> u64 fails { Unsupported } {
+    match f {
+        .Empty => match o { .Absent => 0, _ => fail Unsupported {} },
+        .Gpr(at) => match o { .Reg(n) if n < 255 => n << at, _ => fail Unsupported {} },
+        .Pair(at) => match o { .Reg(n) if n % 2 == 0 && n < 254 => n << at, _ => fail Unsupported {} },
+        .Slot => match o {
+            .Const(offset) if offset % 4 == 0 && offset / 4 <= 0x1fff => (offset / 4) << 23,
+            _ => fail Unsupported {},
+        },
+        .Num(at, width) => match o { .Imm(v) if v < 1 << width => v << at, _ => fail Unsupported {} },
+    }
+}
+
+/// Encode one instruction, or refuse a missing, extra, misplaced or oversized operand.
+priv fn pack(i: Inst) -> u64 fails { Unsupported } {
+    let f = form(i.op)
+    f.base | put(i.d, f.d)? | put(i.a, f.a)? | put(i.b, f.b)? | put(i.c, f.c)?
+}
+
+/// What follows the exit in every reference, the second as often as the last group needs.
+const BRANCH_TO_SELF: u64 = 0x12007ffffc1c003c
+const NOP: u64 = 0x85800000001c3c02
+
+/// The other forms of the pointwise kernels in sm37/, whose code `container` wraps too. `lower` never makes them.
+const POINTWISE_FORMS: [Form; 10] = [
+    Form { base: 0xc1800000001c0000, d: .Gpr(2), a: .Pair(10) },                             // LD.E.S8
+    Form { base: 0xc0800000001c0000, d: .Gpr(2), a: .Pair(10) },                             // LD.E.U8
+    Form { base: 0xe5c00000001c9802, d: .Gpr(2), b: .Gpr(23) },                              // I2F.F32.S16
+    Form { base: 0xe5c00000001c1802, d: .Gpr(2), b: .Gpr(23) },                              // I2F.F32.U16
+    Form { base: 0x60840000001c0002, d: .Gpr(2), a: .Gpr(10), b: .Slot },                    // IADD.CC
+    Form { base: 0x60804000001ffc02, d: .Gpr(2), b: .Slot },                                 // IADD.X with RZ
+    Form { base: 0x92100000001c0002, d: .Gpr(2), a: .Gpr(10), b: .Slot, c: .Gpr(42) },       // IMAD.U32.U32.HI.X
+    Form { base: 0x63400000001c0002, d: .Gpr(2), a: .Gpr(10), b: .Slot },                    // FMUL by a constant
+    Form { base: 0xe3400000001c0002, d: .Gpr(2), a: .Gpr(10), b: .Gpr(23) },                 // FMUL
+    Form { base: 0xe2c00000001c0002, d: .Gpr(2), a: .Gpr(10), b: .Gpr(23) },                 // FADD
+]
+
+/// Whether the word is an instance of this form, whatever its operands.
+priv fn is_form(w: u64, f: Form) -> bool {
+    w & ~(field_mask(f.d) | field_mask(f.a) | field_mask(f.b) | field_mask(f.c)) == f.base
+}
+
+/// The form of a word, or nothing if neither kernel family contains it. No word fits two forms.
+priv fn form_of(w: u64) -> Option<Form> {
+    for op in ALL_OPS { if is_form(w, form(op)) { return .Some(form(op)) } }
+    for f in POINTWISE_FORMS { if is_form(w, f) { return .Some(f) } }
+    .None
+}
+
+/// One more than the highest register a word of this form touches, or nothing for half an address pair.
+/// RZ counts as register 255, more than `container` lets a kernel have.
+priv fn registers_in(w: u64, f: Form) -> Option<u64> {
+    let top: u64 = 0
+    for field in [f.d, f.a, f.b, f.c] {
+        let end: u64 = match field {
+            .Gpr(at) => ((w >> at) & 0xff) + 1,
+            .Pair(at) if (w >> at) & 1 == 0 => ((w >> at) & 0xff) + 2,
+            .Pair(_) => return .None,
+            _ => 0,
+        }
+        top = std.num.max(top, end)
+    }
+    .Some(top)
+}
+
+/// The byte offset of the constant that a word of this form reads. Each reads one 32-bit word.
+priv fn constant_in(w: u64, f: Form) -> Option<u64> {
+    if f.b is .Slot { .Some(4 * ((w & field_mask(.Slot)) >> 23)) } else { .None }
+}

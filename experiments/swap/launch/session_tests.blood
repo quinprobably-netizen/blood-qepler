@@ -1,0 +1,299 @@
+namespace swap_launch
+
+const CONTEXT: u64 = 0x7f0000001000
+const HANDLE: u64 = 0x7f0000003000
+const FUNCTION: Loaded = Loaded {
+    module: 0x7f0000002000, function: HANDLE, threads_per_block: 1024, shared_bytes: 256, binary_version: 37
+}
+
+priv fn k80(die: u32) -> Device {
+    Device { die, major: 3, minor: 7, threads_per_block: 1024, block_x: 1024, grid_x: 65535, shared_per_block: 49152, warp: 32 }
+}
+
+priv fn swap_image() -> Image fails { InvalidLaunch } {
+    let b = bytes_of(SWAP)
+    check_image(b, honest(b, "swap"))?
+}
+
+/// A session with its function and two buffers of two blocks.
+priv fn ready(die: u32, context: u64) -> (Session, Buffer, Buffer) fails { InvalidLaunch } {
+    let s = Session.open(k80(die), context)?
+    s.load(swap_image()?, FUNCTION)?
+    let input = s.adopt(0x200000000, 1024)?
+    let output = s.adopt(0x200010000, 1024)?
+    (move s, input, output)
+}
+
+priv fn why_no_plan(s: Session, input: Buffer, output: Buffer, blocks: u64) -> str {
+    let _ = s.plan(input, output, blocks) catch { InvalidLaunch { why } => return why }
+    ""
+}
+
+priv fn opens(d: Device, context: u64) -> bool {
+    let _ = Session.open(d, context) catch { InvalidLaunch { .. } => return false }
+    true
+}
+
+priv fn adopts(mut s: Session, base: u64, bytes: u64) -> bool {
+    let _ = s.adopt(base, bytes) catch { InvalidLaunch { .. } => return false }
+    true
+}
+
+priv fn releases(mut s: Session, b: Buffer) -> bool {
+    let _ = s.release(b) catch { InvalidLaunch { .. } => return false }
+    true
+}
+
+test "swap session plans one call" {
+    let (s, input, output) = ready(1, CONTEXT)?
+    let c = s.plan(input, output, 2)?
+    assert c.function == HANDLE
+    assert c.grid[0] == 2 && c.grid[1] == 1 && c.grid[2] == 1
+    assert c.block[0] == 64 && c.block[1] == 1 && c.block[2] == 1
+    // The 256 bytes in the image are not asked for again.
+    assert c.dynamic_shared == 0
+    assert c.cells[0] == 0x200000100 && c.cells[1] == 0x200010100
+    assert buffer_bytes(2)? == 1024 && buffer_bytes(0x2000000)? == 0x200000200
+    for blocks in [0u64, 0x2000001, std.u64.MAX] { assert (try buffer_bytes(blocks)).is_err() }
+}
+
+test "swap session needs a K80 with room" {
+    let d = k80(0)
+    assert opens(d, CONTEXT) && !opens(d, 0)
+    assert !opens(Device { major: 5, ..d }, CONTEXT) && !opens(Device { minor: 5, ..d }, CONTEXT)
+    assert opens(Device { threads_per_block: 64, ..d }, CONTEXT) && !opens(Device { threads_per_block: 63, ..d }, CONTEXT)
+    assert opens(Device { block_x: 64, ..d }, CONTEXT) && !opens(Device { block_x: 63, ..d }, CONTEXT)
+    assert opens(Device { shared_per_block: 256, ..d }, CONTEXT) && !opens(Device { shared_per_block: 255, ..d }, CONTEXT)
+    assert !opens(Device { shared_per_block: -1, ..d }, CONTEXT)
+    assert !opens(Device { warp: 64, ..d }, CONTEXT) && !opens(Device { warp: 0, ..d }, CONTEXT)
+    assert opens(Device { grid_x: 1, ..d }, CONTEXT)
+    for grid_x in [0i32, -1, -2147483648] { assert !opens(Device { grid_x, ..d }, CONTEXT) }
+    for (grid_x, ok) in [(2147483647i32, true), (2, true), (1, false)] {
+        let s = Session.open(Device { grid_x, ..d }, CONTEXT)?
+        s.load(swap_image()?, FUNCTION)?
+        let input = s.adopt(0x200000000, 1024)?
+        let output = s.adopt(0x200010000, 1024)?
+        assert (why_no_plan(s, input, output, 2) == "") == ok
+    }
+}
+
+test "swap session knows its own buffers" {
+    let (s, input, output) = ready(0, CONTEXT)?
+    assert why_no_plan(s, input, output, 2) == ""
+    let foreign = "not a live buffer of this context"
+    // Equal handles and addresses on the other die, then equal addresses in another context of this one.
+    let (_, other_in, other_out) = ready(1, CONTEXT)?
+    assert why_no_plan(s, other_in, output, 2) == foreign
+    assert why_no_plan(s, input, other_out, 2) == foreign
+    let (_, old_in, old_out) = ready(0, CONTEXT + 0x1000)?
+    assert why_no_plan(s, old_in, output, 2) == foreign
+    assert why_no_plan(s, input, old_out, 2) == foreign
+    assert !releases(mut s, other_in) && !releases(mut s, old_out)
+    assert why_no_plan(s, input, input, 2) == "expected separate buffers"
+    assert why_no_plan(s, input, output, 3) == "invalid extent"
+    assert why_no_plan(s, input, output, 0) == "invalid block count"
+    // Once a release has been asked for, the address is gone, whatever the driver answers.
+    assert s.release(output)? == 0x200010000
+    assert why_no_plan(s, input, output, 2) == foreign
+    assert !releases(mut s, output)
+    let again = s.adopt(0x200010000, 1024)?
+    assert why_no_plan(s, input, again, 2) == ""
+    s.close()
+    assert why_no_plan(s, input, again, 2) == "expected one module in an open session"
+    assert !adopts(mut s, 0x200020000, 1024)
+    assert releases(mut s, again) && releases(mut s, input) && s.live.is_empty()
+}
+
+test "swap session refuses a freed buffer after its address is used again" {
+    let (s, input, old) = ready(0, CONTEXT)?
+    let foreign = "not a live buffer of this context"
+    let at = s.release(old)?
+    let new = s.adopt(at, 1024)?
+    // The same address, size, context and die.
+    assert new.data().base == old.data().base && new.data().bytes == old.data().bytes
+    assert why_no_plan(s, input, old, 2) == foreign && why_no_plan(s, old, input, 2) == foreign
+    // It cannot give up the buffer that has the address now.
+    assert !releases(mut s, old) && why_no_plan(s, input, new, 2) == ""
+    assert releases(mut s, new) && !releases(mut s, new) && releases(mut s, input) && s.live.is_empty()
+}
+
+test "swap session refuses the buffers of an earlier session" {
+    // The context was destroyed and made again, and the driver gave out the same handles and addresses.
+    let (before, old_in, old_out) = ready(0, CONTEXT)?
+    let (s, input, output) = ready(0, CONTEXT)?
+    let foreign = "not a live buffer of this context"
+    for (from, to) in [(old_in, output), (input, old_out), (old_in, old_out)] { assert why_no_plan(s, from, to, 2) == foreign }
+    assert !releases(mut s, old_in) && !releases(mut s, old_out) && why_no_plan(s, input, output, 2) == ""
+    // Nor the other way round, and also not after a release on one side.
+    assert why_no_plan(before, input, output, 2) == foreign
+    assert releases(mut before, old_in) && releases(mut before, old_out)
+    assert why_no_plan(s, old_in, old_out, 2) == foreign && releases(mut s, output) && releases(mut s, input)
+}
+
+test "swap session distrusts odd replies" {
+    // Null, no room for data, past the end of the address space, and any overlap with a live buffer.
+    for (base, bytes) in [(0u64, 1024u64), (0x200020000, 512), (0x200020000, 0), (std.u64.MAX - 1023, 1024), (0x200000000, 1024),
+        (0x2000003fc, 1024), (0x1fffffc04, 1024), (0x1ffffff00, 0x20000)] {
+        let (s, input, output) = ready(0, CONTEXT)?
+        assert !adopts(mut s, base, bytes)
+        assert why_no_plan(s, input, output, 2) != ""
+        assert releases(mut s, output) && releases(mut s, input)
+    }
+    for base in [0x200000400u64, 0x1fffffc00] {
+        let (s, input, output) = ready(0, CONTEXT)?
+        assert adopts(mut s, base, 1024) && why_no_plan(s, input, output, 2) == ""
+    }
+    // Off a word by one, two or three bytes. The session trusts nothing after it, but gives up what it holds.
+    for off in 1..4 {
+        let (s, input, output) = ready(0, CONTEXT)?
+        assert !adopts(mut s, 0x200020000 + off, 1024)
+        assert why_no_plan(s, input, output, 2) == "expected one module in an open session"
+        assert !adopts(mut s, 0x200030000, 1024)
+        assert releases(mut s, output) && releases(mut s, input)
+    }
+    let (u, _, _) = ready(0, CONTEXT)?
+    assert adopts(mut u, 0x200020004, 1024)
+}
+
+/// Why a fresh session does not take these answers, or nothing.
+priv fn why_no_load(got: Loaded) -> str fails { InvalidLaunch } {
+    let s = Session.open(k80(0), CONTEXT)?
+    let image = swap_image()?
+    s.load(image, got) catch { InvalidLaunch { why } => {
+        // Even right answers come too late.
+        assert s.closed && (try s.load(image, FUNCTION)).is_err() && s.module == 0
+        return why
+    } }
+    ""
+}
+
+test "swap session checks what the driver loaded" {
+    assert why_no_load(FUNCTION)? == ""
+    assert why_no_load(Loaded { module: 0, ..FUNCTION })? == "null module or function"
+    assert why_no_load(Loaded { function: 0, ..FUNCTION })? == "null module or function"
+    for shared_bytes in [0i32, -1, 252, 255, 260, 512] {
+        assert why_no_load(Loaded { shared_bytes, ..FUNCTION })? == "the driver sees another shared size"
+    }
+    for binary_version in [0i32, 30, 35, 36, 50] {
+        assert why_no_load(Loaded { binary_version, ..FUNCTION })? == "the driver loaded code for another device"
+    }
+    for threads_per_block in [-1i32, 0, 32, 63] {
+        assert why_no_load(Loaded { threads_per_block, ..FUNCTION })? == "the function has no blocks of 64 lanes"
+    }
+    assert why_no_load(Loaded { threads_per_block: 64, ..FUNCTION })? == ""
+}
+
+test "swap session gives up its module once" {
+    let (s, input, output) = ready(0, CONTEXT)?
+    assert s.unload()? == FUNCTION.module
+    assert why_no_plan(s, input, output, 2) == "expected one module in an open session"
+    assert (try s.unload()).is_err() && (try s.load(swap_image()?, FUNCTION)).is_err()
+    assert !adopts(mut s, 0x200020000, 1024)
+    assert releases(mut s, output) && releases(mut s, input) && s.live.is_empty()
+    // Without a module there is none to give up.
+    let empty = Session.open(k80(0), CONTEXT)?
+    assert (try empty.unload()).is_err()
+}
+
+test "swap session loads one module" {
+    let s = Session.open(k80(0), CONTEXT)?
+    let input = s.adopt(0x200000000, 1024)?
+    let output = s.adopt(0x200010000, 1024)?
+    assert why_no_plan(s, input, output, 2) == "expected one module in an open session"
+    s.load(swap_image()?, FUNCTION)?
+    assert why_no_plan(s, input, output, 2) == ""
+    // A second one, with the same handles or others. The first can still be given up.
+    for got in [FUNCTION, Loaded { module: 0x7f0000009000, function: 0x7f000000a000, ..FUNCTION }] {
+        let (t, first, second) = ready(0, CONTEXT)?
+        assert (try t.load(swap_image()?, got)).is_err()
+        assert why_no_plan(t, first, second, 2) != "" && t.unload()? == FUNCTION.module
+    }
+}
+
+/// Input words from experiments/q8/independent/challenge.py, where every word differs from every other.
+priv fn challenge(blocks: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for i in 1..64 * blocks + 1 {
+        let x = (i * 0x9E3779B1) & 0xffffffff
+        x = ((x ^ (x >> 16)) * 0x85EBCA6B) & 0xffffffff
+        x = ((x ^ (x >> 13)) * 0xC2B2AE35) & 0xffffffff
+        b.push_u32_le((x ^ (x >> 16)).to_u32())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Guard bytes, the data, guard bytes.
+priv fn framed(data: [u8], mark: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..GUARD { b.push_byte(mark) }
+    b.push_bytes(data)
+    for _ in 0..GUARD { b.push_byte(mark) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// One request against the fake, from allocation to release. `spoil` picks a mistake no session makes.
+priv fn staged(blocks: u64, spoil: str) -> str fails { InvalidLaunch } {
+    let f = Fake { next: 0x2ffffff80 } // the data crosses 4 GiB boundaries
+    let s = Session.open(k80(0), CONTEXT)?
+    let image = swap_image()?
+    f.image = image.bytes.clone()
+    s.load(image, FUNCTION)?
+    let size = buffer_bytes(blocks)?
+    let input = s.adopt(allocate(mut f, size), size)?
+    let output = s.adopt(allocate(mut f, size), size)?
+    let data = challenge(blocks)
+    let blank: Vec<u8> = Vec.filled(data.len(), 0x5au8)
+    f.memory[0].bytes = framed(data, 0xa7)
+    f.memory[1].bytes = framed(blank, 0xc5)
+    let c = s.plan(input, output, blocks)?
+    if spoil == "exchanged" { c.cells = [c.cells[1], c.cells[0]] }
+    if spoil == "no guard" { c.cells[1] -= 4 }
+    if spoil == "short grid" { c.grid[0] -= 1 }
+    if spoil == "half block" { c.block[0] = 32 }
+    if spoil == "low half" { c.cells[0] &= 0xffffffff }
+    if spoil == "off a word" { c.cells[1] += 2 }
+    if spoil == "module" { c.function = FUNCTION.module }
+    if spoil == "no row" { c.grid[1] = 0 }
+    if spoil == "flat block" { c.block = [32, 2, 1] }
+    if spoil == "narrow block" { c.block = [63, 1, 1] }
+    if spoil == "wide block" { c.block[0] = 128 }
+    if spoil == "all shared" { c.dynamic_shared = 48896 }
+    if spoil == "more shared" { c.dynamic_shared = 48900 }
+    execute(mut f, c) catch {
+        Broken { why } => return why
+        InvalidLaunch { why } => return why
+    }
+    let whole = f.memory[1].bytes.clone()
+    let out = whole.slice(GUARD, GUARD + data.len())
+    if !std.slice.eq(f.memory[0].bytes, framed(data, 0xa7)) { return "input changed" }
+    if !std.slice.eq(whole, framed(out, 0xc5)) { return "output guard changed" }
+    let _ = s.release(output)?
+    let _ = s.release(input)?
+    std.enc.hex_32(std.crypto.sha256(out))
+}
+
+test "swap session runs the image in a fake" {
+    // Digests from experiments/q8/independent/manifest.json, computed there without this image.
+    assert std.enc.hex_32(std.crypto.sha256(challenge(3))) == "e2fd146e1f21a9f81647105b154b0812672742513034fd8f796138f2199b0799"
+    assert staged(1, "")? == "ce3f1304d3287f12f234e64642feb983e26a65e73d27b6557d989f2d6564fc8b"
+    assert staged(2, "")? == "f156d1b574ff98c9633b8d89fa5854d7daa80de6b7a0288ed3acb7927431b458"
+    assert staged(3, "")? == "8693ec7f7d6a09b6c93eaee6a2d2c84292ba9613731c0c2421fad8e523c81385"
+}
+
+test "swap session mistakes show in the fake" {
+    assert staged(2, "exchanged")? == "input changed"
+    assert staged(2, "no guard")? == "output guard changed"
+    assert staged(2, "half block")? == "unwritten shared cell"
+    assert staged(2, "low half")? == "outside memory"
+    assert staged(2, "off a word")? == "unaligned address"
+    assert staged(2, "module")? == "another function"
+    assert staged(2, "no row")? == "empty launch"
+    // Two rows of 32 lanes have the same tid.x twice.
+    assert staged(2, "flat block")? == "shared race"
+    assert staged(2, "narrow block")? == "partial warp"
+    assert staged(2, "wide block")? == "outside shared memory"
+    assert staged(2, "more shared")? == "too much shared memory"
+    assert staged(2, "all shared")? == staged(2, "")?
+    let short = staged(2, "short grid")?
+    assert short.len() == 64 && short != staged(2, "")?
+}

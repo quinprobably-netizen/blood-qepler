@@ -1,0 +1,352 @@
+namespace swap
+
+priv fn flow_refused(g: Vec<Inst>, lanes: u64, shared: u64) -> bool {
+    let _ = check_flow(g.view_of(), lanes, shared) catch { Unsupported { .. } => return true }
+    false
+}
+
+priv fn schedule_refused(g: Vec<Inst>) -> bool {
+    let _ = assemble(g.view_of()) catch { Unsupported { .. } => return true }
+    false
+}
+
+priv fn unscheduled(g: Vec<Inst>) -> bool {
+    let _ = schedule(g.view_of()) catch { Unsupported { .. } => return true }
+    false
+}
+
+priv fn replaced(g: Vec<Inst>, at: u64, x: Inst) -> Vec<Inst> {
+    let out = g.clone()
+    out[at] = x
+    out
+}
+
+priv fn exchanged(g: Vec<Inst>, i: u64, j: u64) -> Vec<Inst> {
+    let out = g.clone()
+    out[i] = g[j]
+    out[j] = g[i]
+    out
+}
+
+priv fn without(g: Vec<Inst>, at: u64) -> Vec<Inst> {
+    [g[i] for i in 0..g.len() if i != at]
+}
+
+priv fn with_extra(g: Vec<Inst>, at: u64, x: Inst) -> Vec<Inst> {
+    let out: Vec<Inst> = []
+    for i in 0..g.len() {
+        if i == at { out.push(x) }
+        out.push(g[i])
+    }
+    out
+}
+
+test "swap flow facts" {
+    let g = lower(kernel_of(33))?
+    let f = check_flow(g.view_of(), 64, 256)?
+    assert f.registers == 12
+    assert f.barriers == 1
+    assert f.exit == 0xa8
+    assert f.block_read == .Some(0x20)
+    assert f.shuffle == .Some(0x98)
+    // The offsets come from the graph. One more instruction moves the later ones, across a control word.
+    let longer = with_extra(g, 1, Inst { op: .MovImm, d: .Reg(20), b: .Imm(0) })
+    let moved = check_flow(longer.view_of(), 64, 256)?
+    assert moved.registers == 21
+    assert moved.exit == 0xb0
+    assert moved.block_read == .Some(0x28)
+    assert moved.shuffle == .Some(0xa0)
+}
+
+test "swap flow refuses broken shared memory" {
+    let g = lower(kernel_of(33))?
+    assert g[13].op == .StoreShared && g[14].op == .Barrier && g[15].op == .LoadShared
+    assert flow_refused(without(g, 14), 64, 256)       // no barrier
+    assert flow_refused(exchanged(g, 14, 15), 64, 256) // load before the barrier
+    assert flow_refused(exchanged(g, 13, 14), 64, 256) // store after the barrier
+    assert flow_refused(without(g, 13), 64, 256)       // nothing stored
+    assert flow_refused(with_extra(g, 15, Inst { op: .Barrier }), 64, 256)
+    // A second store beside or after the load, while other lanes may still be reading.
+    assert flow_refused(with_extra(g, 15, g[13]), 64, 256)
+    assert flow_refused(with_extra(g, 16, g[13]), 64, 256)
+    // Another barrier after that store does not help the load before it.
+    assert flow_refused(with_extra(with_extra(g, 16, Inst { op: .Barrier }), 16, g[13]), 64, 256)
+    // A smaller allocation, a wider block and a mask that leaves the block all reach past the end.
+    assert flow_refused(g, 64, 252)
+    assert flow_refused(g, 64, 0)
+    assert flow_refused(g, 128, 256)
+    assert !flow_refused(g, 128, 512)
+    assert flow_refused(replaced(g, 4, with_operand(g[4], 2, .Imm(64))), 64, 256)
+    assert flow_refused(replaced(g, 10, with_operand(g[10], 2, .Imm(1))), 64, 256) // not a word address
+    assert flow_refused(replaced(g, 9, with_operand(g[9], 2, .Imm(3))), 64, 256)
+    // Byte addresses 0 to 63, stored and loaded alike.
+    let bytes = replaced(g, 9, with_operand(g[9], 2, .Imm(0)))
+    bytes[10] = with_operand(g[10], 2, .Imm(0))
+    assert flow_refused(bytes, 64, 256)
+    assert flow_refused(g, 63, 256)
+    assert flow_refused(g, 0, 256)
+}
+
+/// Every lane stores its number to the address in R9 and loads from the one in R6. `store` and `load` work them out.
+/// R5 holds the lane, R11 the number 4.
+priv fn exchange_of(store: Vec<Inst>, load: Vec<Inst>) -> Vec<Inst> {
+    let g: Vec<Inst> = [Inst { op: .MovImm, d: .Reg(11), b: .Imm(4) }, Inst { op: .ReadLane, d: .Reg(5) }]
+    for x in store { g.push(x) }
+    for x in load { g.push(x) }
+    for x in [
+        Inst { op: .ScaleAddLow, d: .Reg(2), a: .Reg(5), b: .Const(OUTPUT) },
+        Inst { op: .MulAddHigh, d: .Reg(3), a: .Reg(5), b: .Const(OUTPUT + 4), c: .Reg(11) },
+        Inst { op: .StoreShared, d: .Reg(5), a: .Reg(9) },
+        Inst { op: .Barrier },
+        Inst { op: .LoadShared, d: .Reg(7), a: .Reg(6) },
+        Inst { op: .StoreGlobal, d: .Reg(7), a: .Reg(2) },
+        Inst { op: .Exit },
+    ] { g.push(x) }
+    g
+}
+
+/// (lane XOR mask) × 4 in R9 or R6.
+priv fn crossed(d: u64, mask: u64) -> Vec<Inst> {
+    [Inst { op: .XorImm, d: .Reg(d), a: .Reg(5), b: .Imm(mask) }, Inst { op: .ShiftImm, d: .Reg(d), a: .Reg(d), b: .Imm(2) }]
+}
+
+test "swap flow loads only stored cells" {
+    let own = crossed(6, 0)
+    // Every pair of XOR addresses in a block of 64. Both sides cover the same 64 cells, or leave the block.
+    for a in [0u64, 1, 31, 32, 63, 64] {
+        for b in [0u64, 7, 32, 63, 64] {
+            assert flow_refused(exchange_of(crossed(9, a), crossed(6, b)), 64, 256) == (a == 64 || b == 64)
+            // With room for 128 cells the two halves are apart.
+            assert flow_refused(exchange_of(crossed(9, a), crossed(6, b)), 64, 512) == ((a == 64) != (b == 64))
+        }
+    }
+    // In one warp, XOR 32 stores the upper 32 cells only. In two it is a permutation.
+    assert flow_refused(exchange_of(crossed(9, 32), own), 32, 256)
+    assert !flow_refused(exchange_of(crossed(9, 32), crossed(6, 63)), 32, 256)
+    assert !flow_refused(exchange_of(crossed(9, 32), own), 64, 256)
+    // Everyone stores to one cell, or two lanes share each cell. Whichever comes last would win.
+    let last = Inst { op: .MovImm, d: .Reg(9), b: .Imm(0xfc) }
+    assert flow_refused(exchange_of([last], own), 64, 256)
+    assert flow_refused(exchange_of([last], [Inst { op: .MovImm, d: .Reg(6), b: .Imm(0xfc) }]), 64, 256)
+    let halved = Inst { op: .MulAddImm, d: .Reg(9), a: .Reg(5), b: .Imm(0), c: .Reg(11) }
+    assert flow_refused(exchange_of([halved], own), 64, 256)
+    // Loads of one cell by all lanes are fine if a lane stored it.
+    assert !flow_refused(exchange_of(crossed(9, 5), [Inst { op: .MovImm, d: .Reg(6), b: .Imm(0xfc) }]), 64, 256)
+    // Lane × 4 + 4 leaves cell 0 out. Lane × 8 leaves every odd cell out, though its bits cover them.
+    let above = Inst { op: .MulAddImm, d: .Reg(9), a: .Reg(5), b: .Imm(4), c: .Reg(11) }
+    assert flow_refused(exchange_of([above], own), 64, 512)
+    assert !flow_refused(exchange_of([above], [Inst { op: .MulAddImm, d: .Reg(6), a: .Reg(5), b: .Imm(4), c: .Reg(11) }]), 64, 260)
+    assert flow_refused(exchange_of([above], [Inst { op: .MulAddImm, d: .Reg(6), a: .Reg(5), b: .Imm(4), c: .Reg(11) }]), 64, 256)
+    assert flow_refused(exchange_of([Inst { op: .ShiftImm, d: .Reg(9), a: .Reg(5), b: .Imm(3) }], own), 64, 512)
+    // The number of a cell may pass through a shuffle, which is another permutation.
+    let shuffled: Vec<Inst> = [
+        Inst { op: .ShuffleXor, d: .Reg(9), a: .Reg(5), b: .Imm(9) }, Inst { op: .ShiftImm, d: .Reg(9), a: .Reg(9), b: .Imm(2) },
+    ]
+    assert !flow_refused(exchange_of(shuffled, own), 64, 256)
+    // Partner × 4 + lane × 4. With partner lane XOR 31 that is one cell for the whole warp, not lane × 8.
+    let sum: Vec<Inst> = [
+        Inst { op: .ShuffleXor, d: .Reg(9), a: .Reg(5), b: .Imm(31) }, Inst { op: .ShiftImm, d: .Reg(8), a: .Reg(5), b: .Imm(2) },
+        Inst { op: .MulAddImm, d: .Reg(9), a: .Reg(9), b: .Imm(4), c: .Reg(8) },
+    ]
+    let eights: Vec<Inst> = [Inst { op: .ShiftImm, d: .Reg(6), a: .Reg(5), b: .Imm(3) }]
+    assert flow_refused(exchange_of(sum, eights), 64, 512)
+    assert !flow_refused(exchange_of(replaced(sum, 0, with_operand(sum[0], 2, .Imm(0))), eights), 64, 512)
+    // Addresses wrap at 32 bits like the hardware's.
+    let wrapped = Inst { op: .ShiftImm, d: .Reg(9), a: .Reg(5), b: .Imm(31) }
+    assert flow_refused(exchange_of([wrapped], own), 64, 256)
+    let high = Inst { op: .XorImm, d: .Reg(9), a: .Reg(5), b: .Imm(0x40000000) }
+    assert !flow_refused(exchange_of([high, Inst { op: .ShiftImm, d: .Reg(9), a: .Reg(9), b: .Imm(2) }], own), 64, 256)
+    let zero = Inst { op: .MovImm, d: .Reg(8), b: .Imm(0) }
+    assert !flow_refused(exchange_of([high, zero, Inst { op: .MulAddImm, d: .Reg(9), a: .Reg(9), b: .Imm(4), c: .Reg(8) }], own), 64, 256)
+    // The block, the stack and memory give no address, even with a mask that would keep them small.
+    for x in [Inst { op: .ReadBlock, d: .Reg(9) }, Inst { op: .MovConst, d: .Reg(9), b: .Const(STACK_TOP) }] {
+        assert flow_refused(exchange_of([x], own), 64, 256)
+        assert flow_refused(exchange_of([x, Inst { op: .MulAddImm, d: .Reg(9), a: .Reg(9), b: .Imm(0), c: .Reg(11) }], own), 64, 256)
+        assert flow_refused(exchange_of([x, Inst { op: .MulAddImm, d: .Reg(9), a: .Reg(11), b: .Imm(0), c: .Reg(9) }], own), 64, 256)
+        assert flow_refused(exchange_of([x, Inst { op: .ShiftImm, d: .Reg(9), a: .Reg(9), b: .Imm(31) }], own), 64, 256)
+        assert flow_refused(exchange_of([x, Inst { op: .ShuffleXor, d: .Reg(9), a: .Reg(9), b: .Imm(0) }], own), 64, 256)
+        // The same on the side of the load, after a store that is fine, and on both sides at once.
+        let load: Vec<Inst> = [with_operand(x, 0, .Reg(6))]
+        assert flow_refused(exchange_of(crossed(9, 0), load), 64, 256)
+        assert flow_refused(exchange_of([x], load), 64, 256)
+    }
+    // Other cells may not be stored after the barrier either, not even with a barrier of their own.
+    let g = exchange_of(crossed(9, 0), own)
+    let late = with_extra(with_extra(g, g.len() - 2, Inst { op: .Barrier }), g.len() - 2, Inst { op: .StoreShared, d: .Reg(5), a: .Reg(9) })
+    for x in [Inst { op: .ShiftImm, d: .Reg(9), a: .Reg(9), b: .Imm(2) }, Inst { op: .XorImm, d: .Reg(9), a: .Reg(5), b: .Imm(64) }] { late = with_extra(late, g.len() - 2, x) }
+    assert !flow_refused(g, 64, 512) && flow_refused(late, 64, 512)
+    // The largest block, and more shared memory than was compared with ptxas.
+    assert !flow_refused(exchange_of(crossed(9, 1023), own), 1024, 4096)
+    assert flow_refused(exchange_of(crossed(9, 0), own), 64, 4100)
+}
+
+test "swap flow refuses broken registers" {
+    let g = lower(kernel_of(33))?
+    assert flow_refused(replaced(g, 4, with_operand(g[4], 1, .Reg(6))), 64, 256)   // read before it is written
+    assert flow_refused(replaced(g, 5, with_operand(g[5], 3, .Reg(6))), 64, 256)
+    assert flow_refused(replaced(g, 5, with_operand(g[5], 1, .Reg(6))), 64, 256)
+    assert flow_refused(replaced(g, 6, with_operand(g[6], 1, .Reg(6))), 64, 256)
+    assert flow_refused(replaced(g, 17, with_operand(g[17], 0, .Reg(8))), 64, 256)
+    assert flow_refused(replaced(g, 13, with_operand(g[13], 0, .Reg(3))), 64, 256) // half an address as data
+    assert flow_refused(replaced(g, 16, with_operand(g[16], 1, .Reg(5))), 64, 256)
+    assert flow_refused(replaced(g, 8, with_operand(g[8], 1, .Reg(3))), 64, 256)   // odd half of a pair
+    assert flow_refused(replaced(g, 8, with_operand(g[8], 1, .Reg(0))), 64, 256)   // a number as an address
+    assert flow_refused(replaced(g, 13, with_operand(g[13], 1, .Reg(4))), 64, 256) // an address as a cell
+}
+
+test "swap flow refuses a broken carry chain" {
+    let g = lower(kernel_of(33))?
+    assert flow_refused(without(g, 6), 64, 256)
+    assert flow_refused(without(g, 7), 64, 256)
+    assert flow_refused(exchanged(g, 6, 7), 64, 256)
+    assert flow_refused(replaced(g, 7, with_operand(g[7], 2, .Const(0x14c))), 64, 256) // the other argument
+    assert flow_refused(replaced(g, 7, with_operand(g[7], 0, .Reg(4))), 64, 256)       // not the next register
+    assert flow_refused(replaced(g, 7, with_operand(g[7], 1, .Reg(5))), 64, 256)       // another index
+    assert flow_refused(replaced(g, 7, with_operand(g[7], 3, .Reg(5))), 64, 256)       // another stride
+    assert flow_refused(replaced(g, 2, with_operand(g[2], 2, .Imm(8))), 64, 256)
+    // The index changes between the halves, and one carry used twice.
+    assert flow_refused(with_extra(g, 7, Inst { op: .MovImm, d: .Reg(0), b: .Imm(0) }), 64, 256)
+    assert flow_refused(with_extra(g, 7, g[7]), 64, 256)
+    // A new low half for another element. The high half beside it still belongs to the first.
+    assert flow_refused(with_extra(g, 8, with_operand(g[6], 1, .Reg(5))), 64, 256)
+    // The low half may not land on its own index, because the high half still has to read it.
+    for low in [0u64, 12] {
+        let x = replaced(g, 6, with_operand(g[6], 0, .Reg(low)))
+        x[7] = with_operand(g[7], 0, .Reg(low + 1))
+        x[8] = with_operand(g[8], 1, .Reg(low))
+        // The output address uses a copy of the index, so nothing else is wrong.
+        x[11] = with_operand(g[11], 1, .Reg(8))
+        x[12] = with_operand(g[12], 1, .Reg(8))
+        let copied = with_extra(x, 6, Inst { op: .XorImm, d: .Reg(8), a: .Reg(0), b: .Imm(0) })
+        assert flow_refused(copied, 64, 256) == (low == 0)
+    }
+    // An odd register pair, consistently used.
+    let odd = replaced(g, 6, with_operand(g[6], 0, .Reg(7)))
+    odd[7] = with_operand(g[7], 0, .Reg(8))
+    odd[8] = with_operand(g[8], 1, .Reg(7))
+    assert flow_refused(odd, 64, 256)
+}
+
+test "swap flow refuses a broken ending" {
+    let g = lower(kernel_of(33))?
+    // Forms are checked here too, so a wide shift or a stray operand never reaches the rules above.
+    assert flow_refused(replaced(g, 9, with_operand(g[9], 2, .Imm(64))), 64, 256)
+    assert flow_refused(replaced(g, 14, Inst { op: .Barrier, b: .Imm(0) }), 64, 256)
+    assert flow_refused([], 64, 256)
+    assert flow_refused(without(g, 18), 64, 256)
+    assert flow_refused(with_extra(g, 3, Inst { op: .Exit }), 64, 256)
+    assert flow_refused(with_extra(g, 18, Inst { op: .Exit }), 64, 256)
+    assert flow_refused(with_extra(g, 17, g[16]), 64, 256) // a second shuffle has no metadata rule
+    assert flow_refused(with_extra(g, 4, g[3]), 64, 256)   // nor a second block index
+}
+
+test "swap flow refuses other constants" {
+    let g = lower(kernel_of(33))?
+    // The bank holds the stack top at 0x44 and two pointers from 0x140 to 0x14f. Nothing else is known.
+    for slot in [0u64, 0x40, 0x48, 0x140, 0x150, 0x7ffc] {
+        assert flow_refused(replaced(g, 0, with_operand(g[0], 2, .Const(slot))), 64, 256)
+    }
+    for slot in [0u64, 0x44, 0x13c, 0x144, 0x150, 0x7ff8] {
+        let x = replaced(g, 6, with_operand(g[6], 2, .Const(slot)))
+        x[7] = with_operand(g[7], 2, .Const(slot + 4))
+        assert flow_refused(x, 64, 256)
+        // A low half that nothing uses still reads the bank.
+        let unused = Inst { op: .ScaleAddLow, d: .Reg(8), a: .Reg(0), b: .Const(slot) }
+        assert flow_refused(with_extra(g, 6, unused), 64, 256)
+    }
+    assert !flow_refused(with_extra(g, 6, Inst { op: .ScaleAddLow, d: .Reg(8), a: .Reg(0), b: .Const(0x148) }), 64, 256)
+}
+
+test "swap flow keeps input and output apart" {
+    let g = lower(kernel_of(33))?
+    // Load from the second argument or store to the first. The launcher checks that the input survives.
+    let load = replaced(g, 6, with_operand(g[6], 2, .Const(0x148)))
+    load[7] = with_operand(g[7], 2, .Const(0x14c))
+    assert flow_refused(load, 64, 256)
+    let store = replaced(g, 11, with_operand(g[11], 2, .Const(0x140)))
+    store[12] = with_operand(g[12], 2, .Const(0x144))
+    assert flow_refused(store, 64, 256)
+    // A kernel without a result, down to a bare exit.
+    assert flow_refused(without(g, 17), 64, 256)
+    assert flow_refused([Inst { op: .Exit }], 64, 256)
+    assert flow_refused([Inst { op: .ReadLane, d: .Reg(0) }, Inst { op: .Exit }], 64, 256)
+}
+
+test "swap flow refuses lanes the block does not have" {
+    let g = lower(kernel_of(33))?
+    // CUDA allows 1,024 lanes. A shuffle needs whole warps, or its partner may not exist.
+    assert flow_refused(g, 2048, 0x7ffc)
+    assert !flow_refused(g, 1024, 4096)
+    assert flow_refused(g, 1 << 32, 1 << 40)
+    let near = replaced(g, 4, with_operand(g[4], 2, .Imm(8)))
+    assert !flow_refused(near, 32, 256)
+    assert flow_refused(near, 16, 256)
+    // 32 lanes write cells 0 to 31, and XOR 32 reads cells 32 to 63, which nobody wrote.
+    assert flow_refused(g, 32, 256)
+    // A store that no barrier follows.
+    let held = without(without(without(g, 16), 15), 14)
+    held[14] = with_operand(held[14], 0, .Reg(9))
+    assert held[13].op == .StoreShared && held[14].op == .StoreGlobal
+    assert flow_refused(held, 64, 256)
+    // Without shared memory only the number of lanes is left to refuse. Zero, more than CUDA allows, no power of two.
+    let plain = without(held, 13)
+    for lanes in [1u64, 32, 64, 1024] { assert !flow_refused(plain, lanes, 0) }
+    for lanes in [0u64, 3, 48, 63, 1025, 2048] { assert flow_refused(plain, lanes, 0) }
+}
+
+test "swap schedule accepts one graph" {
+    let g = lower(kernel_of(33))?
+    assert !schedule_refused(g)
+    // Every other register the kernel declares, in every register operand.
+    let tried: u64 = 0
+    for i in 0..19 {
+        for field in 0..4 {
+            let .Reg(was) = operand(g[i], field) else { continue }
+            for n in 0..12 {
+                if n == was { continue }
+                assert schedule_refused(replaced(g, i, with_operand(g[i], field, .Reg(n))))
+                tried += 1
+            }
+        }
+    }
+    // 33 register operands with eleven other choices each.
+    assert tried == 363
+    // Every number and argument slot but the shuffle partner.
+    for i in 0..19 {
+        let other: Operand = match g[i].b {
+            .Imm(v) => .Imm(v + 1),
+            .Const(v) => .Const(v + 4),
+            _ => continue,
+        }
+        assert schedule_refused(replaced(g, i, with_operand(g[i], 2, other))) == (i != 16)
+    }
+    // Every other operation with the same operands, such as a shared load for a global one.
+    for i in 0..19 {
+        for op in ALL_OPS { if op != g[i].op { assert schedule_refused(replaced(g, i, Inst { op, ..g[i] })) } }
+    }
+    for i in 0..18 { assert schedule_refused(exchanged(g, i, i + 1)) }
+    for i in 0..19 {
+        assert schedule_refused(without(g, i))
+        assert schedule_refused(with_extra(g, i, g[i]))
+    }
+    assert schedule_refused([])
+}
+
+test "swap schedule reads operand kinds" {
+    // `schedule` by itself, without the encoder behind it.
+    let g = lower(kernel_of(33))?
+    assert !unscheduled(g)
+    for i in 0..19 {
+        for field in 0..4 {
+            let same: Vec<Operand> = match operand(g[i], field) {
+                .Absent => [.Reg(0xffff), .Imm(0xffff), .Const(0xffff), .Imm(0xfffe), .Reg(0)],
+                .Reg(n) => [.Imm(n), .Const(n), .Absent],
+                .Const(v) => [.Imm(v), .Reg(v), .Absent],
+                .Imm(v) => [.Const(v), .Reg(v), .Absent],
+            }
+            for o in same { assert unscheduled(replaced(g, i, with_operand(g[i], field, o))) }
+        }
+    }
+    for v in 0..32 { assert !unscheduled(replaced(g, 16, with_operand(g[16], 2, .Imm(v)))) }
+    for v in [32u64, 0xfffe, 0xffff, std.u64.MAX] { assert unscheduled(replaced(g, 16, with_operand(g[16], 2, .Imm(v)))) }
+}

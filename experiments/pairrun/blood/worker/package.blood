@@ -1,0 +1,9 @@
+Package {
+    name: "launch"
+    entry: "launch.main"
+    ffi: Ffi { symbols: ["k80_fake_driver", "clock_gettime"] }
+    deps: [
+        Dep { name: "cuda", source: .Path { path: "../cuda" }, allow_ffi: true }
+        Dep { name: "wire", source: .Path { path: "../wire" } }
+    ]
+}

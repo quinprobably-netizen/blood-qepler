@@ -1,0 +1,45 @@
+namespace wire
+
+test "lines come out whole, whatever else is in the pipe" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("one\n\nthree\ncut off")
+        let inbox = std.bytes.Bytes.new()
+        assert next_line(mut inbox) == .Some("one")
+        assert next_line(mut inbox) == .Some("")
+        assert next_line(mut inbox) == .Some("three")
+        assert next_line(mut inbox) == .None
+        assert say("two")
+        assert std.sys.Stdio.Capture.stdout_text()? == "two\n"
+    }
+}
+
+test "a line that never ends is given up" {
+    provide { std.sys.Stdio.Capture } {
+        let x: u8 = 'x'
+        std.sys.Stdio.Capture.feed(Vec.filled(1 << 18, x))
+        let inbox = std.bytes.Bytes.new()
+        assert next_line(mut inbox) == .None
+    }
+}
+
+test "a line may be exactly as long as the limit, however it arrives" {
+    provide { std.sys.Stdio.Capture } {
+        let x: u8 = 'x'
+        let two: Vec<u8> = Vec.filled(MAX_LINE, x)
+        two.push('\n')
+        two.append_copy(Vec.filled(MAX_LINE + 1, x))
+        two.push('\n')
+        std.sys.Stdio.Capture.feed(two)
+        let inbox = std.bytes.Bytes.new()
+        let .Some(line) = next_line(mut inbox) else { assert false; return }
+        assert line.len() == MAX_LINE
+        assert next_line(mut inbox) == .None
+    }
+}
+
+test "an order needs exactly its own keys" {
+    assert std.json.decode<Order>("{\"kind\":\"GO\",\"run\":\"r\",\"die\":1}")?.die == 1
+    assert (try std.json.decode<Order>("{\"kind\":\"GO\",\"run\":\"r\"}")).is_err()
+    assert (try std.json.decode<Order>("{\"kind\":\"GO\",\"run\":\"r\",\"die\":1,\"left\":5}")).is_err()
+    assert (try std.json.decode<Order>("{\"kind\":\"GO\",\"run\":\"r\",\"die\":-1}")).is_err()
+}

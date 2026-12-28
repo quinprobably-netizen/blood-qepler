@@ -1,0 +1,576 @@
+namespace flow
+
+// The attacks of a review of the fourth version. M1 and M1b got through there, under assumptions
+// that the result names but that can't hold. The part itself read the halves of the address. They are refused now.
+
+priv fn r4_prove(m: Program, t: Typed, places: Vec<Place>) -> str {
+    let done = prove(m, t, places) catch { Refused { why } => return "REFUSED($why)" }
+    "PROVEN(blocks=${done.blocks},insts=${done.instructions},loads=${done.loads},effects=${done.effects},assumes=${done.assumes})"
+}
+
+priv fn r4_code(code: Vec<str>, t: Typed, places: Vec<Place>) -> str {
+    let m = read_code(code) catch { Refused { why } => return "PARSE_ERR($why)" }
+    r4_prove(m, t, places)
+}
+
+priv fn r4_seq(n: u64) -> Vec<Place> { [Place { at: .Some(b), homes: [] } for b in 0..n] }
+
+// =========================================================================
+// 1. MEMORY ATTACKS
+// =========================================================================
+
+// M1: the code in front loads c[0][0x140] into a parameter that nobody may write to, and the part reads c[0][0x140] and
+// c[0][0x148] again to get from another pointer to the same place.
+test "M1 a part that reads halves of a protected address is refused" {
+    let t = Typed.new()
+    let before = t.block("before", [.Long, .Long, .Long, .Word])
+    let body = t.block("body", [])
+    let after = t.block("after", [])
+    let p0 = t.param(before, 0)
+    let p1 = t.param(before, 1)
+    let p2 = t.param(before, 2)
+    let v = t.param(before, 3)
+    t.never_written(.Param(p0))
+    t.finish(before, .Go(.Next { block: body, args: [] }))
+    let diff = t.step(body, .Minus(t.step(body, .Setting(0x140)), t.step(body, .Setting(0x148))))
+    let alias_p0 = t.step(body, .AddLong { a: p1, b: t.step(body, .Widen { of: diff, signed: true }), factor: 1 })
+    let _ = t.step(body, .Store { at: alias_p0, values: [v] })
+    let x = t.step(body, .Load { at: p0, words: 1, as: .Word, when: .None })
+    let _ = t.step(body, .Store { at: p2, values: [x] })
+    t.finish(body, .Go(.Next { block: after, args: [] }))
+    t.finish(after, .Outside)
+
+    let places: Vec<Place> = [
+        Place { at: .None, homes: [.Two { low: 2, high: 3 }, .Two { low: 4, high: 5 }, .Two { low: 6, high: 7 }, .Reg(8)] },
+        Place { at: .Some(1), homes: [] },
+        Place { at: .Some(2), homes: [] },
+    ]
+    let front = "MOV R2, c[0x0][0x140]; MOV R3, c[0x0][0x144]; MOV R4, c[0x0][0x148]; MOV R5, c[0x0][0x14c]; MOV R6, c[0x0][0x150]; MOV R7, c[0x0][0x154]; MOV R8, c[0x0][0x158]"
+    let body_hoist = "MOV R12, c[0x0][0x140]; MOV R14, c[0x0][0x148]; IMAD R12, R14, -0x1, R12; SHR R13, R12, 0x1f; IADD R10.CC, R4, R12; IADD.X R11, R5, R13; LD.E R9, [R2]; ST.E [R10], R8; ST.E [R6], R9"
+    let m = read_code([front.clone(), body_hoist.clone(), "EXIT"])?
+    assert r4_prove(m, t, places) == "REFUSED(Why.MayBeWritten { block: 0, at: 0 })"
+    // The same with a load that may go through the texture cache:
+    let body_tex = body_hoist.replace("LD.E R9, [R2]", "LDG.E.P R9, [R2]; TEXDEPBAR 0x0")
+    assert r4_code([front, body_tex, "EXIT"], t, places) == "REFUSED(Why.MayBeWritten { block: 0, at: 0 })"
+
+    // Demonstrate differing outputs on disjoint launch pointers (0x1000, 0x2000, 0x3000):
+    // Inlined equivalent typed program without never_written stores 99 to 0x1000 then loads 99 -> stores 99 at 0x3000;
+    // the machine code above loads 42 before it stores 99, and would leave 42 at 0x3000.
+    let t_run = Typed.new()
+    let rb = t_run.block("all", [])
+    let rp0 = t_run.step(rb, .LongSetting(0x140))
+    let rp1 = t_run.step(rb, .LongSetting(0x148))
+    let rp2 = t_run.step(rb, .LongSetting(0x150))
+    let rv = t_run.step(rb, .Setting(0x158))
+    let rdiff = t_run.step(rb, .Minus(t_run.step(rb, .Setting(0x140)), t_run.step(rb, .Setting(0x148))))
+    let ralias = t_run.step(rb, .AddLong { a: rp1, b: t_run.step(rb, .Widen { of: rdiff, signed: true }), factor: 1 })
+    let _ = t_run.step(rb, .Store { at: ralias, values: [rv] })
+    let rx = t_run.step(rb, .Load { at: rp0, words: 1, as: .Word, when: .None })
+    let _ = t_run.step(rb, .Store { at: rp2, values: [rx] })
+    let w = empty_world(0)
+    w.global.insert(0x1000, 42)
+    put_long(mut w, 0x140, 0x1000)
+    put_long(mut w, 0x148, 0x2000)
+    put_long(mut w, 0x150, 0x3000)
+    w.bank.insert(0x158, 99)
+    run(t_run, Launch { blocks: 1, lanes: 32 }, mut w, 50)?
+    assert w.stores.get_cloned(0x3000) == .Some(99)
+}
+
+// M1b: Full 64-bit partial-proof variant where front sets p1 = 0 and body reconstructs
+// alias_p0 = p1 + Setting(0x140) + (Setting(0x144) << 32) == p0 for EVERY 64-bit launch address.
+test "M1b also when it puts all 64 bits together again" {
+    let t = Typed.new()
+    let before = t.block("before", [.Long, .Long, .Long, .Word])
+    let body = t.block("body", [])
+    let after = t.block("after", [])
+    let p0 = t.param(before, 0)
+    let p1 = t.param(before, 1)
+    let p2 = t.param(before, 2)
+    let v = t.param(before, 3)
+    t.never_written(.Param(p0))
+    t.finish(before, .Go(.Next { block: body, args: [] }))
+    let lo = t.step(body, .Widen { of: t.step(body, .Setting(0x140)), signed: false })
+    let hi = t.step(body, .Widen { of: t.step(body, .Setting(0x144)), signed: false })
+    let t1 = t.step(body, .AddLong { a: p1, b: lo, factor: 1 })
+    let alias_p0 = t.step(body, .AddLong { a: t1, b: hi, factor: 1 << 32 })
+    let _ = t.step(body, .Store { at: alias_p0, values: [v] })
+    let x = t.step(body, .Load { at: p0, words: 1, as: .Word, when: .None })
+    let _ = t.step(body, .Store { at: p2, values: [x] })
+    t.finish(body, .Go(.Next { block: after, args: [] }))
+    t.finish(after, .Outside)
+
+    let places: Vec<Place> = [
+        Place { at: .None, homes: [.Two { low: 2, high: 3 }, .Two { low: 4, high: 5 }, .Two { low: 6, high: 7 }, .Reg(8)] },
+        Place { at: .Some(1), homes: [] },
+        Place { at: .Some(2), homes: [] },
+    ]
+    let front = "MOV R2, c[0x0][0x140]; MOV R3, c[0x0][0x144]; MOV R4, RZ; MOV R5, RZ; MOV R6, c[0x0][0x150]; MOV R7, c[0x0][0x154]; MOV R8, c[0x0][0x158]"
+    let shift32 = "MOV R14, c[0x0][0x144]; MOV R15, RZ; SHF.L.U64 R15, R14, 0x7, R15; SHL R14, R14, 0x7; SHF.L.U64 R15, R14, 0x7, R15; SHL R14, R14, 0x7; SHF.L.U64 R15, R14, 0x7, R15; SHL R14, R14, 0x7; SHF.L.U64 R15, R14, 0x7, R15; SHL R14, R14, 0x7; SHF.L.U64 R15, R14, 0x4, R15; SHL R14, R14, 0x4"
+    let body_hoist = "MOV R12, c[0x0][0x140]; $shift32; IADD R10.CC, R4, R12; IADD.X R11, R5, RZ; IADD R10.CC, R10, R14; IADD.X R11, R11, R15; LD.E R9, [R2]; ST.E [R10], R8; ST.E [R6], R9"
+    assert r4_code([front, body_hoist, "EXIT"], t, places) == "REFUSED(Why.MayBeWritten { block: 0, at: 0 })"
+}
+
+// M2: Loop-carried address parameter aliasing never_written or switching to a plain number.
+test "M2 loop-carried address parameter aliasing and widening" {
+    // Store through loop param that starts as 0x148 (mutable) and becomes 0x140 (never_written) on back-edge.
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let b1 = t.block("loop", [.Long, .Word])
+    t.never_written(.Setting(0x140))
+    let p0 = t.step(b0, .LongSetting(0x140))
+    let p1 = t.step(b0, .LongSetting(0x148))
+    t.finish(b0, .Go(.Next { block: b1, args: [p1, t.step(b0, .Number(0))] }))
+    let ptr = t.param(b1, 0)
+    let i = t.param(b1, 1)
+    let _ = t.step(b1, .Store { at: ptr, values: [i] })
+    let x = t.step(b1, .Load { at: p0, words: 1, as: .Word, when: .None })
+    let _ = t.step(b1, .Store { at: p1, values: [x] })
+    let nxt = t.step(b1, .Add(i, t.step(b1, .Number(1))))
+    t.finish(b1, .Branch { on: test_with(mut t, b1, .Lt, false, nxt, 2), yes: .Next { block: b1, args: [p0, nxt] }, no: .Stop })
+    assert (try check_typed(t)) is .Err(Refused { why }) && why == .Typed(4)
+
+    // Load through loop param that starts as 0x140 (never_written) and becomes a plain number on back-edge.
+    let t2 = Typed.new()
+    let b0 = t2.block("start", [])
+    let b1 = t2.block("loop", [.Long, .Word])
+    t2.never_written(.Setting(0x140))
+    let p0 = t2.step(b0, .LongSetting(0x140))
+    let p1 = t2.step(b0, .LongSetting(0x148))
+    let p2 = t2.step(b0, .LongSetting(0x150))
+    let num = t2.step(b0, .Widen { of: t2.step(b0, .Setting(0x158)), signed: false })
+    t2.finish(b0, .Go(.Next { block: b1, args: [p0, t2.step(b0, .Number(0))] }))
+    let ptr = t2.param(b1, 0)
+    let i = t2.param(b1, 1)
+    let _ = t2.step(b1, .Store { at: p1, values: [i] })
+    let x = t2.step(b1, .Load { at: ptr, words: 1, as: .Word, when: .None })
+    let _ = t2.step(b1, .Store { at: p2, values: [x] })
+    let nxt = t2.step(b1, .Add(i, t2.step(b1, .Number(1))))
+    t2.finish(b1, .Branch { on: test_with(mut t2, b1, .Lt, false, nxt, 2), yes: .Next { block: b1, args: [num, nxt] }, no: .Stop })
+    check_typed(t2)?
+    assert areas(t2)[ptr] == [.Setting(0x140), .Unclear]
+    let places2: Vec<Place> = [Place { at: .Some(0), homes: [] }, Place { at: .Some(1), homes: [.Two { low: 2, high: 3 }, .Reg(8)] }]
+    let init = "MOV R2, c[0x0][0x140]; MOV R3, c[0x0][0x144]; MOV R4, c[0x0][0x148]; MOV R5, c[0x0][0x14c]; MOV R6, c[0x0][0x150]; MOV R7, c[0x0][0x154]; MOV R10, c[0x0][0x158]; MOV R8, RZ"
+    let bad = "LD.E R9, [R2]; ST.E [R4], R8; ST.E [R6], R9; IADD32I R8, R8, 0x1; MOV R2, R10; MOV R3, RZ; ISETP.LT.U32.AND P0, PT, R8, 0x2, PT; @P0 BRA 0x1"
+    assert r4_code([init.clone(), bad, "EXIT"], t2, places2).starts_with("REFUSED(Why.OtherEffect")
+    let bad_tex = "ST.E [R4], R8; LDG.E.P R9, [R2]; TEXDEPBAR 0x0; ST.E [R6], R9; IADD32I R8, R8, 0x1; MOV R2, R10; MOV R3, RZ; ISETP.LT.U32.AND P0, PT, R8, 0x2, PT; @P0 BRA 0x1"
+    assert r4_code([init, bad_tex, "EXIT"], t2, places2).starts_with("REFUSED(Why.MayBeWritten")
+}
+
+// M3: Signed vs unsigned IMAD.HI.X / IMAD.U32.U32.HI.X mismatch in 64-bit pointer arithmetic,
+// and pointer built via SEL / guarded MOV mixing halves.
+test "M3 signed vs unsigned 64-bit pointer multiply mismatch and selected pointers" {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let base = t.step(b0, .LongSetting(0x140))
+    let idx = t.step(b0, .Setting(0x150))
+    let off = t.step(b0, .Widen { of: idx, signed: true })
+    let addr = t.step(b0, .AddLong { a: base, b: off, factor: 4 })
+    let x = t.step(b0, .Load { at: addr, words: 1, as: .Word, when: .None })
+    let _ = t.step(b0, .Store { at: t.step(b0, .LongSetting(0x148)), values: [x] })
+    // Machine uses UNSIGNED IMAD.U32.U32.HI.X instead of signed IMAD.HI.X:
+    let bad = "$TWO_ADDRESSES; MOV R8, c[0x0][0x150]; IMAD.U32.U32 R6.CC, R8, 0x4, R2; IMAD.U32.U32.HI.X R7, R8, 0x4, R3; LD.E R9, [R6]; ST.E [R4], R9; EXIT"
+    assert r4_code([bad], t, r4_seq(1)).starts_with("REFUSED(Why.OtherEffect")
+    // Machine uses SIGNED IMAD.HI.X (matches):
+    let good = "$TWO_ADDRESSES; MOV R8, c[0x0][0x150]; IMAD R6.CC, R8, 0x4, R2; IMAD.HI.X R7, R8, 0x4, R3; LD.E R9, [R6]; ST.E [R4], R9; EXIT"
+    assert r4_code([good], t, r4_seq(1)).starts_with("PROVEN(")
+
+    // Pointer selected via SEL (low half from A or B, high half fixed to A) -> refused:
+    let bad_sel = "$TWO_ADDRESSES; MOV R8, c[0x0][0x150]; ISETP.EQ.U32.AND P0, PT, R8, RZ, PT; SEL R2, R2, c[0x0][0x148], P0; LD.E R9, [R2]; ST.E [R4], R9; EXIT"
+    let t_sel = Typed.new()
+    let b0 = t_sel.block("start", [])
+    let x = t_sel.step(b0, .Load { at: t_sel.step(b0, .LongSetting(0x140)), words: 1, as: .Word, when: .None })
+    let _ = t_sel.step(b0, .Store { at: t_sel.step(b0, .LongSetting(0x148)), values: [x] })
+    assert r4_code([bad_sel], t_sel, r4_seq(1)).starts_with("REFUSED(Why.OtherLoad")
+}
+
+// M4: Pointer loaded from memory (two 32-bit words) cannot be used as global address,
+// and offset loaded from memory emits StoresStayOut + NeverWritten.
+test "M4 pointer loaded from memory and memory-loaded offset assumptions" {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let p = t.step(b0, .LongSetting(0x140))
+    let q = t.step(b0, .LongSetting(0x148))
+    let x = t.step(b0, .Load { at: p, words: 1, as: .Word, when: .None })
+    let _ = t.step(b0, .Store { at: q, values: [x] })
+    let bad = "$TWO_ADDRESSES; LD.E R6, [R2]; LD.E R7, [R4]; LD.E R8, [R6]; ST.E [R4], R8; EXIT"
+    assert r4_code([bad], t, r4_seq(1)).starts_with("REFUSED(Why.OtherLoad")
+
+    let t2 = Typed.new()
+    let b0 = t2.block("start", [])
+    t2.never_written(.Setting(0x140))
+    let p = t2.step(b0, .LongSetting(0x140))
+    let q = t2.step(b0, .LongSetting(0x148))
+    let off = t2.step(b0, .Load { at: p, words: 1, as: .Word, when: .None })
+    let dst = t2.step(b0, .AddLong { a: q, b: t2.step(b0, .Widen { of: off, signed: true }), factor: 4 })
+    let _ = t2.step(b0, .Store { at: dst, values: [off] })
+    let d = emit(t2)?
+    assert d.proven.assumes == [.NeverWritten(.Setting(0x140)), .StoresStayOut(.Setting(0x148))]
+}
+
+// M5: Overlapping multi-word / sub-word stores and loads (ST.E.128 vs LD.E +4, STS.64 vs LDS +4, ST.E vs LDG.E.S8).
+test "M5 overlapping partial-word and multi-word stores cannot reorder past loads" {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let p = t.step(b0, .LongSetting(0x140))
+    let q = t.step(b0, .LongSetting(0x148))
+    let one = t.step(b0, .Number(1))
+    let _ = t.step(b0, .Store { at: p, values: [one, one, one, one] })
+    let p4 = t.step(b0, .AddLong { a: p, b: t.step(b0, .Widen { of: t.step(b0, .Number(4)), signed: false }), factor: 1 })
+    let x = t.step(b0, .Load { at: p4, words: 1, as: .Word, when: .None })
+    let _ = t.step(b0, .Store { at: q, values: [x] })
+    let hoisted = "$TWO_ADDRESSES; MOV32I R8, 0x1; MOV R9, R8; MOV R10, R8; MOV R11, R8; IADD32I R6.CC, R2, 0x4; IADD.X R7, R3, RZ; LD.E R12, [R6]; ST.E.128 [R2], R8; ST.E [R4], R12; EXIT"
+    assert r4_code([hoisted], t, r4_seq(1)).starts_with("REFUSED(Why.OtherEffect")
+
+    let t2 = Typed.new()
+    let b0 = t2.block("start", [])
+    let s = t2.step(b0, .Number(0))
+    let q = t2.step(b0, .LongSetting(0x148))
+    let one = t2.step(b0, .Number(1))
+    let _ = t2.step(b0, .SharedStore { at: s, plus: 0, values: [one, one] })
+    let x = t2.step(b0, .SharedLoad { at: s, plus: 4, words: 1, as: .Word })
+    let _ = t2.step(b0, .Store { at: q, values: [x] })
+    let hoisted_s = "$TWO_ADDRESSES; MOV32I R8, 0x1; MOV R9, R8; LDS R10, [RZ+0x4]; STS.64 [RZ], R8; ST.E [R4], R10; EXIT"
+    assert r4_code([hoisted_s], t2, r4_seq(1)).starts_with("REFUSED(Why.OtherEffect")
+
+    let t3 = Typed.new()
+    let b0 = t3.block("start", [])
+    let p = t3.step(b0, .LongSetting(0x140))
+    let q = t3.step(b0, .LongSetting(0x148))
+    let _ = t3.step(b0, .Store { at: p, values: [t3.step(b0, .Number(1))] })
+    let p1 = t3.step(b0, .AddLong { a: p, b: t3.step(b0, .Widen { of: t3.step(b0, .Number(1)), signed: false }), factor: 1 })
+    let b = t3.step(b0, .LoadByte { at: p1 })
+    let _ = t3.step(b0, .Store { at: q, values: [b] })
+    let tex_b = "$TWO_ADDRESSES; MOV32I R8, 0x1; ST.E [R2], R8; IADD32I R6.CC, R2, 0x1; IADD.X R7, R3, RZ; LDG.E.S8.P R9, [R6]; TEXDEPBAR 0x0; ST.E [R4], R9; EXIT"
+    assert r4_code([tex_b], t3, r4_seq(1)).starts_with("REFUSED(Why.MayBeWritten")
+}
+
+// M6: Shared vs global memory: STS does not block LD.E (covered by README #5), but STS blocks LDS and ST.E blocks LD.E.
+test "M6 shared vs global memory ordering" {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let p = t.step(b0, .LongSetting(0x140))
+    let q = t.step(b0, .LongSetting(0x148))
+    let s = t.step(b0, .Number(0))
+    let one = t.step(b0, .Number(1))
+    let _ = t.step(b0, .SharedStore { at: s, plus: 0, values: [one] })
+    let x = t.step(b0, .Load { at: p, words: 1, as: .Word, when: .None })
+    let _ = t.step(b0, .Store { at: q, values: [x] })
+    let code = "$TWO_ADDRESSES; MOV32I R8, 0x1; LD.E R9, [R2]; STS [RZ], R8; ST.E [R4], R9; EXIT"
+    assert r4_code([code], t, r4_seq(1)).starts_with("PROVEN(")
+}
+
+// M7: AddLong with factor 0 mixing never_written and mutable pointers is Unclear.
+test "M7 AddLong factor 0 mixing two pointers is refused for store" {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    t.never_written(.Setting(0x140))
+    let a = t.step(b0, .LongSetting(0x140))
+    let b = t.step(b0, .LongSetting(0x148))
+    let c = t.step(b0, .AddLong { a, b, factor: 0 })
+    let _ = t.step(b0, .Store { at: c, values: [t.step(b0, .Number(1))] })
+    assert areas(t)[c] == [.Unclear]
+    assert (try check_typed(t)).is_err()
+}
+
+// =========================================================================
+// 2. CONTROL ATTACKS
+// =========================================================================
+
+// C1: Loops whose number of turns matters (wrong bound, wrong step, hoisted mutable load).
+test "C1 loop turn count and loop-carried mutable load attacks are refused" {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let b1 = t.block("loop", [.Word, .Word])
+    let p = t.step(b0, .LongSetting(0x140))
+    let q = t.step(b0, .LongSetting(0x148))
+    let z = t.step(b0, .Number(0))
+    t.finish(b0, .Go(.Next { block: b1, args: [z, z] }))
+    let i = t.param(b1, 0)
+    let acc = t.param(b1, 1)
+    let x = t.step(b1, .Load { at: p, words: 1, as: .Word, when: .None })
+    let acc1 = t.step(b1, .Add(acc, x))
+    let _ = t.step(b1, .Store { at: p, values: [acc1] })
+    let i1 = t.step(b1, .Add(i, t.step(b1, .Number(1))))
+    let again = test_with(mut t, b1, .Lt, false, i1, 4)
+    let b2 = t.block("done", [.Word])
+    t.finish(b1, .Branch { on: again, yes: .Next { block: b1, args: [i1, acc1] }, no: .Next { block: b2, args: [acc1] } })
+    let _ = t.step(b2, .Store { at: q, values: [t.param(b2, 0)] })
+
+    let places: Vec<Place> = [
+        Place { at: .Some(0), homes: [] },
+        Place { at: .Some(1), homes: [.Reg(8), .Reg(9)] },
+        Place { at: .Some(2), homes: [.Reg(9)] },
+    ]
+    let hdr = "$TWO_ADDRESSES; MOV R8, RZ; MOV R9, RZ"
+    let good = "LD.E R10, [R2]; IADD R9, R9, R10; ST.E [R2], R9; IADD32I R8, R8, 0x1; ISETP.LT.U32.AND P0, PT, R8, 0x4, PT; @P0 BRA 0x1"
+    let fin = "ST.E [R4], R9; EXIT"
+    assert r4_code([hdr.clone(), good.clone(), fin.clone()], t, places).starts_with("PROVEN(")
+    // Wrong bound (3 turns instead of 4):
+    assert r4_code([hdr.clone(), good.replace("0x4", "0x3"), fin.clone()], t, places).starts_with("REFUSED(Why.OtherCondition")
+    // Wrong bound (<= 4 instead of < 4):
+    assert r4_code([hdr.clone(), good.replace("ISETP.LT.U32.AND", "ISETP.LE.U32.AND"), fin.clone()], t, places).starts_with("REFUSED(Why.OtherCondition")
+    // Wrong step (+2 instead of +1, keeping BRA 0x1):
+    assert r4_code([hdr.clone(), good.replace("R8, 0x1", "R8, 0x2"), fin.clone()], t, places).starts_with("REFUSED(Why.OtherCondition")
+    // Mutable load hoisted before loop:
+    let hoisted_hdr = "$TWO_ADDRESSES; MOV R8, RZ; MOV R9, RZ; LD.E R10, [R2]"
+    let no_reload = "IADD R9, R9, R10; ST.E [R2], R9; IADD32I R8, R8, 0x1; ISETP.LT.U32.AND P0, PT, R8, 0x4, PT; @P0 BRA 0x1"
+    assert r4_code([hoisted_hdr, no_reload, fin], t, places).starts_with("REFUSED(Why.OtherLoad")
+}
+
+// C2: Branch into middle of a part, and code behind jumping back to begins.
+test "C2 branch into middle of part refused; code behind jumping to begins emits CodeBehind" {
+    let t = Typed.new()
+    let b0 = t.block("before", [.Long, .Word])
+    let b1 = t.block("part1", [])
+    let b2 = t.block("part2", [])
+    let b3 = t.block("after", [])
+    t.finish(b0, .Go(.Next { block: b1, args: [] }))
+    let _ = t.step(b1, .Store { at: t.param(b0, 0), values: [t.param(b0, 1)] })
+    t.finish(b1, .Go(.Next { block: b2, args: [] }))
+    let _ = t.step(b2, .Store { at: t.param(b0, 0), values: [t.param(b0, 1)] })
+    t.finish(b2, .Go(.Next { block: b3, args: [] }))
+    t.finish(b3, .Outside)
+
+    let places: Vec<Place> = [
+        Place { at: .None, homes: [.Two { low: 4, high: 5 }, .Reg(6)] },
+        Place { at: .Some(1), homes: [] },
+        Place { at: .Some(2), homes: [] },
+        Place { at: .Some(3), homes: [] },
+    ]
+    let pre = "MOV R4, c[0x0][0x148]; MOV R5, c[0x0][0x14c]; MOV R6, c[0x0][0x150]; S2R R0, SR_TID.X; ISETP.EQ.U32.AND P0, PT, R0, RZ, PT; @P0 BRA 0x2"
+    // Code before jumps into part2 (middle of part):
+    assert r4_code([pre, "ST.E [R4], R6", "ST.E [R4], R6", "EXIT"], t, places) == "REFUSED(Why.OtherShape { 0: 0 })"
+    // Code behind jumps back to part1 (begins) - allowed under CodeBefore + CodeBehind:
+    let pre_ok = "MOV R4, c[0x0][0x148]; MOV R5, c[0x0][0x14c]; MOV R6, c[0x0][0x150]"
+    let done = prove(read_code([pre_ok, "ST.E [R4], R6", "ST.E [R4], R6", "BRA 0x1"])?, t, places)?
+    assert done.assumes == [.CodeBefore(3), .CodeBehind(5)]
+}
+
+// C3: Two edges handing over parameters in wrong order, and cyclic register swap without temp.
+test "C3 wrong parameter order on one edge and cyclic swap without temp are refused" {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let b1 = t.block("arm", [])
+    let b2 = t.block("join", [.Word, .Word])
+    let a = t.step(b0, .Setting(0x150))
+    let b = t.step(b0, .Setting(0x154))
+    let q = t.step(b0, .LongSetting(0x148))
+    let on = test_with(mut t, b0, .Eq, false, a, 0)
+    t.finish(b0, .Branch { on, yes: .Next { block: b1, args: [] }, no: .Next { block: b2, args: [a, b] } })
+    t.finish(b1, .Go(.Next { block: b2, args: [b, a] }))
+    let diff = t.step(b2, .Minus(t.param(b2, 0), t.param(b2, 1)))
+    let _ = t.step(b2, .Store { at: q, values: [diff] })
+    let bad_swap = "MOV R8, R9; MOV R9, R8"
+    let join = "IMAD R10, R9, -0x1, R8; ST.E [R4], R10; EXIT"
+    let b0_code = "MOV R4, c[0x0][0x148]; MOV R5, c[0x0][0x14c]; MOV R8, c[0x0][0x150]; MOV R9, c[0x0][0x154]; ISETP.EQ.U32.AND P0, PT, R8, RZ, PT; @P0 BRA 0x2"
+    let places2: Vec<Place> = [
+        Place { at: .Some(0), homes: [] },
+        Place { at: .Some(2), homes: [] },
+        Place { at: .Some(3), homes: [.Reg(8), .Reg(9)] },
+    ]
+    assert r4_code([b0_code.clone(), "BRA 0x3", bad_swap, join.clone()], t, places2).starts_with("REFUSED(Why.OtherValue")
+    assert r4_code([b0_code.clone(), "BRA 0x3", "NOP", join.clone()], t, places2).starts_with("REFUSED(Why.OtherValue")
+    assert r4_code([b0_code, "BRA 0x3", "MOV R11, R8; MOV R8, R9; MOV R9, R11", join], t, places2).starts_with("PROVEN(")
+}
+
+// C4: Block reached only under a false guard, and multi-block group self-loop trick.
+test "C4 block under false guard and self-looping group trick" {
+    let t = Typed.new()
+    let b0 = t.block("b0", [])
+    let b1 = t.block("b1", [])
+    let b2 = t.block("dead", [])
+    t.finish(b0, .Branch { on: t.step(b0, .Known(false)), yes: .Next { block: b2, args: [] }, no: .Next { block: b1, args: [] } })
+    let _ = t.step(b1, .Store { at: t.step(b1, .LongSetting(0x148)), values: [t.step(b1, .Number(1))] })
+    let _ = t.step(b2, .Store { at: t.step(b2, .LongSetting(0x148)), values: [t.step(b2, .Number(2))] })
+    assert r4_code(["@!PT BRA 0x2", "$TWO_ADDRESSES; MOV32I R8, 0x1; ST.E [R4], R8; EXIT", "$TWO_ADDRESSES; MOV32I R8, 0x2; ST.E [R4], R8; EXIT"], t, r4_seq(3)).starts_with("REFUSED(")
+
+    // Recomputed always-false predicate after branch guarding LDG.E.P RZ + TEXDEPBAR 0x1:
+    // learn() only updates predicates, not recomputed comparisons, so check_never misses it,
+    // BUT Prove emits GuardedLoadsCount ("even for all lanes").
+    let t2 = Typed.new()
+    let b0 = t2.block("b0", [])
+    let b1 = t2.block("b1", [])
+    t2.never_written(.Setting(0x140))
+    let from = t2.step(b0, .LongSetting(0x140))
+    let to = t2.step(b0, .LongSetting(0x148))
+    let lane = t2.step(b0, .LaneX)
+    let is0 = test_with(mut t2, b0, .Eq, false, lane, 0)
+    t2.finish(b0, .Branch { on: is0, yes: .Stop, no: .Next { block: b1, args: [] } })
+    let is0_again = test_with(mut t2, b1, .Eq, false, lane, 0)
+    let x = t2.step(b1, .Load { at: from, words: 1, as: .Word, when: .None })
+    let _ = t2.step(b1, .Load { at: from, words: 1, as: .Word, when: .Some(is0_again) })
+    let _ = t2.step(b1, .Store { at: to, values: [x] })
+    let m2 = read_code([
+        "$TWO_ADDRESSES; S2R R0, SR_TID.X; ISETP.EQ.U32.AND P0, PT, R0, RZ, PT; @P0 EXIT",
+        "ISETP.EQ.U32.AND P1, PT, R0, RZ, PT; LDG.E.P R6, [R2]; @P1 LDG.E.P RZ, [R2]; TEXDEPBAR 0x1; ST.E [R4], R6; EXIT",
+    ])?
+    let done2 = prove(m2, t2, r4_seq(2))?
+    assert done2.assumes.contains(.GuardedLoadsCount)
+
+    // Group [0, 1] where 0 branches both yes & no to 1 and 1 self-loops to 1 -> refused by begun_by.
+    let t3 = Typed.new()
+    let b0 = t3.block("b0", [])
+    let b1 = t3.block("b1", [.Word])
+    let on = test_with(mut t3, b0, .Eq, false, t3.step(b0, .LaneX), 0)
+    t3.finish(b0, .Branch { on, yes: .Next { block: b1, args: [t3.step(b0, .Number(0))] }, no: .Next { block: b1, args: [t3.step(b0, .Number(1))] } })
+    let _ = t3.step(b1, .Store { at: t3.step(b1, .LongSetting(0x148)), values: [t3.param(b1, 0)] })
+    t3.finish(b1, .Go(.Next { block: b1, args: [t3.param(b1, 0)] }))
+    let places3: Vec<Place> = [Place { at: .Some(0), homes: [] }, Place { at: .Some(0), homes: [] }]
+    assert r4_code(["$TWO_ADDRESSES; S2R R0, SR_TID.X; ISETP.EQ.U32.AND P0, PT, R0, RZ, PT; @P0 ST.E [R4], RZ; BRA 0x0"], t3, places3).starts_with("REFUSED(Why.OtherShape")
+}
+
+// C5: Lanes that part and meet again (diamond + SHFL after merge), and SHFL in an edge block after lane split.
+test "C5 lanes parting and meeting before SHFL or in edge block is refused" {
+    let t = Typed.new()
+    let b0 = t.block("b0", [])
+    let b1 = t.block("yes", [])
+    let b2 = t.block("join", [.Float])
+    let lane = t.step(b0, .LaneX)
+    let f0 = t.step(b0, .FloatBits(0x3f800000))
+    let f1 = t.step(b0, .FloatBits(0x40000000))
+    t.finish(b0, .Branch { on: test_with(mut t, b0, .Eq, false, lane, 0), yes: .Next { block: b1, args: [] }, no: .Next { block: b2, args: [f0] } })
+    t.finish(b1, .Go(.Next { block: b2, args: [f1] }))
+    let sh = t.step(b2, .Above { of: t.param(b2, 0), by: 1 })
+    let _ = t.step(b2, .Store { at: t.step(b2, .LongSetting(0x148)), values: [sh] })
+    assert (try emit(t)).err() is .Some(Refused { why }) && why is .Apart(_)
+
+    // SHFL.DOWN moved into an edge block (`follow`) after a lane-divergent branch -> refused Apart.
+    let t2 = Typed.new()
+    let b0 = t2.block("b0", [])
+    let b1 = t2.block("b1", [.Float])
+    let lane = t2.step(b0, .LaneX)
+    let f0 = t2.step(b0, .FloatBits(0x3f800000))
+    let sh = t2.step(b0, .Above { of: f0, by: 1 })
+    t2.finish(b0, .Branch { on: test_with(mut t2, b0, .Eq, false, lane, 0), yes: .Next { block: b1, args: [sh] }, no: .Stop })
+    let _ = t2.step(b1, .Store { at: t2.step(b1, .LongSetting(0x148)), values: [t2.param(b1, 0)] })
+    let places2: Vec<Place> = [Place { at: .Some(0), homes: [] }, Place { at: .Some(3), homes: [.Reg(7)] }]
+    let m2: Vec<str> = [
+        "$TWO_ADDRESSES; S2R R0, SR_TID.X; IADD32I R6, RZ, 0x3f800000; ISETP.EQ.U32.AND P0, PT, R0, RZ, PT; @P0 BRA 0x2",
+        "EXIT",
+        "SHFL.DOWN PT, R7, R6, 0x1, 0x1f",
+        "ST.E [R4], R7; EXIT",
+    ]
+    assert r4_code(m2, t2, places2).starts_with("REFUSED(Why.Apart")
+}
+
+// =========================================================================
+// 3. VALUE ATTACKS
+// =========================================================================
+
+// V1: Signed vs unsigned comparisons across LT/GT/GE.
+test "V1 signed vs unsigned comparison mismatch is refused" {
+    for rel in [Relation.Lt, .Gt, .Ge] {
+        let t = Typed.new()
+        let b0 = t.block("start", [])
+        let a = t.step(b0, .Setting(0x150))
+        let b = t.step(b0, .Setting(0x154))
+        let on = t.step(b0, .Test { rel, signed: true, a, b })
+        let v = t.step(b0, .Pick { on, a: t.step(b0, .Number(1)), b: t.step(b0, .Number(0)) })
+        let _ = t.step(b0, .Store { at: t.step(b0, .LongSetting(0x148)), values: [v] })
+        let op_name = match rel { .Lt => "ISETP.LT.U32.AND", .Gt => "ISETP.GT.U32.AND", _ => "ISETP.GE.U32.AND" }
+        let code = "MOV R4, c[0x0][0x148]; MOV R5, c[0x0][0x14c]; MOV R8, c[0x0][0x150]; MOV R9, c[0x0][0x154]; $op_name P0, PT, R8, R9, PT; MOV R10, RZ; @P0 MOV32I R10, 0x1; ST.E [R4], R10; EXIT"
+        assert r4_code([code], t, r4_seq(1)).starts_with("REFUSED(Why.OtherEffect")
+    }
+}
+
+// V2: Shifts by 32 and more.
+test "V2 shifts by 32 and more" {
+    assert (try place(Program { blocks: [Block { insts: [Inst { op: .ShiftLeft, args: [.Reg(1), .Reg(2), .Imm(32)] }, Inst { op: .Exit, args: [] }] }] })).is_err()
+    assert (try place(Program { blocks: [Block { insts: [Inst { op: .UShiftRight, args: [.Reg(1), .Reg(2), .Imm(32)] }, Inst { op: .Exit, args: [] }] }] })).is_err()
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let a = t.step(b0, .Setting(0x150))
+    let sh = t.step(b0, .ShiftBy(a, t.step(b0, .Number(32))))
+    let _ = t.step(b0, .Store { at: t.step(b0, .LongSetting(0x148)), values: [sh] })
+    let w = empty_world(0)
+    put_long(mut w, 0x148, 0x2000)
+    w.bank.insert(0x150, 0x12345678)
+    assert (try run(t, Launch { blocks: 1, lanes: 32 }, mut w, 50)).err() == .Some(.Undefined)
+    // Proves under README #4 ("shifts are below 32"):
+    let code = "MOV R4, c[0x0][0x148]; MOV R5, c[0x0][0x14c]; MOV R8, c[0x0][0x150]; MOV32I R9, 0x20; SHF.R R10, R8, R9, RZ; ST.E [R4], R10; EXIT"
+    assert r4_code([code], t, r4_seq(1)).starts_with("PROVEN(")
+}
+
+// V3: CC across a branch (preserved vs clobbered) and guarded CC overwrite.
+test "V3 carry flag CC across branch and guarded overwrite" {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let b1 = t.block("arm", [])
+    let b2 = t.block("join", [])
+    let p = t.step(b0, .LongSetting(0x140))
+    let off = t.step(b0, .Widen { of: t.step(b0, .Setting(0x150)), signed: false })
+    let dst = t.step(b0, .AddLong { a: p, b: off, factor: 1 })
+    let on = test_with(mut t, b0, .Eq, false, t.step(b0, .Setting(0x154)), 0)
+    t.finish(b0, .Branch { on, yes: .Next { block: b1, args: [] }, no: .Next { block: b2, args: [] } })
+    t.finish(b1, .Go(.Next { block: b2, args: [] }))
+    let _ = t.step(b2, .Store { at: dst, values: [t.step(b2, .Number(7))] })
+
+    let b0_c = "MOV R2, c[0x0][0x140]; MOV R3, c[0x0][0x144]; MOV R8, c[0x0][0x150]; MOV R9, c[0x0][0x154]; IADD R6.CC, R2, R8; ISETP.EQ.U32.AND P0, PT, R9, RZ, PT; @P0 BRA 0x2"
+    let join_c = "IADD.X R7, R3, RZ; MOV32I R10, 0x7; ST.E [R6], R10; EXIT"
+    let places: Vec<Place> = [Place { at: .Some(0), homes: [] }, Place { at: .Some(2), homes: [] }, Place { at: .Some(3), homes: [] }]
+    assert r4_code([b0_c.clone(), "BRA 0x3", "NOP", join_c.clone()], t, places).starts_with("PROVEN(")
+    assert r4_code([b0_c, "BRA 0x3", "IADD R11.CC, R8, R9", join_c], t, places).starts_with("REFUSED(Why.OtherLoad")
+}
+
+// V4: Predicates inverted twice, and wrong inversion.
+test "V4 double predicate inversion and wrong negation" {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let a = t.step(b0, .Setting(0x150))
+    let p = test_with(mut t, b0, .Eq, false, a, 0)
+    let p_not = t.step(b0, .Not(p))
+    let p_not2 = t.step(b0, .Not(p_not))
+    let v = t.step(b0, .Pick { on: p_not2, a: t.step(b0, .Number(1)), b: t.step(b0, .Number(2)) })
+    let _ = t.step(b0, .Store { at: t.step(b0, .LongSetting(0x148)), values: [v] })
+    let good = "MOV R4, c[0x0][0x148]; MOV R5, c[0x0][0x14c]; MOV R8, c[0x0][0x150]; ISETP.EQ.U32.AND P0, PT, R8, RZ, PT; ISETP.NE.OR P1, PT, RZ, RZ, !P0; MOV32I R10, 0x2; @!P1 MOV32I R10, 0x1; ST.E [R4], R10; EXIT"
+    assert r4_code([good.clone()], t, r4_seq(1)).starts_with("PROVEN(")
+    assert r4_code([good.replace("@!P1", "@P1")], t, r4_seq(1)).starts_with("REFUSED(Why.OtherEffect")
+}
+
+// V5 & V6 & V7: FTZ vs subnormals, FFMA vs split FMUL+FADD, commuted non-equal operands.
+test "V5-V7 FTZ vs non-FTZ, FFMA vs split, and non-commutative operand swaps are refused" {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let p = t.step(b0, .LongSetting(0x140))
+    let q = t.step(b0, .LongSetting(0x148))
+    let a = t.step(b0, .Load { at: p, words: 1, as: .Float, when: .None })
+    let p4 = t.step(b0, .AddLong { a: p, b: t.step(b0, .Widen { of: t.step(b0, .Number(4)), signed: false }), factor: 1 })
+    let b = t.step(b0, .Load { at: p4, words: 1, as: .Float, when: .None })
+    let p8 = t.step(b0, .AddLong { a: p, b: t.step(b0, .Widen { of: t.step(b0, .Number(8)), signed: false }), factor: 1 })
+    let c = t.step(b0, .Load { at: p8, words: 1, as: .Float, when: .None })
+    let fma = t.step(b0, .Fp { f: .FmaFlush, of: [a, b, c] })
+    let _ = t.step(b0, .Store { at: q, values: [fma] })
+
+    let load3 = "$TWO_ADDRESSES; IADD32I R6.CC, R2, 0x4; IADD.X R7, R3, RZ; IADD32I R8.CC, R2, 0x8; IADD.X R9, R3, RZ; LD.E R10, [R2]; LD.E R11, [R6]; LD.E R12, [R8]"
+    assert r4_code(["$load3; FFMA.FTZ R13, R10, R11, R12; ST.E [R4], R13; EXIT"], t, r4_seq(1)).starts_with("PROVEN(")
+    assert r4_code(["$load3; FFMA.FTZ R13, R11, R10, R12; ST.E [R4], R13; EXIT"], t, r4_seq(1)).starts_with("PROVEN(")
+    assert r4_code(["$load3; FFMA.FTZ R13, R10, R12, R11; ST.E [R4], R13; EXIT"], t, r4_seq(1)).starts_with("REFUSED(Why.OtherEffect")
+    assert r4_code(["$load3; FMUL.FTZ R13, R10, R11; FADD.FTZ R13, R13, R12; ST.E [R4], R13; EXIT"], t, r4_seq(1)).starts_with("REFUSED(Why.OtherEffect")
+
+    let tf = Typed.new()
+    let b0 = tf.block("start", [])
+    let p = tf.step(b0, .LongSetting(0x140))
+    let q = tf.step(b0, .LongSetting(0x148))
+    let a = tf.step(b0, .Load { at: p, words: 1, as: .Float, when: .None })
+    let two = tf.step(b0, .FloatBits(0x40000000))
+    let prod = tf.step(b0, .Fp { f: .Mul, of: [a, two] })
+    let _ = tf.step(b0, .Store { at: q, values: [prod] })
+    let fmul_ftz = "$TWO_ADDRESSES; LD.E R10, [R2]; MOV32I R11, 0x40000000; FMUL.FTZ R12, R10, R11; ST.E [R4], R12; EXIT"
+    assert r4_code([fmul_ftz], tf, r4_seq(1)).starts_with("REFUSED(Why.OtherEffect")
+    let w = empty_world(0)
+    put_long(mut w, 0x140, 0x1000)
+    put_long(mut w, 0x148, 0x2000)
+    w.global.insert(0x1000, 1)
+    run(tf, Launch { blocks: 1, lanes: 32 }, mut w, 50)?
+    assert w.stores.get_cloned(0x2000) == .Some(2)
+
+    let ts = Typed.new()
+    let b0 = ts.block("start", [])
+    let a = ts.step(b0, .Setting(0x150))
+    let b = ts.step(b0, .Setting(0x154))
+    let d = ts.step(b0, .Minus(a, b))
+    let _ = ts.step(b0, .Store { at: ts.step(b0, .LongSetting(0x148)), values: [d] })
+    let swapped_sub = "MOV R4, c[0x0][0x148]; MOV R5, c[0x0][0x14c]; MOV R8, c[0x0][0x150]; ISUB R9, c[0x0][0x154], R8; ST.E [R4], R9; EXIT"
+    assert r4_code([swapped_sub], ts, r4_seq(1)).starts_with("REFUSED(Why.OtherEffect")
+}

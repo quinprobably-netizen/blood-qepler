@@ -1,0 +1,193 @@
+namespace gpuc
+
+// 64-bit words for the forms in the listings. Fields are d at bit 2, a at 10, b at 23 and c at
+// 42. A literal is accepted if a listing has it with this form, or if each of its bits has been
+// seen in this field.
+
+const ALL_OPS: [Op; 31] = [
+    .StackTop, .LaneX, .BlockX, .MovImm, .AddLow, .AddHigh, .ScaleAddLow, .ScaleAddLow16, .MulHighU32,
+    .MulHighS32, .MulAddImm, .XorImm, .ShlImm, .LoadS8, .LoadU8, .Load32, .Load128, .Store32, .Store128,
+    .SharedLoad32, .SharedStore32, .Barrier, .ShuffleXor1, .ConvertS8, .ConvertU8, .MulBankF32, .MulF32,
+    .AddF32, .TestAtLeast, .ExitIf, .Exit,
+]
+
+/// Every bit that is not an operand.
+priv fn fixed_bits(op: Op) -> u64 {
+    match op {
+        .StackTop => 0x64c03c00001c0002,
+        .LaneX => 0x86400000109c0002,
+        .BlockX => 0x86400000129c0002,
+        .MovImm => 0x74000000001fc002,
+        .AddLow => 0x60840000001c0002,
+        .AddHigh => 0x60804000001c0002,
+        .ScaleAddLow => 0x60c40800001c0002,
+        .ScaleAddLow16 => 0x60c41000001c0002,
+        .MulHighU32 => 0x92100000001c0002,
+        .MulHighS32 => 0x93180000001c0002,
+        .MulAddImm => 0xa1080000001c0001,
+        .XorImm => 0x22000000001c0000,
+        .ShlImm => 0xc2400000001c0001,
+        .LoadS8 => 0xc1800000001c0000,
+        .LoadU8 => 0xc0800000001c0000,
+        .Load32 => 0xc4800000001c0000,
+        .Load128 => 0xc6800000001c0000,
+        .Store32 => 0xe4800000001c0000,
+        .Store128 => 0xe6800000001c0000,
+        .SharedLoad32 => 0x7a600000001c0002,
+        .SharedStore32 => 0x7ae00000001c0002,
+        .Barrier => 0x8540dc00001c0002,
+        .ShuffleXor1 => 0x78b803e7809c0002,
+        .ConvertS8 => 0xe5c00000001c9802,
+        .ConvertU8 => 0xe5c00000001c1802,
+        .MulBankF32 => 0x63400000001c0002,
+        .MulF32 => 0xe3400000001c0002,
+        .AddF32 => 0xe2c00000001c0002,
+        .TestAtLeast => 0xb3601c00001c001d,
+        .ExitIf => 0x180000000000003c,
+        .Exit => 0x18000000001c003c,
+    }
+}
+
+/// Whether the listings show how this form holds this literal. The nine Q8 listings have 36 byte
+/// offsets in Load128 and eight limits in TestAtLeast, and together they set each bit allowed here.
+priv fn literal_seen(op: Op, x: u64) -> bool {
+    match op {
+        .MovImm => x == 4 || x == 16,
+        .MulAddImm => x == 64 || x == 256,
+        .XorImm => x == 32,
+        .ShlImm => x == 2,
+        .Load128 => x | 0x1fff0 == 0x1fff0,
+        .TestAtLeast => x <= 0xfff,
+        _ => false,
+    }
+}
+
+/// The bits of the narrowest literal field, IMAD's below the register at 42 and the sign.
+/// Every literal above fits.
+const LITERAL_BITS: u64 = 0x3ffff
+
+/// The highest word of a constant bank these forms can name. The field is one bit wider, but
+/// cuobjdump prints that bit as a minus sign.
+const LAST_BANK_WORD: u64 = 0x1fff
+
+/// The bits of one operand, or None if this form cannot hold it.
+priv fn operand_bits(op: Op, role: Role, f: Field, shift: u64) -> Option<u64> {
+    let bits: u64 = match (role, f) {
+        (.Absent, .Absent) => 0,
+        (.Def, .Reg(r)) | (.Use, .Reg(r)) if r < ZERO_REG => r,
+        (.Pair, .Reg(r)) if r % 2 == 0 && r < ZERO_REG - 1 => r,
+        (.DefFour, .Reg(r)) | (.UseFour, .Reg(r)) if r % 4 == 0 && r < ZERO_REG - 3 => r,
+        (.Zero, .Reg(r)) if r == ZERO_REG => r,
+        (.Bank, .Bank(offset)) if offset % 4 == 0 && offset / 4 <= LAST_BANK_WORD => offset / 4,
+        (.Literal, .Imm(x)) if literal_seen(op, x) => x,
+        _ => return .None,
+    }
+    .Some(bits << shift)
+}
+
+/// Whether the form can hold this instruction's bank offset and literal. Neither depends on the
+/// registers, so lowering asks before any are chosen.
+priv fn constants_fit(i: Inst) -> bool {
+    let s = shape(i.op)
+    for (role, arg) in [(s.a, i.a), (s.b, i.b), (s.c, i.c)] {
+        let f: Field = match arg {
+            .Bank(offset) => .Bank(offset),
+            .Imm(x) => .Imm(x),
+            _ => continue,
+        }
+        if operand_bits(i.op, role, f, 0) is .None { return false }
+    }
+    true
+}
+
+pub fn encode(x: Slot) -> u64 fails { Refused } {
+    let s = shape(x.op)
+    let .Some(word) = try_encode(s, x) else { fail Refused { why: .NoEncoding(x.op) } }
+    word
+}
+
+priv fn try_encode(s: Shape, x: Slot) -> Option<u64> {
+    .Some(fixed_bits(x.op) | operand_bits(x.op, s.d, x.d, 2)? | operand_bits(x.op, s.a, x.a, 10)?
+        | operand_bits(x.op, s.b, x.b, 23)? | operand_bits(x.op, s.c, x.c, 42)?)
+}
+
+priv fn read_field(role: Role, w: u64, shift: u64) -> Field {
+    match role {
+        .Absent => .Absent,
+        .Def | .Use | .DefFour | .UseFour | .Pair | .Zero => .Reg((w >> shift) & 0xff),
+        .Bank => .Bank(((w >> shift) & 0x3fff) * 4),
+        .Literal => .Imm((w >> shift) & LITERAL_BITS),
+    }
+}
+
+/// The one instruction whose encoding is exactly this word.
+pub fn decode(w: u64) -> Slot fails { Refused } {
+    for op in ALL_OPS {
+        let s = shape(op)
+        let x = Slot { op, d: read_field(s.d, w, 2), a: read_field(s.a, w, 10), b: read_field(s.b, w, 23), c: read_field(s.c, w, 42) }
+        if try_encode(s, x) is .Some(got) && got == w { return x }
+    }
+    fail Refused { why: .UnknownWord(w) }
+}
+
+priv fn hex(x: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    let started = false
+    for i in 0..16 {
+        let n = (x >> (60 - 4 * i)) & 15
+        if n != 0 || i == 15 { started = true }
+        if started { out.push(digits[n..n + 1]) }
+    }
+    "0x$out"
+}
+
+priv fn show_field(f: Field) -> str {
+    match f {
+        .Absent => "",
+        .Reg(r) => if r == ZERO_REG { "RZ" } else { "R$r" },
+        .Bank(offset) => "c[0x0][${hex(offset)}]",
+        .Imm(x) => hex(x),
+    }
+}
+
+/// The instruction in the notation of NVIDIA's disassembler.
+pub fn render(x: Slot) -> str {
+    let d = show_field(x.d)
+    let a = show_field(x.a)
+    let b = show_field(x.b)
+    let c = show_field(x.c)
+    match x.op {
+        .StackTop => "MOV $d, $b",
+        .LaneX => "S2R $d, SR_TID.X",
+        .BlockX => "S2R $d, SR_CTAID.X",
+        .MovImm => "MOV32I $d, $b",
+        .AddLow => "IADD $d.CC, $a, $b",
+        .AddHigh => "IADD.X $d, $a, $b",
+        .ScaleAddLow => "ISCADD $d.CC, $a, $b, 0x2",
+        .ScaleAddLow16 => "ISCADD $d.CC, $a, $b, 0x4",
+        .MulHighU32 => "IMAD.U32.U32.HI.X $d, $a, $c, $b",
+        .MulHighS32 => "IMAD.HI.X $d, $a, $c, $b",
+        .MulAddImm => "IMAD $d, $a, $b, $c",
+        .XorImm => "LOP32I.XOR $d, $a, $b",
+        .ShlImm => "SHL $d, $a, $b",
+        .LoadS8 => "LD.E.S8 $d, [$a]",
+        .LoadU8 => "LD.E.U8 $d, [$a]",
+        .Load32 => "LD.E $d, [$a]",
+        .Load128 => if x.b == .Imm(0) { "LD.E.128 $d, [$a]" } else { "LD.E.128 $d, [$a+$b]" },
+        .Store32 => "ST.E [$a], $d",
+        .Store128 => "ST.E.128 [$a], $d",
+        .SharedLoad32 => "LDS $d, [$a]",
+        .SharedStore32 => "STS [$a], $d",
+        .Barrier => "BAR.SYNC 0x0",
+        .ShuffleXor1 => "SHFL.BFLY PT, $d, $a, 0x1, 0x1f",
+        .ConvertS8 => "I2F.F32.S16 $d, $b",
+        .ConvertU8 => "I2F.F32.U16 $d, $b",
+        .MulBankF32 => "FMUL $d, $a, $b",
+        .MulF32 => "FMUL $d, $a, $b",
+        .AddF32 => "FADD $d, $a, $b",
+        .TestAtLeast => "ISETP.GE.U32.AND P0, PT, $a, $b, PT",
+        .ExitIf => "@P0 EXIT",
+        .Exit => "EXIT",
+    }
+}

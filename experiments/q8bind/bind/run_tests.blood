@@ -1,0 +1,624 @@
+namespace q8bind
+
+// These reach the fake library, so they run with `--engine native`. Most of them go through `attempt`, since `run`
+// latches the process after the first fault that asks for it. The last three show what `run` adds.
+
+/// Everything the driver was asked since the last look, one line a call.
+priv fn driver_record() -> str needs { q8fake.Fake } {
+    let text: Vec<u8> = Vec.filled(65536, 0u8)
+    let n = q8fake.Fake.take(mut text)
+    std.bytes.to_str(text.view_of()[0..n]) ?? ""
+}
+
+/// What the other worker answers.
+@derive(Copy, Eq)
+priv enum Answer { Right, Nothing, SameDie, NoDie, FarDie, OtherInput, NoInput, MyHalf, OtherCut, Latch, LatchAtFault }
+
+/// Stands in for the other worker. Answers nothing if a kernel was started before the question.
+priv layer Partner.Scripted(answer: Answer): Partner needs { q8fake.Fake, cuda.Api } {
+    fn meet(mine: Ready) -> Option<Ready> {
+        if q8fake.Fake.launches() != 0 { return .None }
+        let cut = q8.cut(mine.count, if mine.from == 0 { mine.fours } else { mine.from }) catch { q8.Unsupported { .. } => return .None }
+        let half = if mine.from == 0 { cut[1] } else { cut[0] }
+        let right = Ready { bus: mine.bus ^ 7, from: half.from, fours: half.fours, ..mine.clone() }
+        match answer {
+            .Right | .LatchAtFault => .Some(move right)
+            .Nothing => .None
+            .SameDie => .Some(Ready { bus: mine.bus, ..right })
+            .NoDie => .Some(Ready { domain: -1, bus: -1, device: -1, ..right })
+            .FarDie => .Some(Ready { bus: mine.bus + 256, ..right })
+            .OtherInput => .Some(Ready { input: q8fake.hex(b"other"), ..right })
+            .NoInput => .Some(Ready { input: "", ..right })
+            .MyHalf => .Some(Ready { bus: right.bus, ..mine.clone() })
+            .OtherCut => .Some(Ready { fours: right.fours ^ 1, ..right })
+            .Latch => {
+                cuda.quarantine()
+                .Some(move right)
+            }
+        }
+    }
+    fn failing(first: Trouble) {
+        q8fake.Fake.note(std.bytes.of_str("told ${why(first)}").view_of())
+        if answer == .LatchAtFault { cuda.quarantine() }
+    }
+}
+
+priv fn said(f: Fault) -> str {
+    let text = why(f.first)
+    for t in f.cleanup { text.push("; ${why(t)}") }
+    if f.quarantined { text.push(" !") }
+    text
+}
+
+/// One attempt with a partner in order: the digest of the result, or the fault. " !" stands for quarantined.
+priv fn outcome(ordinal: i32, slice: q8.Slice, whole: Vec<u8>, answer: Answer) -> str needs { cuda.Api, Api, q8fake.Fake } {
+    provide { Partner.Scripted(answer) } {
+        let result = attempt(ordinal, slice, whole.view_of()) catch { f => return said(f) }
+        q8fake.hex(result.view_of())
+    }
+}
+
+/// The smallest half, (8, 512, 333), and its result's digest in experiments/q8/independent/manifest.json.
+priv const SMALL: q8.Slice = q8.Slice { count: 8, from: 512, fours: 333 }
+priv const RIGHT: str = "4e68eb605682456b21174ab07c561895fb25508cb9531108708061b0bcfbb825"
+
+test "cuts" {
+    assert q8fake.known().len() == 4
+    provide { cuda.Api, Api, q8fake.Fake } {
+        for cut in q8fake.known() {
+            let whole = q8fake.whole(cut.count)
+            let halves = q8.cut(cut.count, cut.first)?
+            let joined: Vec<u8> = []
+            for i in 0u64..2 {
+                // Either half on either die.
+                for ordinal in [1i32, 0] {
+                    q8fake.Fake.reset()
+                    let result: Vec<u8> = []
+                    provide { Partner.Scripted(.Right) } { result = attempt(ordinal, halves[i], whole.view_of())? }
+                    assert q8fake.hex(result.view_of()) == cut.results[i]
+                    if ordinal == 0 { joined.append_copy(result) }
+                    // Both dies give out these two addresses.
+                    let sent = "cuLaunchKernel die=$ordinal entry=q8_slice${cut.count}_${halves[i].fours} grid=${cut.blocks[i]},1,1 block=256,1,1 shared=0 stream=0 extra=0 cells=2,separate part=0x7005fffe0100 out=0x700700020100 = 0\n"
+                    assert driver_record().contains(sent)
+                    assert q8fake.Fake.launches() == 1 && q8fake.Fake.left() == 0 && q8fake.Fake.misuse() == 0
+                }
+            }
+            assert q8fake.hex(joined.view_of()) == q8fake.whole_digests(cut.count).1
+        }
+    }
+}
+
+test "whole reductions ask nobody" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        for (count, fours, blocks) in [(2u32, 6656u32, 26u32), (8, 845, 4)] {
+            for ordinal in [0i32, 1] {
+                q8fake.Fake.reset()
+                assert outcome(ordinal, q8.Slice { count, from: 0, fours }, q8fake.whole(count), .Nothing) == q8fake.whole_digests(count).1
+                assert driver_record().contains("entry=q8_panels$count grid=$blocks,1,1")
+                assert q8fake.Fake.launches() == 1 && q8fake.Fake.left() == 0 && q8fake.Fake.misuse() == 0
+            }
+        }
+    }
+}
+
+/// Calls of one good request on die 1: the step each belongs to, and how the fake writes it down.
+priv fn calls() -> Vec<(Step, str)> {
+    let all: Vec<(Step, str)> = [(Step.Init, "cuInit flags=0"), (.Device, "cuDeviceGet ordinal=1")]
+    for which in [75i32, 76, 1, 2, 5, 12, 50, 33, 34] { all.push((.Qualify, "cuDeviceGetAttribute attribute=$which device=101")) }
+    for (step, text) in [
+        (Step.Open, "cuCtxCreate_v2 flags=0 device=101"),
+        (Step.Load, "cuModuleLoadData die=1"),
+        (Step.Find, "cuModuleGetFunction die=1 module=0x90d01e0000000001 name=q8_slice8_333"),
+        (Step.Allocate(.Part), "cuMemAlloc_v2 die=1 bytes=43136"),
+        (Step.Allocate(.Out), "cuMemAlloc_v2 die=1 bytes=5840"),
+        (Step.Write(.Part), "cuMemcpyHtoD_v2 die=1 to=0x7005fffe0000 bytes=43136"),
+        (Step.Write(.Out), "cuMemcpyHtoD_v2 die=1 to=0x700700020000 bytes=5840"),
+        (Step.Read(.Part), "cuMemcpyDtoH_v2 die=1 from=0x7005fffe0000 bytes=43136"),
+        (Step.Read(.Out), "cuMemcpyDtoH_v2 die=1 from=0x700700020000 bytes=5840"),
+        (Step.Launch, "cuLaunchKernel die=1 entry=q8_slice8_333 grid=2,1,1 block=256,1,1 shared=0 stream=0 extra=0 cells=2,separate part=0x7005fffe0100 out=0x700700020100"),
+        (Step.Wait, "cuCtxSynchronize die=1"),
+        (Step.Read(.Part), "cuMemcpyDtoH_v2 die=1 from=0x7005fffe0000 bytes=43136"),
+        (Step.Read(.Out), "cuMemcpyDtoH_v2 die=1 from=0x700700020000 bytes=5840"),
+        (Step.Read(.Out), "cuMemcpyDtoH_v2 die=1 from=0x700700020000 bytes=5840"),
+        (Step.Free(.Out), "cuMemFree_v2 die=1 at=0x700700020000"),
+        (Step.Free(.Part), "cuMemFree_v2 die=1 at=0x7005fffe0000"),
+        (Step.Unload, "cuModuleUnload die=1 module=0x90d01e0000000001"),
+        (Step.Close, "cuCtxDestroy_v2 context=0xc0a7e87000000101"),
+    ] { all.push((step, text.clone())) }
+    all
+}
+
+priv const KEPT: str = "not released, the device may still be using it"
+priv const SHORT: str = "Step.Verify: a copy came back short"
+
+priv const OPEN: u64 = 12
+priv const LAUNCH: u64 = 21
+priv const WAIT: u64 = 22
+/// The first of four releases: result, rows, module, context.
+priv const RELEASE: u64 = 26
+
+test "the calls of one request" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        q8fake.Fake.reset()
+        assert outcome(1, SMALL, q8fake.whole(8), .Right) == RIGHT
+        let want = ""
+        for (_, text) in calls() { want.push("$text = 0\n") }
+        assert driver_record() == want
+        assert calls().len() == RELEASE + 3
+    }
+}
+
+/// How many releases follow a failure at call `at`.
+priv fn releases(at: u64) -> u64 {
+    if at <= OPEN { 0 } else if at <= 14 { at - 12 } else if at <= 16 { at - 13 } else if at < RELEASE { 4 } else { RELEASE + 3 - at }
+}
+
+priv fn each_failure(first: u64, last: u64) needs { cuda.Api, Api, q8fake.Fake, std.test.Asserts } {
+    let steps = calls()
+    let whole = q8fake.whole(8)
+    let kept = "; Step.Free { 0: Role.Out }: $KEPT; Step.Free { 0: Role.Part }: $KEPT; Step.Unload: $KEPT; Step.Close: $KEPT !"
+    for at in first..last + 1 {
+        for code in [1i32, 719, -719] {
+            // 0 refuses and does nothing. 1 does the work, then fails.
+            for mode in [0i32, 1] {
+                q8fake.Fake.reset()
+                q8fake.Fake.fault(at.to_u32(), mode, code)
+                let step = steps[at - 1].0
+                let want = "$step: driver ${if code < 0 { 999 } else { code }}"
+                if at == WAIT { want.push(kept) } else if code == 719 || step is .Open | .Load | .Allocate(_) || at >= RELEASE { want.push(" !") }
+                assert outcome(1, SMALL, whole, .Right) == want
+                // Nothing follows but one wait after a failed launch, and one release of each thing held.
+                let more = if at == WAIT { 0 } else { releases(at) + if at == LAUNCH { 1 } else { 0 } }
+                assert q8fake.Fake.calls().to_u64() == at + more
+                assert q8fake.Fake.launches() == if at >= LAUNCH { 1 } else { 0 }
+                // Still there: a context that was made and never named, one that would not go, and all of a die that
+                // may still be computing.
+                let left = if at == WAIT { 4 } else if (at == OPEN && mode == 1) || (at == RELEASE + 3 && mode == 0) { 1 } else { 0 }
+                assert q8fake.Fake.left() == left
+                // The context goes even if one of its parts was refused. The fake counts that part.
+                assert q8fake.Fake.misuse() == if at >= RELEASE && at < RELEASE + 3 && mode == 0 { 1 } else { 0 }
+            }
+        }
+    }
+}
+
+
+test "every call before the launch can fail" { provide { cuda.Api, Api, q8fake.Fake } { each_failure(1, 20) } }
+test "every call from the launch on can fail" { provide { cuda.Api, Api, q8fake.Fake } { each_failure(21, 29) } }
+
+test "the first fault is told before anything more is given back" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        let steps = calls()
+        for at in 1u64..RELEASE + 4 {
+            q8fake.Fake.reset()
+            q8fake.Fake.fault(at.to_u32(), 0, 1)
+            let _ = outcome(1, SMALL, q8fake.whole(8), .Right)
+            let lines = driver_record().trim().split("\n")
+            // Right after the call that failed, also if that is a release. After it come only the wait for a failed
+            // launch and the releases that are left.
+            let want = "told ${steps[at - 1].0}: driver 1"
+            // Closing the context is the last call, so only this notices if nobody hears of it.
+            assert lines.len() > at && lines[at] == want
+            for i in 0..lines.len() { assert (lines[i] == want) == (i == at) && lines[i].starts_with("told ") == (lines[i] == want) }
+        }
+        // And what no call reported.
+        q8fake.Fake.reset()
+        let _ = outcome(1, SMALL, q8fake.whole(8), .Nothing)
+        let lines = driver_record().trim().split("\n")
+        assert lines[20] == "told Step.Meet: stopped" && lines.len() == 25
+    }
+}
+
+test "more than one thing fails" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        let whole = q8fake.whole(8)
+        for (faults, want, left) in [
+            // A launch that fails, and then the wait for it.
+            ([(21u32, 400i32), (22, 1)], "Step.Launch: driver 400; Step.Wait: driver 1; Step.Free { 0: Role.Out }: $KEPT; Step.Free { 0: Role.Part }: $KEPT; Step.Unload: $KEPT; Step.Close: $KEPT !", 4u32),
+            // A kernel that ran into a fault, seen while copying, and a release that then fails too.
+            ([(23, 700), (24, 5)], "Step.Read { 0: Role.Part }: driver 700; Step.Free { 0: Role.Out }: driver 5 !", 0),
+            ([(14, 500), (15, 1)], "Step.Find: driver 500; Step.Unload: driver 1 !", 0),
+            ([(28, 1), (29, 2)], "Step.Unload: driver 1; Step.Close: driver 2 !", 2),
+        ] {
+            q8fake.Fake.reset()
+            for (at, code) in faults { q8fake.Fake.fault(at, 0, code) }
+            assert outcome(1, SMALL, whole, .Right) == want
+            assert q8fake.Fake.left() == left
+        }
+    }
+}
+
+test "a success that brings nothing" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        let whole = q8fake.whole(8)
+        for (at, want) in [
+            (1u32, "Step.Device: driver 3"), (2, "Step.Device: no device came back"),
+            (3, "Step.Qualify: attribute 75 has no value"), (6, "Step.Qualify: attribute 2 has no value"),
+            (7, "Step.Qualify: attribute 5 has no value"), (8, "Step.Qualify: attribute 12 has no value"),
+            (9, "Step.Qualify: attribute 50 has no value"), (10, "Step.Qualify: attribute 33 has no value"),
+            (11, "Step.Qualify: attribute 34 has no value"), (12, "Step.Open: null handle !"), (13, "Step.Load: null handle !"),
+            (14, "Step.Find: null handle"), (15, "Step.Allocate { 0: Role.Part }: null handle !"), (16, "Step.Allocate { 0: Role.Out }: null handle !"),
+            (17, "Step.Write { 0: Role.Part }: the copy did not arrive"), (18, "Step.Write { 0: Role.Out }: the copy did not arrive"),
+            (19, "Step.Write { 0: Role.Part }: the copy did not arrive"), (20, "Step.Write { 0: Role.Out }: the copy did not arrive"),
+            (21, "Step.Verify: a lane was never written"), (23, "Step.Verify: the rows or a guard changed"), (24, SHORT), (25, SHORT),
+        ] {
+            q8fake.Fake.reset()
+            q8fake.Fake.fault(at, 2, 0)
+            assert outcome(1, SMALL, whole, .Right) == want
+            assert q8fake.Fake.left() == 0 && q8fake.Fake.misuse() == 0
+            assert q8fake.Fake.launches() == if at >= 21 { 1 } else { 0 }
+        }
+    }
+}
+
+test "a copy that leaves out one byte" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        let whole = q8fake.whole(8)
+        for (at, size, want) in [
+            (17u32, 43136i32, "Step.Write { 0: Role.Part }: the copy did not arrive"), (18, 5840, "Step.Write { 0: Role.Out }: the copy did not arrive"),
+            (19, 43136, "Step.Write { 0: Role.Part }: the copy did not arrive"), (20, 5840, "Step.Write { 0: Role.Out }: the copy did not arrive"),
+            (23, 43136, "Step.Verify: the rows or a guard changed"),
+        ] {
+            for byte in [0i32, 255, 256, 257, 258, 259, size / 2, size - 257, size - 1] {
+                q8fake.Fake.reset()
+                q8fake.Fake.fault(at, 4, byte)
+                assert outcome(1, SMALL, whole, .Right) == want
+            }
+        }
+    }
+}
+
+/// Results that a host copy could hold by chance: what version 3 put into its first copy, the other bytes of its second
+/// one, those of the copy there is now, and some that no copy starts with.
+priv const CHANCES: [u32; 8] = [0x805a5a5a, 0x3fa5a5a5, 0x7f012345, 0x3f9a5a5a, 0xff012345, 0x7f800000, 0x80000000, 0]
+
+/// Eight panels whose sum is `CHANCES`, over and over. Adding -0.0 changes nothing.
+priv fn whole_of_chances() -> Vec<u8> {
+    let all = std.bytes.Bytes.with_capacity(108160)
+    for i in 0u64..3380 { all.push_u32_le(CHANCES[i % 8]) }
+    for _ in 0u64..7 * 3380 { all.push_u32_le(0x80000000) }
+    std.bytes.Bytes.into_vec(move all)
+}
+
+/// The slice's result, out of the same numbers.
+priv fn sum_of_chances() -> str {
+    let all = std.bytes.Bytes.with_capacity(5328)
+    for i in 0u64..1332 { all.push_u32_le(CHANCES[(4 * 512 + i) % 8]) }
+    q8fake.hex(all.view_of())
+}
+
+/// One attempt in which these calls leave out these bytes.
+priv fn without(whole: Vec<u8>, faults: [(u32, i32, i32)]) -> str needs { cuda.Api, Api, q8fake.Fake } {
+    q8fake.Fake.reset()
+    for (at, mode, code) in faults { q8fake.Fake.fault(at, mode, code) }
+    outcome(1, SMALL, whole, .Right)
+}
+
+test "a second read of the result that is not complete" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        for (whole, right) in [(q8fake.whole(8), RIGHT.clone()), (whole_of_chances(), sum_of_chances())] {
+            assert without(whole, []) == right
+            // Every kind of guard byte, and each byte of eight lanes in a row.
+            for byte in [0i32, 1, 127, 254, 255, 5584, 5585, 5700, 5838, 5839] { assert without(whole, [(25, 4, byte)]) == SHORT }
+            for byte in 256i32..288 { assert without(whole, [(25, 4, byte)]) == SHORT }
+            // Cut off: only the last guard byte, that whole guard, half the result, everything but the first guard.
+            for bytes in [5839i32, 5584, 2920, 256, 0] { assert without(whole, [(25, 5, bytes)]) == SHORT }
+        }
+    }
+}
+
+test "a first read of the result that is not complete" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        for (whole, right) in [(q8fake.whole(8), RIGHT.clone()), (whole_of_chances(), sum_of_chances())] {
+            for byte in [0i32, 1, 255, 5584, 5585, 5839] { assert without(whole, [(24, 4, byte)]) == SHORT }
+            for bytes in [5839i32, 5584, 5580, 2920, 256, 0] { assert without(whole, [(24, 5, bytes)]) == SHORT }
+            for lane in 0i32..8 {
+                let at = 256 + 4 * lane
+                // Lost, or right by chance. Never wrong. A whole lane can't be right by chance.
+                for byte in at..at + 4 {
+                    let got = without(whole, [(24, 4, byte)])
+                    assert got == SHORT || got == right
+                    // Out of both, it always shows.
+                    assert without(whole, [(24, 4, byte), (25, 4, byte)]) == SHORT
+                }
+                assert without(whole, [(24, 4, at), (24, 4, at + 1), (24, 4, at + 2), (24, 4, at + 3)]) == SHORT
+            }
+        }
+        // Lane 3 of the second input is 0x3f9a5a5a. Its three low bytes stand in the copy before the read. This is what
+        // the check can't see, and why it doesn't matter.
+        assert without(whole_of_chances(), [(24, 4, 268), (24, 4, 269), (24, 4, 270)]) == sum_of_chances()
+        assert without(whole_of_chances(), [(24, 4, 268), (24, 4, 269), (24, 4, 270), (24, 4, 271)]) == SHORT
+    }
+}
+
+/// `collect` alone, on two buffers that were filled from here. "right", "wrong", or why not.
+priv fn collected(mut h: Held, sent: [u8], data: [u8]) -> str needs { cuda.Api } {
+    let got = collect(mut h, sent, data.len()) catch { t => return why(t) }
+    if got.view_of() == data { "right" } else { "wrong" }
+}
+
+// All 256 values in each of the four places of a lane, and every byte of both guards. No lane is a signaling NaN.
+test "every byte of both reads, whatever its value" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        let all = std.bytes.Bytes.new()
+        for value in 0u32..256 { for place in 0u32..4 { all.push_u32_le(value << (8 * place) | if place == 2 { 0x3f000000 } else { 0 }) } }
+        let data = all.view_of()
+        let (sent, frame) = (framed(.Part, [1, 2, 3, 4]), framed(.Out, data))
+        q8fake.Fake.reset()
+        cuda.init()?
+        let h = Held { context: cuda.create_context(cuda.device(0)?, 0)? }
+        let _ = allocate(mut h, .Part, sent.len())?
+        let _ = allocate(mut h, .Out, frame.len())?
+        cuda.copy_in(h.blocks[0].address, sent.view_of())?
+        cuda.copy_in(h.blocks[1].address, frame.view_of())?
+        assert collected(mut h, sent.view_of(), data) == "right"
+        let start = flipped(framed(.Out, filled(data.len(), 0x0065a5a5).view_of()).view_of())
+        let (lost, chance): (u64, u64) = (0, 0)
+        for byte in 0..frame.len() {
+            // The three reads of the next `collect`.
+            for (which, want) in [([0u32, 2], SHORT), ([1, 0], if start[byte] == frame[byte] { "right" } else { SHORT }), ([1, 2], SHORT)] {
+                let before = q8fake.Fake.calls()
+                q8fake.Fake.forgive()
+                for n in which { if n != 0 { q8fake.Fake.fault(before + 1 + n, 4, byte.to_i32()) } }
+                assert collected(mut h, sent.view_of(), data) == want
+            }
+            if start[byte] == frame[byte] { chance += 1 } else { lost += 1 }
+            // The fake has room for 64 KiB, and this makes about 600 bytes.
+            if byte % 64 == 0 { let _ = driver_record() }
+        }
+        // Each of the four bytes that the first copy starts with is there once by design, and in no guard.
+        assert lost + chance == 4608 && chance == 4
+        let troubles: Vec<Trouble> = []
+        provide { Partner.Absent } { give_back(mut h, mut troubles) }
+        assert troubles.is_empty() && q8fake.Fake.left() == 0
+    }
+}
+
+test "every bit of every argument arrives" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        q8fake.Fake.reset()
+        let high: u64 = 0xfedcba9876543210
+        // No context, so the fake refuses all of it after writing down what it got.
+        assert Api.launch_q8(0x8123456789abcdef, 0x80000001, 0x90000002, 0xa0000003, 0xb0000004, 0xc0000005, 0xd0000006, high, 0x8f1e2d3c4b5a6978) == 201
+        for code in [
+            refusal(try cuda.free(high)), refusal(try cuda.unload_module(high + 1)), refusal(try cuda.destroy_context(high + 2)),
+            refusal(try cuda.copy_in(high + 3, [1, 2, 3])),
+        ] { assert code == 201 }
+        let three: Vec<u8> = [1, 2, 3]
+        assert (try cuda.copy_out(mut three, high + 4)).is_err() && (try cuda.alloc(high + 5)).is_err()
+        assert (try cuda.find_function(high + 6, "a_name")).is_err() && (try cuda.device(-0x7ffffffe)).is_err()
+        assert (try cuda.attribute(-0x7ffffffd, 0x7ffffffc)).is_err() && (try cuda.create_context(-0x7ffffffb, 0x8000000a)).is_err()
+        let want = ""
+        for line in [
+            "cuLaunchKernel die=-1 entry=0x8123456789abcdef grid=2147483649,2415919106,2684354563 block=2952790020,3221225477,3489660934 shared=0 stream=0 extra=0 cells=2,separate part=0xfedcba9876543210 out=0x8f1e2d3c4b5a6978 = 201",
+            "cuMemFree_v2 die=-1 at=0xfedcba9876543210 = 201", "cuModuleUnload die=-1 module=0xfedcba9876543211 = 201", "cuCtxDestroy_v2 context=0xfedcba9876543212 = 201",
+            "cuMemcpyHtoD_v2 die=-1 to=0xfedcba9876543213 bytes=3 = 201", "cuMemcpyDtoH_v2 die=-1 from=0xfedcba9876543214 bytes=3 = 201",
+            "cuMemAlloc_v2 die=-1 bytes=18364758544493064725 = 201", "cuModuleGetFunction die=-1 module=0xfedcba9876543216 name=a_name = 201",
+            "cuDeviceGet ordinal=-2147483646 = 3", "cuDeviceGetAttribute attribute=2147483644 device=-2147483645 = 3", "cuCtxCreate_v2 flags=2147483658 device=-2147483643 = 3",
+        ] { want.push("$line\n") }
+        assert driver_record() == want
+    }
+}
+
+priv fn refusal(r: Result<(), cuda.Refused>) -> i32 { if r is .Err(e) { e.code } else { 0 } }
+
+test "a kernel that writes elsewhere or too little" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        let whole = q8fake.whole(8)
+        for (nth, at, want) in [
+            (1u32, 0u64, "Step.Verify: the rows or a guard changed"), (1, 255, "Step.Verify: the rows or a guard changed"),
+            (1, 256, "Step.Verify: the rows or a guard changed"), (1, 43135, "Step.Verify: the rows or a guard changed"),
+            (2, 0, "Step.Verify: a guard of the result changed"), (2, 255, "Step.Verify: a guard of the result changed"),
+            (2, 5584, "Step.Verify: a guard of the result changed"), (2, 5839, "Step.Verify: a guard of the result changed"),
+        ] {
+            q8fake.Fake.reset()
+            q8fake.Fake.stray(nth, at)
+            assert outcome(1, SMALL, whole, .Right) == want && q8fake.Fake.left() == 0
+        }
+        for lane in [0u64, 1, 1023, 1024, 1331] {
+            q8fake.Fake.reset()
+            q8fake.Fake.skip_lane(lane)
+            assert outcome(1, SMALL, whole, .Right) == "Step.Verify: a lane was never written" && q8fake.Fake.left() == 0
+        }
+    }
+}
+
+priv const OVERLAP: str = "Step.Allocate { 0: Role.Out }: allocations overlap !"
+priv const WRAPS: str = "Step.Allocate { 0: Role.Out }: allocation wraps around !"
+
+test "addresses that cannot be right" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        let whole = q8fake.whole(8)
+        let first: u64 = 0x7005fffe0000
+        for (address, want, freed) in [
+            // The same address, both ways into the other's guards, and past the end. Only the first is freed.
+            (first, OVERLAP, 1u64), (first + 43136 - 16, OVERLAP, 1), (first - 5840 + 16, OVERLAP, 1),
+            (std.u64.MAX - 15, WRAPS, 1), (std.u64.MAX - 5838, WRAPS, 1),
+            // Its own, so it is freed, but the code can't use it.
+            (first + 0x100008, "Step.Check: buffer is null or not aligned to 16 bytes", 2),
+        ] {
+            q8fake.Fake.reset()
+            q8fake.Fake.place(2, address)
+            assert outcome(1, SMALL, whole, .Right) == want
+            // The context takes back what was not freed.
+            assert q8fake.Fake.left() == 0 && q8fake.Fake.misuse() == 0 && q8fake.Fake.launches() == 0
+            assert q8fake.Fake.calls().to_u64() == 16 + freed + 2
+        }
+        // Side by side is the closest that is right, on either side. The last one ends 16 bytes below the end of all.
+        for address in [first + 43136, first - 5840, std.u64.MAX - 5855] {
+            q8fake.Fake.reset()
+            q8fake.Fake.place(2, address)
+            assert outcome(1, SMALL, whole, .Right) == RIGHT && q8fake.Fake.left() == 0
+        }
+        // The first allocation has rules too.
+        q8fake.Fake.reset()
+        q8fake.Fake.place(1, first + 8)
+        assert outcome(1, SMALL, whole, .Right) == "Step.Check: buffer is null or not aligned to 16 bytes" && q8fake.Fake.calls() == 20
+        q8fake.Fake.reset()
+        q8fake.Fake.place(1, std.u64.MAX - 15)
+        assert outcome(1, SMALL, whole, .Right) == "Step.Allocate { 0: Role.Part }: allocation wraps around !" && q8fake.Fake.calls() == 17
+        assert q8fake.Fake.launches() == 0 && q8fake.Fake.left() == 0
+    }
+}
+
+priv const OLD: str = "Step.Qualify: expected an active sm_37 session"
+priv const SMALLER: str = "Step.Qualify: device limits are too small"
+
+/// Registers that a block of 256 threads takes, worked out by hand: 8 warps of 32 x 16 = 512, or of 32 x 37 = 1,184, for
+/// which a warp gets 1,280.
+priv fn taken_by_block(registers: u32) -> i32 { if registers == 37 { 10240 } else { 4096 } }
+
+test "a die that does not fit" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        // As cuda.h has it for one block of a K80. A whole SMX has twice as many.
+        q8fake.Fake.reset()
+        cuda.init()?
+        assert cuda.attribute(cuda.device(0)?, MAX_REGISTERS_PER_BLOCK)? == 65536
+        for (slice, _, blocks, _, _, registers) in slices() {
+            let whole = q8fake.whole(slice.count)
+            for (which, value, want) in [
+                (75i32, 5i32, OLD), (76, 5, OLD), (1, 255, SMALLER), (2, 255, SMALLER), (5, blocks.to_i32() - 1, SMALLER), (5, 0, SMALLER),
+                (12, taken_by_block(registers) - 1, "Step.Qualify: too many registers for this device"), (12, 0, "Step.Qualify: too many registers for this device"),
+                (33, 256, "Step.Qualify: $NO_DIE"), (34, 32, "Step.Qualify: $NO_DIE"), (50, 65536, "Step.Qualify: $NO_DIE"), (50, 0x7fffffff, "Step.Qualify: $NO_DIE"),
+                (75, -3, "Step.Qualify: attribute 75 has no value"), (12, -1, "Step.Qualify: attribute 12 has no value"), (33, -1, "Step.Qualify: attribute 33 has no value"),
+            ] {
+                q8fake.Fake.reset()
+                q8fake.Fake.attribute(which, value)
+                assert outcome(0, slice, whole, .Right) == want
+                assert !driver_record().contains("cuCtxCreate")
+            }
+            // Just enough of everything.
+            q8fake.Fake.reset()
+            for (which, value) in [
+                (1i32, 256i32), (2, 256), (5, blocks.to_i32()), (12, taken_by_block(registers)), (33, 255), (34, 31), (50, 65535),
+            ] { q8fake.Fake.attribute(which, value) }
+            let _ = outcome(0, slice, whole, .Right)
+            assert q8fake.Fake.launches() == 1 && q8fake.Fake.left() == 0
+            // The fake counts registers by itself and refuses the launch if there are too few.
+            assert driver_record().contains("cuCtxSynchronize die=0 = 0")
+        }
+    }
+}
+
+// The verdicts of cuda_occupancy.h itself, compiled from CUDA 11.4.3, on every block and register count. The digest goes
+// over one line for each pair: threads, registers, and 1 if the block fits.
+test "registers count as in the CUDA header" {
+    // A native test that asks no service runs without LD_LIBRARY_PATH, and then its process would load whatever
+    // libcuda.so.1 the system has.
+    provide { q8fake.Fake } { q8fake.Fake.reset() }
+    let rows = std.bytes.Bytes.with_capacity(4 << 20)
+    for threads in 1u32..1025 {
+        for registers in 4u32..256 {
+            rows.push_u64(threads.to_u64())
+            rows.push_byte('\t')
+            rows.push_u64(registers.to_u64())
+            rows.push_str(if block_registers(threads, registers) <= 65536 { "\t1\n" } else { "\t0\n" })
+        }
+    }
+    assert q8fake.hex(rows.view_of()) == "dee6b0847ef0231c98bbed614d063dce9686c023e96376c5fae2a39e649dab55"
+}
+
+test "nothing starts without the other half" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        for (slice, _, _, rows, _, _) in slices() {
+            if rows == 212992 || rows == 108160 { continue }
+            let whole = q8fake.whole(slice.count)
+            for (answer, want) in [
+                (Answer.Nothing, "Step.Meet: stopped"), (.SameDie, "Step.Meet: both halves are on one die"),
+                (.NoDie, "Step.Meet: $NO_DIE"), (.FarDie, "Step.Meet: $NO_DIE"), (.NoInput, "Step.Meet: $NO_DIGEST"),
+                (.OtherInput, "Step.Meet: the halves come from different inputs"), (.MyHalf, "Step.Meet: these are not the two halves of one cut"),
+                (.OtherCut, "Step.Meet: these are not the two halves of one cut"),
+            ] {
+                q8fake.Fake.reset()
+                assert outcome(0, slice, whole, answer) == want
+                // Everything before the launch, then the four releases.
+                assert q8fake.Fake.calls() == 24 && q8fake.Fake.launches() == 0
+                assert q8fake.Fake.left() == 0 && q8fake.Fake.misuse() == 0
+            }
+        }
+    }
+}
+
+test "a bad request makes no call" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        q8fake.Fake.reset()
+        let whole = q8fake.whole(8)
+        for slice in unknown() { assert outcome(0, slice, whole, .Right) == "Step.Check: no image for this slice" }
+        assert outcome(0, SMALL, whole.slice(0, 42624), .Right) == "Step.Check: expected all panels of the whole reduction"
+        assert outcome(0, SMALL, [], .Right) == "Step.Check: expected all panels of the whole reduction"
+        assert outcome(-1, SMALL, whole, .Right) == "Step.Check: expected an ordinal from 0"
+        assert q8fake.Fake.calls() == 0
+        assert outcome(2, SMALL, whole, .Right) == "Step.Device: driver 101"
+    }
+}
+
+/// `run` itself. "right", or the fault.
+priv fn ran(slice: q8.Slice, whole: Vec<u8>, answer: Answer) -> str needs { cuda.Api, Api, q8fake.Fake } {
+    provide { Partner.Scripted(answer) } {
+        let result = run(1, slice, whole.view_of()) catch { f => return said(f) }
+        if q8fake.hex(result.view_of()) == RIGHT { "right" } else { "wrong" }
+    }
+}
+
+// Nothing opens the latch again, so each of these needs its process to itself. Native tests have that.
+
+test "run latches after the last release and never asks again" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        let whole = q8fake.whole(8)
+        q8fake.Fake.reset()
+        assert ran(SMALL, whole, .Right) == "right"
+        // A fault that leaves nothing open does not end the process.
+        assert ran(SMALL, whole, .Nothing) == "Step.Meet: stopped" && !cuda.quarantined()
+        q8fake.Fake.reset()
+        assert ran(SMALL, whole, .Right) == "right"
+        q8fake.Fake.reset()
+        q8fake.Fake.fault(17, 0, 719)
+        assert ran(SMALL, whole, .Right) == "Step.Write { 0: Role.Part }: driver 719 !" && cuda.quarantined()
+        // All four releases came before the latch.
+        assert q8fake.Fake.calls() == 21 && q8fake.Fake.left() == 0
+        // One answer to everything from now on, good request or bad.
+        let latched = "Step.Check: this process is quarantined !"
+        assert ran(SMALL, whole, .Right) == latched && ran(SMALL, [], .Right) == latched
+        for slice in unknown() { assert ran(slice, whole, .Right) == latched }
+        assert q8fake.Fake.calls() == 21
+    }
+}
+
+test "latched while waiting for the other half" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        q8fake.Fake.reset()
+        let gone = "this process is quarantined"
+        assert ran(SMALL, q8fake.whole(8), .Latch) == "Step.Launch: $gone; Step.Free { 0: Role.Out }: $gone; Step.Free { 0: Role.Part }: $gone; Step.Unload: $gone; Step.Close: $gone !"
+        assert q8fake.Fake.calls() == 20 && q8fake.Fake.launches() == 0 && q8fake.Fake.left() == 4
+    }
+}
+
+test "latched by the partner between two releases" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        q8fake.Fake.reset()
+        q8fake.Fake.fault(RELEASE.to_u32(), 0, 1)
+        let gone = "this process is quarantined"
+        assert ran(SMALL, q8fake.whole(8), .LatchAtFault) == "Step.Free { 0: Role.Out }: driver 1; Step.Free { 0: Role.Part }: $gone; Step.Unload: $gone; Step.Close: $gone !"
+        // The release that failed was the last thing the driver heard.
+        assert q8fake.Fake.calls().to_u64() == RELEASE && q8fake.Fake.left() == 4
+    }
+}
+
+test "latched by the partner with nothing held" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        q8fake.Fake.reset()
+        q8fake.Fake.fault(1, 0, 100)
+        // 100 alone asks for no new process. The fault says what is true of this one.
+        assert ran(SMALL, q8fake.whole(8), .LatchAtFault) == "Step.Init: driver 100 !" && cuda.quarantined()
+        assert q8fake.Fake.calls() == 1 && q8fake.Fake.left() == 0
+    }
+}
+
+test "latched before the first request" {
+    provide { cuda.Api, Api, q8fake.Fake } {
+        q8fake.Fake.reset()
+        cuda.quarantine()
+        assert ran(SMALL, q8fake.whole(8), .Right) == "Step.Check: this process is quarantined !"
+        assert q8fake.Fake.calls() == 0
+    }
+}

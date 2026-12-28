@@ -1,0 +1,72 @@
+namespace dispatch
+
+// What `describe` asks of a launch whose values already fit their fields. Three groups, by what they rest on.
+// Nobody has tried any of it on a GK210. README.md says for each number what is known and what is not.
+
+/// Mesa leaves this much free at the end of its code segment. It saw page faults there every few launches and
+/// suspects prefetching (nvc0_screen.c:963-966). A workaround that helped, not a size anyone documents.
+const CODE_TAIL: u64 = 256
+/// Mesa's largest constant buffer (nve4_compute.c:676-677). Its compiler has the same limit (nv50_ir_target_nvc0.cpp:279).
+const LARGEST_BANK: u64 = 0x10000
+/// Mesa's size for the call stack of 32 threads (nve4_compute.c:656).
+const CALL_STACK: u64 = 0x800
+/// Mesa refuses to allocate 1 MB or more for 32 threads and their call stack (nvc0_screen.c:910-915).
+/// So this multiple of 16 is the most that one thread can have there. The card may well take more.
+const MOST_LOCAL: u64 = 0x7fb0
+/// Registers that one block may occupy. Our choice, and the number Mesa's compiler divides among the threads
+/// (nv50_ir_target_nvc0.cpp:269). NVIDIA's header asks the device for it, and nobody has asked a GK210.
+/// This is not the size of the register file of a whole SM. Never put that here.
+const BLOCK_REGISTERS: u64 = 0x10000
+/// The field holds up to 31. PTX numbers a block's barriers 0 to 15, from memory. No file named here confirms it.
+const MOST_BARRIERS: u64 = 16
+
+/// Assumes nothing about a card. An empty grid or block has no threads, and without code there is nothing to run.
+priv fn check_logic(l: Launch) fails { Refused } {
+    for n in [l.grid[0], l.grid[1], l.grid[2], l.block[0], l.block[1], l.block[2]] { if n == 0 { fail .Unsupported } }
+    if l.code == 0 { fail .OutOfRange }
+}
+
+/// What Mesa 22.3.6 allows itself on this generation. These are limits of its software. It names no GK210, and
+/// does not say which of them the hardware shares. `encode` already has its 48 KB of shared memory.
+priv fn check_mesa(l: Launch) fails { Refused } {
+    // The first instruction sits on a multiple of 128 (nvc0_program.c:787-817).
+    if l.program % 128 != 0 { fail .Misaligned }
+    // nvc0_screen.c:626-635. The envytools header also gives the first axis only 31 bits.
+    if l.grid[0] > 0x7fffffff || l.grid[1] > 0xffff || l.grid[2] > 0xffff { fail .Unsupported }
+    if l.block[0] > 1024 || l.block[1] > 1024 || l.block[2] > 64 { fail .Unsupported }
+    if l.block[0] * l.block[1] * l.block[2] > 1024 { fail .Unsupported }
+    // Its compiler never asks for fewer (nvc0_program.c:691). That does not mean the card would mind.
+    if l.registers < 4 { fail .Unsupported }
+    if l.local > MOST_LOCAL { fail .Unsupported }
+    for b in l.banks {
+        // nve4_compute.c:592
+        if b.at % 256 != 0 { fail .Misaligned }
+        if b.bytes > LARGEST_BANK { fail .OutOfRange }
+    }
+}
+
+/// Our own choices, on the careful side of things that nothing here settles for a GK210.
+priv fn check_policy(l: Launch) fails { Refused } {
+    // PROGRAM_OFFSET has 32 bits for the first instruction. What happens to code that runs on past them is
+    // unknown, so code and tail end there.
+    let room: u64 = (1 << 32) - CODE_TAIL
+    if l.code > room || l.program > room - l.code { fail .OutOfRange }
+    if occupied_registers(l.block[0] * l.block[1] * l.block[2], l.registers) > BLOCK_REGISTERS { fail .Unsupported }
+    if l.barriers > MOST_BARRIERS { fail .Unsupported }
+    for b in l.banks {
+        // The card may ignore the low bits of a byte count.
+        if b.bytes % 256 != 0 { fail .Misaligned }
+        check_span(Span { base: b.at, bytes: b.bytes }, 1, 256)?
+    }
+}
+
+/// What NVIDIA's occupancy header compares with the registers of a block on Kepler (cuda_occupancy.h:1324-1338
+/// in CUDA 11.4.3). A warp of 32 threads gets its registers in steps of 256, also if it is not
+/// full. The header then counts the warps in fours, because each of the four parts of an SM sets aside as much as
+/// the fullest one. It also compares the registers without that last step. Those are never more, so one
+/// comparison does for both.
+/// `encode` and `check_mesa` bound both numbers first.
+priv fn occupied_registers(threads: u64, registers: u64) -> u64 {
+    let warps = round_up(threads, 32) / 32
+    round_up(warps, 4) * round_up(32 * registers, 256)
+}

@@ -1,0 +1,40 @@
+namespace sm37
+
+// Emit one image to stdout. No files, driver calls or device discovery.
+//   emit dequant|offset|unsigned_weight|unsigned_offset
+//   emit NAME signed|unsigned mul|add
+// Exit status 0 on success, 1 if stdout fails, 2 with no output for any other request.
+pub fn main() -> u8 {
+    provide { std.sys.Host } { emit(std.os.args().view_of()) }
+}
+
+priv fn request(args: [str]) -> Program fails { Unsupported } {
+    if args.len() == 1 {
+        let (input, last): (ByteInput, Step) = match args[0] {
+            "dequant" => (.Signed, .MulF32),
+            "offset" => (.Signed, .AddF32),
+            "unsigned_weight" => (.Unsigned, .MulF32),
+            "unsigned_offset" => (.Unsigned, .AddF32),
+            _ => fail Unsupported {},
+        }
+        return Program { symbol: args[0].clone(), input, steps: [.ScaleF32, last] }
+    }
+    if args.len() != 3 { fail Unsupported {} }
+    let input: ByteInput = match args[1] {
+        "signed" => .Signed,
+        "unsigned" => .Unsigned,
+        _ => fail Unsupported {},
+    }
+    let last: Step = match args[2] {
+        "mul" => .MulF32,
+        "add" => .AddF32,
+        _ => fail Unsupported {},
+    }
+    Program { symbol: args[0].clone(), input, steps: [.ScaleF32, last] }
+}
+
+priv fn emit(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let bytes = try { compile(request(args)?)? } catch { Unsupported { .. } => return 2 }
+    std.sys.Stdio.write_out(bytes.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}

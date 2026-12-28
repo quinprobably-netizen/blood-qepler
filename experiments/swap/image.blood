@@ -1,0 +1,326 @@
+namespace swap
+
+// The cubin container for one entry point. It does not judge what the code computes. It does refuse
+// code made of anything but the words seen in the references, and metadata that contradicts the code.
+
+@derive(Copy)
+pub struct Param {
+    pub bytes: u64
+    pub pointer: bool
+}
+
+/// Static shared memory with the symbol ptxas gives a variable of the entry, `$__`, its name, `__` and a number.
+pub struct Shared {
+    pub symbol: str
+    pub bytes: u64
+}
+
+/// Everything the container is told about a kernel. Offsets count bytes of code.
+pub struct Layout {
+    pub entry: str
+    pub registers: u64
+    pub params: Vec<Param>
+    pub shared: Option<Shared>
+    pub barriers: u64
+    pub code: std.bytes.Bytes
+    pub exit: u64
+    pub block_read: Option<u64>
+    pub shuffle: Option<u64>
+}
+
+/// Where kernel arguments start in constant bank 0.
+const BANK: u64 = 0x140
+/// Most static shared memory compared with ptxas.
+const MAX_SHARED: u64 = 4096
+
+priv fn pad(mut b: std.bytes.Bytes, alignment: u64) {
+    while b.len() % alignment != 0 { b.push_byte(0) }
+}
+
+priv fn string_at(mut b: std.bytes.Bytes, s: str) -> u64 {
+    let at = b.len()
+    b.push_str(s)
+    b.push_byte(0)
+    at
+}
+
+priv fn names() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for s in ["", ".shstrtab", ".strtab", ".symtab", ".symtab_shndx", ".nv.info"] {
+        let _ = string_at(mut b, s)
+    }
+    b
+}
+
+/// `kind` is the binding and type byte, then visibility.
+priv fn symbol(mut b: std.bytes.Bytes, name: u64, kind: u16, section: u16, size: u64) {
+    b.push_u32_le(name.to_u32())
+    b.push_u16_le(kind)
+    b.push_u16_le(section)
+    b.push_u64_le(0)
+    b.push_u64_le(size)
+}
+
+@derive(Copy)
+priv struct Section {
+    name: u64 = 0
+    kind: u32 = 0
+    flags: u64 = 0
+    at: u64 = 0
+    size: u64 = 0
+    link: u32 = 0
+    info: u64 = 0
+    alignment: u64 = 0
+    stride: u64 = 0
+}
+
+priv fn section(mut b: std.bytes.Bytes, s: Section) {
+    b.push_u32_le(s.name.to_u32())
+    b.push_u32_le(s.kind)
+    b.push_u64_le(s.flags)
+    b.push_u64_le(0)
+    b.push_u64_le(s.at)
+    b.push_u64_le(s.size)
+    b.push_u32_le(s.link)
+    b.push_u32_le(s.info.to_u32())
+    b.push_u64_le(s.alignment)
+    b.push_u64_le(s.stride)
+}
+
+priv fn segment(mut b: std.bytes.Bytes, kind: u32, flags: u32, at: u64, stored: u64, size: u64) {
+    b.push_u32_le(kind)
+    b.push_u32_le(flags)
+    b.push_u64_le(at)
+    b.push_u64_le(0)
+    b.push_u64_le(0)
+    b.push_u64_le(stored)
+    b.push_u64_le(size)
+    b.push_u64_le(8)
+}
+
+/// One .nv.info record holding 32-bit values.
+priv fn record(mut b: std.bytes.Bytes, tag: u64, values: [u64]) {
+    b.push_u16_le((tag << 8 | 4).to_u16())
+    b.push_u16_le((4 * values.len()).to_u16())
+    for v in values { b.push_u32_le(v.to_u32()) }
+}
+
+/// Offsets by C layout, then the total size.
+priv fn param_offsets(params: [Param]) -> Vec<u64> fails { Unsupported } {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    for p in params {
+        if p.bytes != 8 && (p.bytes != 4 || p.pointer) { fail Unsupported {} }
+        at = (at + p.bytes - 1) / p.bytes * p.bytes
+        out.push(at)
+        at += p.bytes
+    }
+    // Both references end on eight bytes. ptxas' rule for other sizes has not been observed. CUDA stops at 4,096.
+    if at == 0 || at % 8 != 0 || at > 4096 { fail Unsupported {} }
+    out.push(at)
+    out
+}
+
+/// The name has 1 to 63 letters, digits or underscores, the number up to three digits. ptxas gave 20 for two
+/// arguments and 530 for 512. `$` keeps the symbol apart from the entry, "_param" and every section name.
+priv fn is_shared_symbol(s: str) -> bool {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) >= '0' && s.byte(end - 1) <= '9' { end -= 1 }
+    let digits = s.len() - end
+    if digits == 0 || digits > 3 || s.byte(end) == '0' { return false }
+    // Between "$__" and "__".
+    if end < 6 || end > 5 + 63 || !s.starts_with("$$__") || s.byte(end - 1) != '_' || s.byte(end - 2) != '_' { return false }
+    for i in 3..end - 2 {
+        let c = s.byte(i)
+        if c != '_' && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+/// Whether bank 0 holds something known at this offset, the stack top or a word of an argument. Padding is neither.
+priv fn is_known_constant(l: Layout, offsets: Vec<u64>, slot: u64) -> bool {
+    if slot == STACK_TOP { return true }
+    for i in 0..l.params.len() {
+        let at = BANK + offsets[i]
+        if slot >= at && slot < at + l.params[i].bytes { return true }
+    }
+    false
+}
+
+/// Everything the metadata says about the code has to be true of it. Each group of seven instructions follows one
+/// control word, which holds an issue byte for each of them.
+///
+/// After the exit ptxas writes a branch to itself, then no-ops up to the next 64 bytes, and nothing else. An exit in
+/// the last slot of a group puts the branch where a control word would be, and that last group has none.
+priv fn check_code(l: Layout, offsets: Vec<u64>) fails { Unsupported } {
+    let code = l.code.view_of()
+    if l.exit >= code.len() || code.len() != ((l.exit + 8) / 64 + 1) * 64 { fail Unsupported {} }
+    let block_read: Option<u64> = .None
+    let shuffle: Option<u64> = .None
+    let barrier = false
+    let shared = false
+    let ended = false
+    let control: u64 = 0
+    for i in 0..code.len() / 8 {
+        let at = 8 * i
+        let w = std.bytes.load_u64_le(code, at)
+        if at > l.exit {
+            if w != (if at == l.exit + 8 { BRANCH_TO_SELF } else { NOP }) { fail Unsupported {} }
+            continue
+        }
+        if at % 64 == 0 {
+            if w >> 58 != 2 || w & 3 != 0 { fail Unsupported {} }
+            control = w & ((1 << 58) - 1)
+            continue
+        }
+        if (control >> (at % 64 - 6)) & 0xff == 0 { fail Unsupported {} }
+        let .Some(f) = form_of(w) else { fail Unsupported {} }
+        let .Some(registers) = registers_in(w, f) else { fail Unsupported {} }
+        if registers > l.registers || (at == l.exit) != is_form(w, form(.Exit)) { fail Unsupported {} }
+        if constant_in(w, f) is .Some(slot) && !is_known_constant(l, offsets, slot) { fail Unsupported {} }
+        if at == l.exit {
+            // What follows never issues, and ptxas gives it no issue byte.
+            if control >> (at % 64 + 2) != 0 { fail Unsupported {} }
+            ended = true
+        }
+        if is_form(w, form(.ReadBlock)) {
+            if block_read is .Some(_) { fail Unsupported {} } // more than one has no known record
+            block_read = .Some(at)
+        }
+        if is_form(w, form(.ShuffleXor)) {
+            if shuffle is .Some(_) { fail Unsupported {} }
+            shuffle = .Some(at)
+        }
+        if is_form(w, form(.Barrier)) { barrier = true }
+        if is_form(w, form(.LoadShared)) || is_form(w, form(.StoreShared)) { shared = true }
+    }
+    // An exit on a control word or between two words was never met above.
+    if !ended || block_read != l.block_read || shuffle != l.shuffle || barrier != (l.barriers == 1) { fail Unsupported {} }
+    if shared && l.shared.is_none() { fail Unsupported {} }
+}
+
+/// Refuse anything the references do not cover, before any byte exists.
+priv fn check_layout(l: Layout, offsets: Vec<u64>) fails { Unsupported } {
+    if !plain_name(l.entry) || l.registers == 0 || l.registers > 63 { fail Unsupported {} }
+    match l.shared {
+        .Some(s) => {
+            if s.bytes < 128 || s.bytes > MAX_SHARED || s.bytes % 4 != 0 || l.barriers != 1 { fail Unsupported {} }
+            if !is_shared_symbol(s.symbol) { fail Unsupported {} }
+        },
+        .None => if l.barriers != 0 { fail Unsupported {} },
+    }
+    check_code(l, offsets)?
+}
+
+/// CUDA 11.4 relocation action descriptors. The same table in every reference, with no relocations.
+priv fn relocation_actions(mut b: std.bytes.Bytes) {
+    b.push_u64_le(0x4b)
+    b.push_u64_le(0x222f0a1008020200)
+    for kind in 0..3 {
+        for i in 0..8 { b.push_u64_le(0x8000000 | (i << 19) | kind) }
+    }
+    b.push_u64_le(0x2c14000000)
+}
+
+/// Wrap one code section, or fail before writing anything.
+pub fn container(l: Layout) -> std.bytes.Bytes fails { Unsupported } {
+    let offsets = param_offsets(l.params.view_of())?
+    check_layout(l, offsets)?
+    let param_bytes = offsets[l.params.len()]
+    let name = l.entry
+
+    let sh = names()
+    let st = names()
+    let entry_name = string_at(mut st, name)
+    let text_name = string_at(mut sh, ".text.$name")
+    let info_name = string_at(mut sh, ".nv.info.$name")
+    let shared_name = string_at(mut sh, ".nv.shared.$name")
+    let const_name = string_at(mut sh, ".nv.constant0.$name")
+    let rel_name = string_at(mut sh, ".nv.rel.action")
+    let text_string = string_at(mut st, ".text.$name")
+    let _ = string_at(mut st, ".nv.info.$name")
+    let shared_string = string_at(mut st, ".nv.shared.$name")
+    if l.shared is .Some(s) { let _ = string_at(mut st, s.symbol) }
+    let const_string = string_at(mut st, ".nv.constant0.$name")
+    let _ = string_at(mut st, "_param")
+    let rel_string = string_at(mut st, ".nv.rel.action")
+
+    // Sections 1 to 8 are fixed. Shared memory adds a ninth, and a symbol before the constants.
+    let has_shared = l.shared.is_some()
+    let shared_bytes = match l.shared { .Some(s) => s.bytes, .None => 0 }
+    let const_symbol: u64 = if has_shared { 3 } else { 2 }
+    let entry_symbol = const_symbol + 2
+
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(sh.view_of())
+    body.push_bytes(st.view_of())
+    pad(mut body, 8)
+    let symbols = 64 + body.len()
+    symbol(mut body, 0, 0, 0, 0)
+    symbol(mut body, text_string, 3, 8, 0)
+    if has_shared { symbol(mut body, shared_string, 3, 9, 0) }
+    symbol(mut body, const_string, 3, 7, 0)
+    symbol(mut body, rel_string, 3, 6, 0)
+    symbol(mut body, entry_name, 0x1012, 8, l.code.len())
+
+    // Register count, then maximum stack, minimum stack and frame size, all zero.
+    let globals = 64 + body.len()
+    for tag in [0x2fu64, 0x23, 0x12, 0x11] {
+        record(mut body, tag, [entry_symbol, if tag == 0x2f { l.registers } else { 0 }])
+    }
+    let info = 64 + body.len()
+    record(mut body, 0x37, [0x72])
+    record(mut body, 0x0a, [const_symbol, param_bytes << 16 | BANK])
+    body.push_u32_le((param_bytes << 16 | 0x1903).to_u32())
+    for j in 0..l.params.len() {
+        let i = l.params.len() - 1 - j
+        let kind: u64 = l.params[i].bytes << 18 | 0x1f000 | (if l.params[i].pointer { 0x400 } else { 0 })
+        record(mut body, 0x17, [0, offsets[i] << 16 | i, kind])
+    }
+    body.push_u32_le(0xff1b03) // highest register number
+    if l.shuffle is .Some(at) { record(mut body, 0x28, [at]) }
+    if l.block_read is .Some(at) { record(mut body, 0x1d, [at]) }
+    record(mut body, 0x1c, [l.exit])
+    let info_bytes = 64 + body.len() - info
+    pad(mut body, 8)
+    let actions = 64 + body.len()
+    relocation_actions(mut body)
+    let bank = 64 + body.len()
+    for _ in 0..BANK + param_bytes { body.push_byte(0) }
+    pad(mut body, 64)
+    let text = 64 + body.len()
+    body.push_bytes(l.code.view_of())
+
+    let sections = 64 + body.len()
+    let count: u64 = if has_shared { 10 } else { 9 }
+    let programs = sections + 64 * count
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(0x33010102464c457f)
+    b.push_u64_le(7)
+    b.push_u32_le(0xbe0002)
+    b.push_u32_le(0x72)
+    b.push_u64_le(0)
+    b.push_u64_le(programs)
+    b.push_u64_le(sections)
+    b.push_u32_le(0x250525)
+    for v in [64u64, 56, 3, 64, count, 1] { b.push_u16_le(v.to_u16()) }
+    b.push_bytes(body.view_of())
+
+    section(mut b, Section {})
+    section(mut b, Section { name: 1, kind: 3, at: 64, size: sh.len(), alignment: 1 })
+    section(mut b, Section { name: 11, kind: 3, at: 64 + sh.len(), size: st.len(), alignment: 1 })
+    section(mut b, Section { name: 19, kind: 2, at: symbols, size: globals - symbols, link: 2, info: entry_symbol, alignment: 8, stride: 24 })
+    section(mut b, Section { name: 41, kind: 0x70000000, at: globals, size: info - globals, link: 3, alignment: 4 })
+    section(mut b, Section { name: info_name, kind: 0x70000000, at: info, size: info_bytes, link: 3, info: 8, alignment: 4 })
+    section(mut b, Section { name: rel_name, kind: 0x7000000b, at: actions, size: bank - actions, alignment: 8, stride: 8 })
+    section(mut b, Section { name: const_name, kind: 1, flags: 2, at: bank, size: BANK + param_bytes, info: 8, alignment: 4 })
+    // The flags also carry the number of barriers, and the info field the number of registers.
+    section(mut b, Section { name: text_name, kind: 1, flags: 6 | l.barriers << 20, at: text, size: l.code.len(), link: 3, info: l.registers << 24 | entry_symbol, alignment: 64 })
+    if has_shared {
+        section(mut b, Section { name: shared_name, kind: 8, flags: 3, at: sections, size: shared_bytes, info: 8, alignment: 4 })
+    }
+    segment(mut b, 6, 5, programs, 168, 168)
+    segment(mut b, 1, 5, bank, sections - bank, sections - bank)
+    segment(mut b, 1, 6, if has_shared { sections } else { 0 }, 0, shared_bytes)
+    b
+}

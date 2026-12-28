@@ -1,0 +1,32 @@
+namespace dispatch
+
+/// First byte and length of a mapped range.
+@derive(Copy, Eq)
+pub struct Span {
+    pub base: u64
+    pub bytes: u64
+}
+
+/// Addresses have 40 bits in the descriptor and in the launch method. That follows from the layout.
+const TOP: u64 = 0x10000000000
+
+/// Our rule, not the hardware's. Mesa puts its windows for local and shared memory at 0xff000000 and
+/// 0xfe000000, and the comment above that code warns of a different range (nve4_compute.c:111-120).
+/// Both lie below 4 GB, and a buffer inside a window is out of reach. So nothing may start below 4 GB.
+const FLOOR: u64 = 0x100000000
+
+priv fn check_span(s: Span, needed: u64, alignment: u64) fails { Refused } {
+    if s.base % alignment != 0 { fail .Misaligned }
+    if s.base < FLOOR || s.base >= TOP || s.bytes > TOP - s.base || s.bytes < needed { fail .OutOfRange }
+}
+
+/// Call only after `check_span` on each.
+priv fn check_apart(spans: [Span]) fails { Refused } {
+    for i in 0..spans.len() {
+        for j in 0..i {
+            let a = spans[i]
+            let b = spans[j]
+            if a.base < b.base + b.bytes && b.base < a.base + a.bytes { fail .Overlap }
+        }
+    }
+}

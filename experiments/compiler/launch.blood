@@ -1,0 +1,92 @@
+namespace gpuc
+
+// A kernel says what one lane does. Whether every lane stays inside the buffers and whether two
+// lanes meet at one element also depends on how many blocks there are.
+
+/// `blocks` in x with `lanes` each. `extents` has the number of elements behind every buffer
+/// argument, and 0 for a scalar.
+@derive(Eq)
+pub struct Launch { pub blocks: u64, pub lanes: u64, pub extents: Vec<u64> }
+
+/// What is known about a number that every lane computes.
+@derive(Copy)
+priv struct Number {
+    /// The lanes of one block hold the same number, and every block another one.
+    per_block: bool = false
+    /// No two lanes of one block hold the same number.
+    per_lane: bool = false
+    /// No two lanes of the launch hold the same number.
+    alone: bool = false
+    /// The node that made the number, seen through `AsSigned`.
+    root: u64
+}
+
+/// Refuse a launch in which some lane could pass the end of a buffer, or could touch an element
+/// that another lane stores. Nothing orders global accesses of different lanes here, so a buffer
+/// that is stored to needs one index for all its accesses, and no two lanes may share a value of it.
+/// That fails once a product wraps past 32 bits. What is not known counts as unsafe.
+/// Only the launcher can see the addresses. Different arguments have to be different memory, and
+/// each buffer has to start at a multiple of its element size, 16 bytes for F32x4.
+pub fn check_launch(k: Kernel, l: Launch) fails { Refused } {
+    if l.blocks == 0 || l.blocks > 0xffffffff || l.lanes > k.lanes || l.extents.len() != k.params.len() { fail Refused { why: .WrongSize } }
+    for i in 0..k.params.len() { if k.params[i] == .Scalar && l.extents[i] != 0 { fail Refused { why: .WrongSize } } }
+    // Fewer lanes than the kernel allows can still break its shuffles.
+    let here = Kernel { lanes: l.lanes, ..k.clone() }
+    let _ = check(here)?
+    let known: Vec<Number> = []
+    // The largest each number can be for the lanes that are left. None if it may have wrapped.
+    let most: Vec<Option<u64>> = []
+    // Every global access as buffer, root of the index, offset and whether it stores.
+    let seen: Vec<(u64, u64, u64, bool)> = []
+    for at in 0..here.nodes.len() {
+        let n = here.nodes[at]
+        let access: Option<(u64, u64, u64, bool)> = match n {
+            .Load { buffer, index } => .Some((buffer, index, 0, false)),
+            .LoadPlus { buffer, index, plus } => .Some((buffer, index, plus, false)),
+            .Store { buffer, index, .. } => .Some((buffer, index, 0, true)),
+            _ => .None,
+        }
+        if access is .Some((buffer, index, plus, stores)) {
+            let .Some(x) = most[index] else { fail Refused { why: .OutOfBounds(at) } }
+            if x + plus >= l.extents[buffer] { fail Refused { why: .OutOfBounds(at) } }
+            let root = known[index].root
+            seen.push((buffer, root, plus, stores))
+            // A store is checked against itself as well.
+            for (other, from, offset, stored) in seen {
+                let same_element = from == root && offset == plus && known[root].alone
+                if other == buffer && (stores || stored) && !same_element { fail Refused { why: .Race(at) } }
+            }
+        }
+        if n is .LeaveFrom { index: of, limit } {
+            // Nobody is left at limit 0, and then no number is wrong.
+            let last = if limit == 0 { 0 } else { limit - 1 }
+            most[of] = .Some(std.num.min(most[of] ?? last, last))
+        }
+        let top: Option<u64> = match n {
+            .BlockX => .Some(l.blocks - 1),
+            // Read as signed, a number from 2^31 up is negative.
+            .AsSigned(v) => if (most[v] ?? std.u64.MAX) < 0x80000000 { most[v] } else { .None },
+            _ => largest(here, most, n),
+        }
+        most.push(top)
+        known.push(match n {
+            .LaneX => Number { per_lane: true, alone: l.blocks == 1, root: at },
+            .BlockX => Number { per_block: true, alone: l.lanes == 1, root: at },
+            .AsSigned(v) => known[v],
+            // Both only give the numbers other owners.
+            .XorImm { of: v, .. } | .ShuffleXor1(v) => Number { root: at, ..known[v] },
+            // block × by + lane, with room for every lane below `by`.
+            .MulAdd { of, by, plus } => Number { alone: top.is_some() && known[of].per_block && known[plus].per_lane && (most[plus] ?? by) < by, root: at },
+            _ => Number { root: at },
+        })
+    }
+}
+
+/// `compile` for one launch, once `check_launch` has nothing against it. A listing counts only if it
+/// was made for this many lanes.
+pub fn compile_for(k: Kernel, l: Launch) -> Built fails { Refused } {
+    check_launch(k, l)?
+    let b = compile(Kernel { lanes: l.lanes, ..k.clone() })?
+    b.launch = .Some(l.clone())
+    b
+}

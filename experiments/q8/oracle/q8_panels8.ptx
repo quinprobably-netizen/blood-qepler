@@ -1,0 +1,66 @@
+// Handwritten reference for the eight-panel sum of 845 float4 vectors. Input to NVIDIA's ptxas only.
+// The Blood writer never reads this file. Launch: grid 4, block 256. Threads 845 to 1,023 exit unused.
+.version 7.4
+.target sm_37
+.address_size 64
+
+.visible .entry q8_panels8(
+    .param .u64 .ptr .global .align 16 q8_panels8_part,
+    .param .u64 .ptr .global .align 16 q8_panels8_out
+)
+.reqntid 256, 1, 1
+{
+    .reg .pred %rest;
+    .reg .b32 %r<4>;
+    .reg .b64 %a<6>;
+    .reg .f32 %p0_<4>, %p1_<4>, %p2_<4>, %p3_<4>, %p4_<4>, %p5_<4>, %p6_<4>, %p7_<4>, %s<4>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r1, 256, %r2;
+    setp.ge.u32 %rest, %r3, 845;
+    @%rest ret;
+    ld.param.u64 %a1, [q8_panels8_part];
+    ld.param.u64 %a2, [q8_panels8_out];
+    mul.wide.u32 %a3, %r3, 16;
+    add.u64 %a4, %a1, %a3;
+    add.u64 %a5, %a2, %a3;
+    ld.global.v4.f32 {%p0_0, %p0_1, %p0_2, %p0_3}, [%a4+0];
+    ld.global.v4.f32 {%p1_0, %p1_1, %p1_2, %p1_3}, [%a4+13520];
+    ld.global.v4.f32 {%p2_0, %p2_1, %p2_2, %p2_3}, [%a4+27040];
+    ld.global.v4.f32 {%p3_0, %p3_1, %p3_2, %p3_3}, [%a4+40560];
+    ld.global.v4.f32 {%p4_0, %p4_1, %p4_2, %p4_3}, [%a4+54080];
+    ld.global.v4.f32 {%p5_0, %p5_1, %p5_2, %p5_3}, [%a4+67600];
+    ld.global.v4.f32 {%p6_0, %p6_1, %p6_2, %p6_3}, [%a4+81120];
+    ld.global.v4.f32 {%p7_0, %p7_1, %p7_2, %p7_3}, [%a4+94640];
+    add.rn.f32 %s0, %p0_0, %p1_0;
+    add.rn.f32 %s1, %p0_1, %p1_1;
+    add.rn.f32 %s2, %p0_2, %p1_2;
+    add.rn.f32 %s3, %p0_3, %p1_3;
+    add.rn.f32 %s0, %s0, %p2_0;
+    add.rn.f32 %s1, %s1, %p2_1;
+    add.rn.f32 %s2, %s2, %p2_2;
+    add.rn.f32 %s3, %s3, %p2_3;
+    add.rn.f32 %s0, %s0, %p3_0;
+    add.rn.f32 %s1, %s1, %p3_1;
+    add.rn.f32 %s2, %s2, %p3_2;
+    add.rn.f32 %s3, %s3, %p3_3;
+    add.rn.f32 %s0, %s0, %p4_0;
+    add.rn.f32 %s1, %s1, %p4_1;
+    add.rn.f32 %s2, %s2, %p4_2;
+    add.rn.f32 %s3, %s3, %p4_3;
+    add.rn.f32 %s0, %s0, %p5_0;
+    add.rn.f32 %s1, %s1, %p5_1;
+    add.rn.f32 %s2, %s2, %p5_2;
+    add.rn.f32 %s3, %s3, %p5_3;
+    add.rn.f32 %s0, %s0, %p6_0;
+    add.rn.f32 %s1, %s1, %p6_1;
+    add.rn.f32 %s2, %s2, %p6_2;
+    add.rn.f32 %s3, %s3, %p6_3;
+    add.rn.f32 %s0, %s0, %p7_0;
+    add.rn.f32 %s1, %s1, %p7_1;
+    add.rn.f32 %s2, %s2, %p7_2;
+    add.rn.f32 %s3, %s3, %p7_3;
+    st.global.v4.f32 [%a5], {%s0, %s1, %s2, %s3};
+    ret;
+}

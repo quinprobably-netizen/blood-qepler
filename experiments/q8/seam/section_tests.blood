@@ -1,0 +1,101 @@
+namespace q8
+
+/// Every slice with an image, both halves of each cut, and the two whole reductions.
+priv fn every_slice() -> Vec<Slice> fails { Unsupported } {
+    let all: Vec<Slice> = [Slice { count: 2, from: 0, fours: shape(2)?.fours }, Slice { count: 8, from: 0, fours: shape(8)?.fours }]
+    for (count, first) in CUTS { for s in cut(count, first)? { all.push(s) } }
+    all
+}
+
+/// The code section that this package writes for a slice, as words.
+priv fn section_of(s: Slice) -> Vec<u64> fails { Unsupported } {
+    let bytes = slice_assemble(lower(slice_shape(s)?)?.view_of(), s)?.bytes
+    let out: Vec<u64> = []
+    for i in 0..bytes.len() / 8 {
+        let w: u64 = 0
+        for at in 0u64..8 { w = w | (bytes.view_of()[8 * i + at].to_u64() << (8 * at)) }
+        out.push(w)
+    }
+    out
+}
+
+priv fn taken(s: Slice, section: Vec<u64>) -> bool {
+    let _ = image_of_section(s, section.view_of()) catch { Unsupported { .. } => return false }
+    true
+}
+
+test "seam reads back every word" {
+    for s in every_slice()? {
+        assert shape_of(s)? == slice_shape(s)?
+        for i in lower(slice_shape(s)?)? {
+            assert unpack(pack(i)?) == .Some(i)
+            // One bit off is another instruction or none, and never this one again.
+            for bit in 0u64..64 {
+                let w = pack(i)? ^ (1u64 << bit)
+                if unpack(w) is .Some(x) { assert pack(x)? == w }
+            }
+            // Every register in every place, as far as the form has one.
+            for n in 0u32..256 { for place in 0..4 {
+                let x = i
+                if place == 0 && x.d is .Reg(_) { x.d = .Reg(n) }
+                if place == 1 && x.a is .Reg(_) { x.a = .Reg(n) }
+                if place == 2 && x.b is .Reg(_) { x.b = .Reg(n) }
+                if place == 3 && x.c is .Reg(_) { x.c = .Reg(n) }
+                assert unpack(pack(x)?) == .Some(x)
+            } }
+        }
+    }
+    // The control word, the branch after EXIT, NOP, EXIT with another predicate, and an addition with a bit this package never sets.
+    for w in [0u64, std.u64.MAX, 0x08a0b0a0a08c10c0, 0x12007ffffc1c003c, 0x85800000001c3c02, 0x180000000004003c, 0xe2c00000001c0002 | (1 << 51)] { assert unpack(w) == .None }
+}
+
+test "seam makes the same images" {
+    for s in every_slice()? { assert image_of_section(s, section_of(s)?.view_of())?.view_of() == slice_image(s)?.view_of() }
+}
+
+test "seam refuses every damaged bit" {
+    for s in [Slice { count: 2, from: 0, fours: 6656 }, Slice { count: 2, from: 3405, fours: 3251 }, Slice { count: 8, from: 512, fours: 333 }] {
+        let good = section_of(s)?
+        for i in 0..good.len() { for bit in 0u64..64 {
+            let bad = good.clone()
+            bad[i] = bad[i] ^ (1u64 << bit)
+            assert !taken(s, bad)
+        } }
+    }
+}
+
+test "seam refuses other lengths and slices" {
+    let all = every_slice()?
+    for s in all {
+        let good = section_of(s)?
+        for n in 0..good.len() { assert !taken(s, good.slice(0, n)) }
+        let long = good.clone()
+        for _ in 0..8 {
+            long.push(0x85800000001c3c02)
+            assert !taken(s, long)
+        }
+        // Another slice's code, unless it has the same shape.
+        for other in all { assert taken(other, good) == (slice_shape(other)? == slice_shape(s)?) }
+    }
+    let good = section_of(all[1])?
+    for (count, from, fours) in [(0u32, 0u32, 845u32), (8, 0, 0), (8, 1, 845), (8, 0, 844), (3, 0, 845), (8, 0xffffffff, 845), (0xffffffff, 0, 845), (8, 0, 0xffffffff)] {
+        let s = Slice { count, from, fours }
+        assert !taken(s, good) && !taken(s, []) && (try { shape_of(s)?.fours }) is .Err(_)
+    }
+}
+
+test "seam refuses right sums that were never listed" {
+    // Two loads exchanged. The sums stay right, so only the listing says no.
+    let s = Slice { count: 8, from: 0, fours: 845 }
+    let at = slice_shape(s)?
+    let g = lower(at)?
+    let first = g.find_index({ i => i.op == .Load4 }) ?? 0
+    let kept = g[first]
+    g[first] = g[first + 1]
+    g[first + 1] = kept
+    assert prove(g.view_of(), at)? == 37
+    let moved = section_of(s)?
+    moved[first + first / 7 + 1] = pack(g[first])?
+    moved[first + 1 + (first + 1) / 7 + 1] = pack(g[first + 1])?
+    assert moved != section_of(s)? && !taken(s, moved)
+}

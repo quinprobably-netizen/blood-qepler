@@ -1,0 +1,70 @@
+namespace dispatch
+
+priv fn words_refusal(address: u64) -> Option<Refused> {
+    let _ = try { launch_words(address)? } catch { e => return .Some(e) }
+    .None
+}
+
+priv fn reading(bytes: [u8]) -> Result<u64, Refused> { try read_words(bytes) }
+
+priv fn flat(words: [u32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for w in words { b.push_u32_le(w) }
+    b
+}
+
+test "method headers" {
+    assert header(1, 0x2b4, 1)? == 0x200120ad
+    assert header(7, 0x7ffc, 2047)? == 0x27ffffff
+    for (subchannel, method, count) in [
+        (8u64, 0x2b4u64, 1u64), (1, 0x8000, 1), (1, 0x2b4, 0), (1, 0x2b4, 2048), (std.u64.MAX, 0x2b4, 1), (1, std.u64.MAX - 3, 1), (1, 0x2b4, std.u64.MAX),
+    ] { assert (try header(subchannel, method, count)) == .Err(.TooWide) }
+    for method in [0x2b5u64, 0x2b6, 0x2b7] { assert (try header(1, method, 1)) == .Err(.Misaligned) }
+}
+
+test "launch words" {
+    for at in [0x100000000u64, 0xffffffff00] { assert words_refusal(at) == .None }
+    // Below 4 GiB, among them both ends of the range Mesa warns of and its two windows.
+    for at in [0u64, 0x100, 0x1000000, 0x2ffff00, 0x3000000, 0xfe000000, 0xff000000, 0xffffff00, 0x10000000000] {
+        assert words_refusal(at) == .Some(.OutOfRange)
+    }
+    for low in [1u64, 0x10, 0x80, 0xff] { assert words_refusal(0x5000000000 + low) == .Some(.Misaligned) }
+    assert words_refusal(std.u64.MAX) == .Some(.Misaligned)
+    assert words_refusal(std.u64.MAX - 255) == .Some(.OutOfRange)
+}
+
+test "launch words read back" {
+    let address: u64 = 0x56789abc00
+    let good = flat(launch_words(address)?.view_of())
+    assert good.len() == 24
+    assert reading(good.view_of()) == .Ok(address)
+    for n in 0..24 { assert reading(good.view_of()[0..n]) == .Err(.WrongLength) }
+    let long = good.clone()
+    long.push_byte(0)
+    assert reading(long.view_of()) == .Err(.WrongLength)
+    // Only the 32 address bits may change, and each change here reads as another address.
+    for bit in 0..192 {
+        let b = good.clone().into_vec()
+        b[bit / 8] ^= 1 << (bit % 8).to_u8()
+        let want: Result<u64, Refused> = if bit >= 32 && bit < 64 { .Ok(address ^ 1 << (bit - 24)) } else { .Err(.Differs(bit)) }
+        assert reading(b.view_of()) == want
+    }
+}
+
+test "launch words order" {
+    // The five fixed words come first, then the address. Both ways round `launch_words` takes the same ones.
+    for (address, want) in [
+        (0u64, Result<u64, Refused>.Err(.OutOfRange)), (0x1000000, .Err(.OutOfRange)), (0xffffff00, .Err(.OutOfRange)), (0x100000000, .Ok(0x100000000)),
+        (0xffffffff00, .Ok(0xffffffff00)),
+    ] {
+        let made = flat(commands(address)?.view_of())
+        assert reading(made.view_of()) == want
+        assert (try launch_words(address)).is_ok() == want.is_ok()
+        for bit in [0u64, 31, 64, 96, 160, 191] {
+            let b = made.clone().into_vec()
+            b[bit / 8] ^= 1 << (bit % 8).to_u8()
+            assert reading(b.view_of()) == .Err(.Differs(bit))
+            assert reading(b.view_of()[0..23]) == .Err(.WrongLength)
+        }
+    }
+}

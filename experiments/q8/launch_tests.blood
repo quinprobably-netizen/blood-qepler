@@ -1,0 +1,61 @@
+namespace q8
+
+priv fn why(device: Device, size: [u64; 3], part: Span, out: Span) -> str {
+    let _ = plan(device, size[0], size[1], size[2], part, out) catch { InvalidLaunch { why } => return why }
+    "accepted"
+}
+
+test "panel launch" {
+    let d = Device { session: 7, major: 3, minor: 7, block_limit: 1024, grid_limit: 65535 }
+    let two: [u64; 3] = [2048, 13, 2048]
+    let eight: [u64; 3] = [260, 13, 8192]
+    let part = Span { base: 0x700000000, bytes: 212992, session: 7 }
+    let out = Span { base: 0x900000000, bytes: 106496, session: 7 }
+
+    let a = plan(d, 2048, 13, 2048, part, out)?
+    assert a.symbol == "q8_panels2" && a.session == 7 && a.tail == 256
+    assert a.grid[0] == 26 && a.grid[1] == 1 && a.grid[2] == 1
+    assert a.block[0] == 256 && a.block[1] == 1 && a.block[2] == 1
+    assert a.args[0] == 0x700000000 && a.args[1] == 0x900000000
+    assert a.offsets[0] == 0 && a.offsets[1] == 8
+    let b = plan(d, 260, 13, 8192, Span { bytes: 108160, ..part }, Span { bytes: 13520, ..out })?
+    assert b.symbol == "q8_panels8" && b.grid[0] == 4 && b.block[0] == 256 && b.tail == 77
+
+    // One vector short of either extent.
+    assert why(d, two, Span { bytes: 212976, ..part }, out) == "buffer is too small"
+    assert why(d, two, part, Span { bytes: 106480, ..out }) == "buffer is too small"
+    assert why(d, eight, Span { bytes: 108144, ..part }, out) == "buffer is too small"
+    assert why(d, eight, part, Span { bytes: 13504, ..out }) == "buffer is too small"
+
+    for off in 1..16 {
+        assert why(d, two, Span { base: part.base + off, ..part }, out) == "buffer is null or not aligned to 16 bytes"
+        assert why(d, eight, part, Span { base: out.base + off, ..out }) == "buffer is null or not aligned to 16 bytes"
+    }
+    assert why(d, two, Span { base: 0, ..part }, out) == "buffer is null or not aligned to 16 bytes"
+    assert why(d, two, Span { base: 0xfffffffffffffff0, ..part }, out) == "buffer runs past the address space"
+    assert why(d, two, part, Span { bytes: std.u64.MAX, ..out }) == "buffer runs past the address space"
+    assert why(d, two, Span { session: 8, ..part }, out) == "buffer of another session"
+    assert why(d, two, part, Span { session: 0, ..out }) == "buffer of another session"
+
+    // Touching is fine. Sharing one vector is not, from either side.
+    assert why(d, two, part, Span { base: part.base + part.bytes, ..out }) == "accepted"
+    assert why(d, two, part, Span { base: part.base + part.bytes - 16, ..out }) == "buffers overlap"
+    assert why(d, two, part, Span { base: part.base - out.bytes, ..out }) == "accepted"
+    assert why(d, two, part, Span { base: part.base - out.bytes + 16, ..out }) == "buffers overlap"
+    assert why(d, two, part, Span { base: part.base, ..out }) == "buffers overlap"
+
+    // Shapes that a general kernel would run in panels, but that have no image here.
+    let shapes: Vec<[u64; 3]> = [
+        [2048, 14, 2048], [2048, 12, 2048], [4096, 13, 2048], [6144, 13, 2048], [260, 13, 2048], [260, 40, 8192],
+        [2048, 13, 8192], [260, 14, 8192], [13, 2048, 2048], [1024, 26, 2048], [0, 13, 2048], [0, 0, 0],
+        [std.u64.MAX, 13, 2048],
+    ]
+    for size in shapes { assert why(d, size, part, out) == "no image for this shape" }
+
+    assert why(Device { session: 0, ..d }, two, part, out) == "expected an active sm_37 session"
+    assert why(Device { minor: 5, ..d }, two, part, out) == "expected an active sm_37 session"
+    assert why(Device { major: 5, ..d }, two, part, out) == "expected an active sm_37 session"
+    assert why(Device { block_limit: 255, ..d }, two, part, out) == "device limits are too small"
+    assert why(Device { grid_limit: 25, ..d }, two, part, out) == "device limits are too small"
+    assert why(Device { grid_limit: 26, block_limit: 256, ..d }, two, part, out) == "accepted"
+}

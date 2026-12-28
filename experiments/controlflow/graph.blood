@@ -1,0 +1,463 @@
+namespace flow
+
+// What is known at every place of a program with branches, by following both edges of each one.
+// Each analysis goes through all paths, taken together where they meet. None looks at control words.
+
+/// Names of the things an instruction can read or write: registers below 255, then predicates, then
+/// the carry flag.
+const FLAGS_AT: u64 = 256
+const CARRY_AT: u64 = 263
+const NAMES: u64 = 264
+
+@derive(Copy, Eq)
+pub enum Kind { Plain, GlobalLoad, TexLoad, GlobalStore, SharedLoad, SharedStore, Wait, Barrier, Cross, Leave, Join }
+
+pub fn kind(op: Op) -> Kind {
+    match op {
+        .Load32 | .Load128 | .LoadS8 | .LoadU8 | .LoadU16 => .GlobalLoad,
+        .Tex32 | .Tex32Then | .Tex64 | .Tex64Then | .Tex128 | .Tex128Then | .TexS8 => .TexLoad,
+        .Store32 | .Store128 => .GlobalStore,
+        .SharedLoad32 | .SharedLoad64 => .SharedLoad,
+        .SharedStore32 | .SharedStore64 => .SharedStore,
+        .WaitTex => .Wait,
+        .Barrier => .Barrier,
+        .ShuffleIndex | .ShuffleDown | .ShuffleXor => .Cross,
+        .Branch | .Exit => .Leave,
+        .SetJoin | .JoinHere => .Join,
+        _ => .Plain,
+    }
+}
+
+pub struct Touch { pub reads: Vec<u64>, pub writes: Vec<u64> }
+
+/// Names read and written, the guard and the carry included.
+pub fn touches(i: Inst) -> Touch {
+    let t = Touch { reads: [], writes: [] }
+    let f = form(i.op)
+    if f.takes_carry { t.reads.push(CARRY_AT) }
+    if i.when.index != TRUE_FLAG { t.reads.push(FLAGS_AT + i.when.index) }
+    let next: u64 = 0
+    for p in f.parts {
+        if p is .Always | .Shown(_) { continue }
+        let a = i.args[next]
+        next += 1
+        match (p, a) {
+            (.Write(n), .Reg(r)) => if r != ZERO_REG { for x in r..r + n { t.writes.push(x) } },
+            (.WriteCarry, .Reg(r)) => {
+                if r != ZERO_REG { t.writes.push(r) }
+                t.writes.push(CARRY_AT)
+            }
+            (.Data(n), .Reg(r)) => if r != ZERO_REG { for x in r..r + n { t.reads.push(x) } },
+            (.Read(_), .Reg(r)) => if r != ZERO_REG { t.reads.push(r) },
+            (.Wide(_), .At { reg, .. }) | (.Pair, .At { reg, .. }) => {
+                t.reads.push(reg)
+                t.reads.push(reg + 1)
+            }
+            (.Near(_), .At { reg, .. }) => if reg != ZERO_REG { t.reads.push(reg) },
+            (.WriteFlag, .Flag(x)) => t.writes.push(FLAGS_AT + x.index),
+            (.ReadFlag(_), .Flag(x)) => if x.index != TRUE_FLAG { t.reads.push(FLAGS_AT + x.index) },
+            _ => {}
+        }
+    }
+    t
+}
+
+// 1. Reaching definitions.
+
+/// Stands for "nothing wrote it on some path".
+pub const NOBODY: u64 = std.u64.MAX
+
+/// For every instruction, which instructions may have written each name it reads, in order.
+pub struct Origins { pub reads: Vec<Vec<u64>>, pub writers: Vec<Vec<Vec<u64>>> }
+
+priv fn add_sorted(mut xs: Vec<u64>, x: u64) -> bool {
+    if xs.contains(x) { return false }
+    xs.push(x)
+    xs.sort()
+    true
+}
+
+/// After a guarded write both the new and the old value are possible.
+priv fn write_origin(mut state: Vec<Vec<u64>>, name: u64, at: u64, sure: bool) {
+    if sure { state[name] = [at] } else { let _ = add_sorted(mut state[name], at) }
+}
+
+pub fn origins(p: Program) -> Origins {
+    let first = starts(p)
+    let entry: Vec<Vec<Vec<u64>>> = [Vec.filled(NAMES, []) for _ in p.blocks]
+    entry[0] = Vec.filled(NAMES, [NOBODY])
+    let again = true
+    while again {
+        again = false
+        for b in 0..p.blocks.len() {
+            let state = entry[b].clone()
+            let at = first[b]
+            for i in p.blocks[b].insts {
+                for w in touches(i).writes { write_origin(mut state, w, at, i.when == ALWAYS) }
+                at += 1
+            }
+            for to in successors(p, b) { for n in 0..NAMES { for x in state[n] { if add_sorted(mut entry[to][n], x) { again = true } } } }
+        }
+    }
+    let out = Origins { reads: [], writers: [] }
+    for b in 0..p.blocks.len() {
+        let state = entry[b].clone()
+        for i in p.blocks[b].insts {
+            let t = touches(i)
+            out.writers.push([state[r].clone() for r in t.reads])
+            let at = out.reads.len()
+            for w in t.writes { write_origin(mut state, w, at, i.when == ALWAYS) }
+            out.reads.push(t.reads.clone())
+        }
+    }
+    out
+}
+
+// 2 and 3 know three answers about a name: no, yes, or only for the lanes that a predicate picks.
+const NO: u64 = 0
+const YES: u64 = 1
+
+priv fn under(f: Flag) -> u64 { if f == ALWAYS { YES } else { 2 + 2 * f.index + if f.not { 1u64 } else { 0u64 } } }
+priv fn hangs_on(state: u64, name: u64) -> bool { state >= 2 && name == FLAGS_AT + (state - 2) / 2 }
+
+/// Every name must have been written on every path that reaches a read of it. A guarded read may rely
+/// on a write with the same guard, as long as the predicate has not changed since.
+pub fn check_written(p: Program) fails { Refused } {
+    let first = starts(p)
+    let entry: Vec<Option<Vec<u64>>> = Vec.filled(p.blocks.len(), .None)
+    entry[0] = .Some(Vec.filled(NAMES, NO))
+    let again = true
+    let last = false
+    while again || !last {
+        last = !again
+        again = false
+        for b in 0..p.blocks.len() {
+            let .Some(state) = entry[b].clone() else { continue }
+            let at = first[b]
+            for i in p.blocks[b].insts {
+                let t = touches(i)
+                if last { for r in t.reads { if state[r] != YES && (state[r] == NO || state[r] != under(i.when)) { fail Refused { why: .Undefined { at, name: r } } } } }
+                for w in t.writes {
+                    if w >= FLAGS_AT { for n in 0..NAMES { if hangs_on(state[n], w) { state[n] = NO } } }
+                    if i.when == ALWAYS { state[w] = YES } else if state[w] != YES { state[w] = under(i.when) }
+                }
+                at += 1
+            }
+            for to in successors(p, b) {
+                let .Some(old) = entry[to].clone() else {
+                    entry[to] = .Some(state.clone())
+                    again = true
+                    continue
+                }
+                for n in 0..NAMES {
+                    let both = if old[n] == state[n] { old[n] } else if old[n] == YES { state[n] } else if state[n] == YES { old[n] } else { NO }
+                    if both != old[n] {
+                        old[n] = both
+                        again = true
+                    }
+                }
+                entry[to] = .Some(old)
+            }
+        }
+        if again { last = false }
+    }
+}
+
+/// The names each block still needs from before it. On a conditional branch, the entry of the target
+/// and the entry of the next block are what is live on the two edges.
+pub struct Living {
+    entry: Vec<Vec<u64>>
+    /// The most registers, and the most predicates, that are live at one place.
+    pub most: u64
+    pub most_flags: u64
+}
+
+priv fn step_back(mut state: Vec<u64>, i: Inst) {
+    let t = touches(i)
+    for w in t.writes {
+        if i.when == ALWAYS || state[w] == under(i.when) { state[w] = NO }
+        if w >= FLAGS_AT { for n in 0..NAMES { if hangs_on(state[n], w) { state[n] = YES } } }
+    }
+    for r in t.reads {
+        // The guard itself is read by every lane.
+        let need = if r == FLAGS_AT + i.when.index { YES } else { under(i.when) }
+        if state[r] == NO { state[r] = need } else if state[r] != need { state[r] = YES }
+    }
+}
+
+priv fn note_most(mut l: Living, state: Vec<u64>) {
+    let regs: u64 = 0
+    let flags: u64 = 0
+    for r in 0..ZERO_REG { if state[r] != NO { regs += 1 } }
+    for f in FLAGS_AT..CARRY_AT { if state[f] != NO { flags += 1 } }
+    l.most = std.num.max(l.most, regs)
+    l.most_flags = std.num.max(l.most_flags, flags)
+}
+
+pub fn living(p: Program) -> Living {
+    let out = Living { entry: [Vec.filled(NAMES, NO) for _ in p.blocks], most: 0, most_flags: 0 }
+    let again = true
+    while again {
+        again = false
+        for back in 0..p.blocks.len() {
+            let b = p.blocks.len() - 1 - back
+            let state = Vec.filled(NAMES, NO)
+            for to in successors(p, b) { for n in 0..NAMES {
+                let x = out.entry[to][n]
+                if state[n] == NO { state[n] = x } else if x != NO && x != state[n] { state[n] = YES }
+            } }
+            note_most(mut out, state)
+            for k in 0..p.blocks[b].insts.len() {
+                step_back(mut state, p.blocks[b].insts[p.blocks[b].insts.len() - 1 - k])
+                note_most(mut out, state)
+            }
+            if state != out.entry[b] {
+                out.entry[b] = state
+                again = true
+            }
+        }
+    }
+    out
+}
+
+pub fn Living.at(l: Living, block: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in 0..NAMES { if l.entry[block][n] != NO { out.push(n) } }
+    out
+}
+
+/// One more than the highest register named.
+pub fn registers(p: Program) -> u64 {
+    let out: u64 = 0
+    for b in p.blocks { for i in b.insts {
+        let t = touches(i)
+        for n in t.reads { if n < ZERO_REG { out = std.num.max(out, n + 1) } }
+        for n in t.writes { if n < ZERO_REG { out = std.num.max(out, n + 1) } }
+    } }
+    out
+}
+
+// 4. Loads through the texture path.
+
+/// For every register of an open load the number of loads that are sure to have come after it, the fewest
+/// over all paths, or DONE. `open` is how many can be open in all.
+priv struct Queue { after: Vec<u64>, open: u64 }
+
+const DONE: u64 = std.u64.MAX
+
+/// TEXDEPBAR n waits until at most n of these loads are open, and they end in their order. So a load is done
+/// if n others are sure to have come after it. No register of an open load may be read or written. A wait
+/// with a guard counts for nothing: no listing has one. All 1,440 loads in the listings that end in .T have
+/// another one right behind them, so that is a rule here.
+/// A load under @!PT never runs, so it is neither one that came after nor one that stands behind .T.
+/// One under a predicate that is false for all lanes whatever happens looks like any other here, and `check_never`
+/// refuses it.
+/// What a load under a predicate is to the lanes where that is false, no listing says outright. With
+/// `guarded_count` it is taken for one like any other. NVIDIA's compiler relies on that. Without it, only loads that
+/// surely run are counted.
+pub fn check_waits(p: Program, guarded_count: bool) fails { Refused } {
+    let first = starts(p)
+    let entry: Vec<Option<Queue>> = Vec.filled(p.blocks.len(), .None)
+    entry[0] = .Some(Queue { after: Vec.filled(NAMES, DONE), open: 0 })
+    let again = true
+    while again {
+        again = false
+        for b in 0..p.blocks.len() {
+            let .Some(q) = entry[b].clone() else { continue }
+            let at = first[b]
+            for i in p.blocks[b].insts {
+                let t = touches(i)
+                if i.op == .Tex32Then || i.op == .Tex64Then || i.op == .Tex128Then {
+                    let next = at - first[b] + 1
+                    if next == p.blocks[b].insts.len() || !is_partner(p.blocks[b].insts[next], i.when, guarded_count) { fail Refused { why: .Unmodelled(at) } }
+                }
+                for r in t.reads { if q.after[r] != DONE { fail Refused { why: .Outstanding { at, name: r } } } }
+                for r in t.writes { if q.after[r] != DONE { fail Refused { why: .Outstanding { at, name: r } } } }
+                if kind(i.op) == .TexLoad && i.when != NEVER {
+                    if guarded_count || i.when == ALWAYS { for r in 0..NAMES { if q.after[r] != DONE { q.after[r] += 1 } } }
+                    for r in t.writes { q.after[r] = 0 }
+                    q.open += 1
+                }
+                if i.op == .WaitTex && i.when == ALWAYS && i.args[0] is .Imm(n) {
+                    for r in 0..NAMES { if q.after[r] != DONE && q.after[r] >= n { q.after[r] = DONE } }
+                    q.open = std.num.min(q.open, n)
+                }
+                // The count in TEXDEPBAR ends at 63, so an older load can only be waited for with 63.
+                if q.open > 64 { fail Refused { why: .Unmodelled(at) } }
+                at += 1
+            }
+            for to in successors(p, b) {
+                let joined = if entry[to] is .Some(old) { Queue { after: [std.num.min(old.after[r], q.after[r]) for r in 0..NAMES], open: std.num.max(old.open, q.open) } } else { q.clone() }
+                if entry[to] is .Some(old) && old.after == joined.after && old.open == joined.open { continue }
+                entry[to] = .Some(joined)
+                again = true
+            }
+        }
+    }
+}
+
+/// Whether this is a texture load that runs whenever the one under this guard does.
+priv fn is_partner(i: Inst, when: Flag, guarded_count: bool) -> bool { kind(i.op) == .TexLoad && i.when != NEVER && (guarded_count || i.when == ALWAYS || i.when == when) }
+
+// 5. Lanes that go different ways, and warps that do.
+
+/// Who holds the same value. A shuffle needs its warp together, and a barrier needs the whole block, so
+/// these are two questions. The number of the warp is the same for a warp and not for a block.
+@derive(Copy, Eq)
+priv enum Spread {
+    /// All lanes of the block, each time they come to the same place.
+    Block
+    /// All 32 lanes of the warp.
+    Warp
+    /// Consecutive lane numbers in the warp, the first a multiple of 32.
+    Counting
+    Differs
+}
+
+/// Per branch or EXIT, whether all lanes of a warp decide alike. Per block, whether some lanes of a warp may
+/// be elsewhere, and whether some warps of the block may be on another way. Lanes that have parted are never
+/// taken to be together again. Warps need not come to a place at the same time, only the same barriers in
+/// the same order. So they are together again where all ways from their branch meet.
+pub struct Parting {
+    pub alike: Vec<bool>
+    pub apart: Vec<bool>
+    pub block_apart: Vec<bool>
+    /// Something here was the same for a warp because it comes from threadIdx.x / 32.
+    pub by_warp_number: bool
+}
+
+priv fn join_spread(a: Spread, b: Spread) -> Spread { if a == b { a } else if (a == .Block || a == .Warp) && (b == .Block || b == .Warp) { .Warp } else { .Differs } }
+
+/// `stays` says that nobody writes to the global memory that this instruction loads from. Everything else in
+/// memory can change between two lanes that read it.
+priv fn spread_of(i: Inst, state: Vec<Spread>, stays: bool) -> Spread {
+    let all: Spread = .Block
+    for r in touches(i).reads { all = join_spread(all, if state[r] == .Counting { .Differs } else { state[r] }) }
+    match kind(i.op) {
+        .GlobalLoad | .TexLoad => return if stays { all } else { .Differs },
+        .SharedLoad | .Cross => return .Differs,
+        _ => {}
+    }
+    match i.op {
+        .ReadSpecial => if i.args[1] == .Imm(0x21) { .Counting } else if i.args[1] == .Imm(0x25) || i.args[1] == .Imm(0x26) { .Block } else { .Differs },
+        .MovReg => if i.args[1] is .Reg(r) && r != ZERO_REG && i.when == ALWAYS { state[r] } else { all },
+        // Lane numbers without their low five bits are the number of the warp.
+        .UShiftRight if is_warp_number(i, state) => .Warp,
+        _ => all,
+    }
+}
+
+priv fn is_warp_number(i: Inst, state: Vec<Spread>) -> bool { i.op == .UShiftRight && i.when == ALWAYS && i.args[1] is .Reg(r) && r != ZERO_REG && state[r] == .Counting && i.args[2] is .Imm(n) && n >= 5 }
+
+/// Every block that some way from the first one leads to. The analyses here have seen these and no others.
+pub fn reached(p: Program) -> Vec<bool> { behind(p, [0], .None) }
+
+/// The blocks that ways from these lead to without going through `until`.
+priv fn behind(p: Program, from: Vec<u64>, until: Option<u64>) -> Vec<bool> {
+    let out = Vec.filled(p.blocks.len(), false)
+    let open = from.clone()
+    while !open.is_empty() {
+        let b = open[open.len() - 1]
+        open = open.slice(0, open.len() - 1)
+        if out[b] || until == .Some(b) { continue }
+        out[b] = true
+        for to in successors(p, b) { open.push(to) }
+    }
+    out
+}
+
+/// For every block, where warps can be that went different ways at its end: up to the block where all
+/// ways meet, or everywhere behind it if there is a loop on the way. Nothing here knows how many turns a loop takes, so
+/// a warp in it may never get there.
+priv fn ways_apart(p: Program) -> Vec<Vec<bool>> {
+    let n = p.blocks.len()
+    let ways: Vec<Vec<u64>> = []
+    for b in 0..n {
+        let out = successors(p, b)
+        let last = p.blocks[b].insts[p.blocks[b].insts.len() - 1].clone()
+        if last.op == .Exit && last.when != NEVER { out.push(n) }
+        ways.push(out)
+    }
+    let meet = nearest_common(ways)
+    let out: Vec<Vec<bool>> = []
+    for b in 0..n {
+        let part = behind(p, successors(p, b), meet[b])
+        if meet[b].is_some() {
+            for x in 0..n { if part[x] && behind(p, successors(p, x), meet[b])[x] {
+                part = behind(p, successors(p, b), .None)
+                break
+            } }
+        }
+        out.push(part)
+    }
+    out
+}
+
+/// A shuffle needs all lanes of the warp, and a barrier all lanes of the block. This refuses a shuffle
+/// where lanes of a warp may have parted or its guard can differ between them, and a barrier also where
+/// warps may have parted or its guard can differ between those. SSY and .S bring lanes back together on the
+/// card. That is not modelled, so a program with either is refused. `unwritten` has the numbers of the
+/// global loads from memory that nobody writes to.
+pub fn parting(p: Program, unwritten: Vec<u64>) -> Parting fails { Refused } {
+    let first = starts(p)
+    let entry: Vec<Option<Vec<Spread>>> = Vec.filled(p.blocks.len(), .None)
+    entry[0] = .Some(Vec.filled(NAMES, .Block))
+    let out = Parting { alike: Vec.filled(p.blocks.len(), true), apart: Vec.filled(p.blocks.len(), false), block_apart: Vec.filled(p.blocks.len(), false), by_warp_number: false }
+    let after_split = ways_apart(p)
+    let again = true
+    while again {
+        again = false
+        for b in 0..p.blocks.len() {
+            let .Some(state) = entry[b].clone() else { continue }
+            let at = first[b]
+            let way: Spread = .Block
+            for i in p.blocks[b].insts {
+                let k = kind(i.op)
+                if k == .Join { fail Refused { why: .Unmodelled(at) } }
+                let on: Spread = if i.when.index == TRUE_FLAG { .Block } else { state[FLAGS_AT + i.when.index] }
+                let picks = on != .Block && on != .Warp
+                if (k == .Barrier || k == .Cross) && (picks || out.apart[b]) { fail Refused { why: .Apart(at) } }
+                if k == .Barrier && (on != .Block || out.block_apart[b]) { fail Refused { why: .BlockApart(at) } }
+                if k == .Leave { way = on }
+                if is_warp_number(i, state) { out.by_warp_number = true }
+                let s = spread_of(i, state, unwritten.contains(at))
+                if out.apart[b] { s = .Differs }
+                // What only some warps come by to write is not the same for the others.
+                if out.block_apart[b] && s == .Block { s = .Warp }
+                for w in touches(i).writes { state[w] = if i.when == ALWAYS { s } else if picks { .Differs } else { join_spread(join_spread(state[w], s), on) } }
+                at += 1
+            }
+            let alike = way == .Block || way == .Warp
+            if !alike && out.alike[b] {
+                out.alike[b] = false
+                again = true
+            }
+            if way != .Block { for x in 0..p.blocks.len() { if after_split[b][x] && !out.block_apart[x] {
+                out.block_apart[x] = true
+                again = true
+            } } }
+            for to in successors(p, b) {
+                if (out.apart[b] || !alike) && !out.apart[to] {
+                    out.apart[to] = true
+                    again = true
+                }
+                let joined = if entry[to] is .Some(old) { [join_spread(old[n], state[n]) for n in 0..NAMES] } else { state.clone() }
+                if entry[to] != .Some(joined.clone()) {
+                    entry[to] = .Some(joined)
+                    again = true
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every check on placed code that needs no typed program. `unwritten` has the numbers of the global loads from
+/// memory that nobody writes to. Any other can give each lane something else, and no barrier may depend on it.
+pub fn audit(p: Program, unwritten: Vec<u64>) -> Parting fails { Refused } {
+    check_shape(p)?
+    check_written(p)?
+    check_waits(p, true)?
+    check_never(walk(p))?
+    parting(p, unwritten)?
+}

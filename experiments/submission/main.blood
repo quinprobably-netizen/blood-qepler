@@ -1,0 +1,102 @@
+namespace submission
+
+// Show one planned submission, or rehearse it against the simulated card.
+//   submission code|bank|descriptor|q|x|commands KERNEL LANES   the bytes for one block
+//   submission blocks KERNEL LANES                              the ranges that have to stay resident
+//   submission rehearse KERNEL LANES                            every phase, then the published bytes in hex
+//   submission lose KERNEL LANES                                the same with a fence that never comes
+// Exit status 0 on success, 1 if stdout fails, 2 with nothing on stdout for a refusal.
+// No files, driver calls or devices.
+pub fn main() -> u8 {
+    provide { std.sys.Host } { emit(std.os.args().view_of()) }
+}
+
+priv fn emit(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let answered = try { answer(args)? } catch { e => return refuse("$e") }
+    let .Some(bytes) = answered else { return refuse("no such command, kernel or number of lanes") }
+    std.sys.Stdio.write_out(bytes.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("refused: $why")
+    2
+}
+
+/// None for anything this program does not know.
+priv fn answer(args: [str]) -> Option<std.bytes.Bytes> fails { Denied } {
+    if args.len() != 3 { return .None }
+    let lanes = std.num.parse_u64(args[2]) ?? 0
+    // One spelling per number.
+    if "$lanes" != args[2] { return .None }
+    let .Some(wanted) = fixture(args[1], lanes) else { return .None }
+    if args[0] == "rehearse" { return .Some(rehearse(args[1], wanted)?) }
+    if args[0] == "lose" { return .Some(lose(wanted)?) }
+    let p = plan(Owner { die: 0, context: 1, generation: 1 }, 1, wanted) catch { e => fail .Plan(e) }
+    if args[0] == "blocks" { return .Some(table(p)) }
+    let role: Role = match args[0] {
+        "code" => .Code, "bank" => .Bank, "descriptor" => .Descriptor, "q" => .Q, "x" => .X, "commands" => .Commands
+        _ => return .None,
+    }
+    let b = std.bytes.Bytes.new()
+    for w in p.writes { if w.role == role { b.push_bytes(w.bytes.view_of()) } }
+    .Some(b)
+}
+
+priv fn table(p: Plan) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("block\taddress\tbytes\tplace\tcard\n")
+    for (role, block) in p.blocks.all() {
+        b.push_str("$role\t0x")
+        b.push_hex(block.at, 1, .Lower)
+        b.push_str("\t${block.bytes}\t${block.place}\t${if role.card_writes() { "writes" } else { "reads" }}\n")
+    }
+    b
+}
+
+/// One submission from nothing to released memory, one line for each thing the CPU learns.
+priv fn rehearse(kernel: str, wanted: Request) -> std.bytes.Bytes fails { Denied } {
+    let b = std.bytes.Bytes.new()
+    let r = Rehearsal.new(Card {})
+    let owner = r.attach(0, 1)?
+    let t = r.admit(owner, wanted)?
+    b.push_str("$t\n")
+    r.fill(t, 7)?
+    r.arm(t)?
+    r.ring(t)?
+    b.push_str("doorbell answered: fence arrived ${r.poll(t)?}, ${r.host.phase(t)?}\n")
+    // Up to the wait of the launch, which the CPU cannot see. The fence is still 0.
+    while r.engines[0].advance(mut r.memory, r.card, r.known) {}
+    while r.engines[0].compute(r.memory, r.card) {}
+    let _ = r.engines[0].advance(mut r.memory, r.card, r.known)
+    b.push_str("engine idle: fence arrived ${r.poll(t)?}, ${r.host.phase(t)?}\n")
+    r.settle()
+    b.push_str("fence written: fence arrived ${r.poll(t)?}, ${r.host.phase(t)?}\n")
+    let out = r.publish(t)?
+    r.release(t)?
+    b.push_str("released: ${r.host.phase(t)?}, output equals the CPU's: ${out.bytes == expected(kernel, wanted)}\n")
+    for byte in out.bytes { b.push_hex(byte.to_u64(), 2, .Lower) }
+    b.push_byte('\n')
+    b
+}
+
+/// The card has more units than the stack was made for, so it hangs. The memory stays ours to keep, not to use.
+priv fn lose(wanted: Request) -> std.bytes.Bytes fails { Denied } {
+    let b = std.bytes.Bytes.new()
+    let r = Rehearsal.new(Card { units: wanted.units + 1 })
+    let owner = r.attach(0, 1)?
+    let t = r.admit(owner, wanted)?
+    r.fill(t, 7)?
+    r.arm(t)?
+    r.ring(t)?
+    r.settle()
+    b.push_str("card stopped: ${r.engines[0].front}\n")
+    b.push_str("waited long enough: fence arrived ${r.poll(t)?}, ${r.host.phase(t)?}\n")
+    r.host.abandon(t)?
+    b.push_str("given up: ${r.host.phase(t)?}\n")
+    r.host.detach(owner)?
+    let again = r.attach(0, 1)?
+    let refused = (try r.admit(again, wanted)).err()
+    b.push_str("same memory in generation ${again.generation}: ${if refused is .Some(why) { "$why" } else { "admitted" }}\n")
+    b
+}

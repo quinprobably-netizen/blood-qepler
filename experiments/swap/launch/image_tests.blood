@@ -1,0 +1,129 @@
+namespace swap_launch
+
+priv fn bytes_of(words: [u64]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for w in words { b.push_u64_le(w) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// A manifest that tells the truth about these bytes, whatever they are.
+priv fn honest(bytes: [u8], entry: str) -> Manifest {
+    Manifest { entry: entry.clone(), bytes: bytes.len(), sha256: std.crypto.sha256(bytes) }
+}
+
+priv fn why_not(bytes: [u8], m: Manifest) -> str {
+    let _ = check_image(bytes, m) catch { InvalidLaunch { why } => return why }
+    ""
+}
+
+/// The reference with a 32-bit number replaced, under a manifest made for the result.
+priv fn patched(at: u64, v: u64) -> str {
+    let b = bytes_of(SWAP)
+    for i in 0..4 { b[at + i] = (v >> (8 * i)).to_u8() }
+    why_not(b, honest(b, "swap"))
+}
+
+test "swap image is written again" {
+    // SWAP is NVIDIA's file, stored next to this test. `image_of` never sees it.
+    assert image_of("swap", 33).view_of() == bytes_of(SWAP).view_of()
+    for mask in 32..64 {
+        let b = image_of("swap", mask)
+        let image = check_image(b.view_of(), honest(b.view_of(), "swap"))?
+        assert image.mask == mask && image.entry == "swap" && image.bytes.view_of() == b.view_of()
+    }
+    for name in ["a", "tile", "other_name", "sixty_three_letters_are_the_most_that_was_compared_with_ptxas_x"] {
+        let b = image_of(name, 40)
+        let image = check_image(b.view_of(), honest(b.view_of(), name))?
+        assert image.mask == 40 && image.entry == name
+    }
+}
+
+test "swap image matches its manifest" {
+    let b = bytes_of(SWAP)
+    let m = honest(b, "swap")
+    // Digest from ../reference/reference.sha256, recorded before either emitter existed.
+    assert std.enc.hex_32(m.sha256) == "ce33dbc5b8fb3e6afccfcc9379b1c2bf40d5b600817350b7db8d8b9d88542226"
+    let image = check_image(b, m)?
+    assert image.entry == "swap" && image.mask == 33 && std.slice.eq(image.bytes, b)
+    let differs = "the image does not match its manifest"
+    for at in [0u64, 0x4c1, 2215] {
+        let other = b.clone()
+        other[at] ^= 1
+        assert why_not(other, m) == differs
+    }
+    assert why_not(b.slice(0, 2215), m) == differs
+    let none: Vec<u8> = []
+    assert why_not(none, m) == differs
+    assert why_not(b, Manifest { entry: "swap", bytes: 2215, sha256: m.sha256 }) == differs
+    // The right bytes under the wrong name. One letter more still fits the padding.
+    assert why_not(b, honest(b, "swbp")) == "another entry" && why_not(b, honest(b, "swap_")) == "another entry"
+    assert why_not(b, honest(b, "swap_with_more")) == "not the size of this entry's exchange image"
+    let name: str = "swap"
+    for _ in 0..60 { name.push("x") }
+    for bad in ["", "_", "_param", "Swap", "swap.", "swap\0", "sw p", "swap1", name] {
+        assert why_not(b, honest(b, bad)) == "invalid entry name"
+    }
+}
+
+test "swap image counts every part of the file" {
+    // A bit of every eleventh byte, as many as the VM has room for.
+    let b = bytes_of(SWAP)
+    for i in 0..202 {
+        let at = 11 * i
+        b[at] ^= 1u8 << (i % 8).to_u8()
+        assert why_not(b, honest(b, "swap")) != ""
+        b[at] ^= 1u8 << (i % 8).to_u8()
+    }
+    // Bits 23 to 27 of the shuffle are the partner. With one of them changed it is another exchange, and says so.
+    for bit in 23..28 {
+        let c = b.clone()
+        c[0x558 + bit / 8] ^= 1u8 << (bit % 8).to_u8()
+        assert check_image(c, honest(c, "swap"))?.mask == 33 ^ (1 << (bit - 23))
+    }
+}
+
+test "swap image refuses another ABI" {
+    // A pointwise image under a manifest that is right about it. Its argument list has 32 bytes.
+    let pointwise = bytes_of(DEQUANT)
+    let m = honest(pointwise, "dequant")
+    assert std.enc.hex_32(m.sha256) == "2bb99992b2046ab578c908c461024d877b49dfd27e9d8e3d7c664af8162da1b9"
+    assert why_not(pointwise, m) == "not the size of this entry's exchange image"
+    // One number at a time, with offsets read from the section table of the reference.
+    for (at, v) in [
+        (0x4c0u64, 0u64),    // a control word
+        (0x12, 0x0002003e),  // x86-64
+        (0x30, 0x230523),    // sm_35
+        (0x788, 0x6),        // no barrier
+        (0x788, 0x200006),   // two
+        (0x7ac, 0x00000005), // no registers
+        (0x7ac, 0x0b000005), // one register too few
+        (0x7e0, 0x80),       // half the shared memory
+        (0x7e0, 0x200),
+        (0x7c4, 1),          // stored bytes
+        (0x760, 0x160),
+        (0x22c, 0x201903),   // 32 bytes of arguments
+        (0x238, 0x100001),   // second pointer at 16
+        (0x23c, 0x11f000),   // a 4-byte number instead
+        (0x230, 0xc1804),    // one record less
+        (0x228, 0x100148),   // arguments from 0x148
+        (0x260, 0x0),        // the block index somewhere else
+        (0x268, 0xa0),       // the exit somewhere else
+        (0x1f0, 9),          // nine registers in the global records only
+        (0x870 + 40, 0),     // no shared memory in its segment
+    ] { assert patched(at, v) != "" }
+    assert patched(0x12, 0x0002003e) == "not an sm_37 exchange image"
+    assert patched(0x78, 0x70627773) == "another entry"
+    assert patched(0x4c0, 0) == "not this entry's exchange image at byte 1216"
+}
+
+test "swap image stays inside the file" {
+    // Each cut has an honest manifest, and so does each longer file.
+    let b = bytes_of(SWAP)
+    for n in 0..45 { assert why_not(b.slice(0, 50 * n), honest(b.slice(0, 50 * n), "swap")) != "" }
+    for n in [8u64, 999, 1000, 1001, 2208, 2215] { assert why_not(b.slice(0, n), honest(b.slice(0, n), "swap")) != "" }
+    let long = b.clone()
+    for _ in 0..64 {
+        long.push(0)
+        assert why_not(long, honest(long, "swap")) == "not the size of this entry's exchange image"
+    }
+}

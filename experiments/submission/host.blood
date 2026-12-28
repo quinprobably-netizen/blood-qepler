@@ -1,0 +1,290 @@
+namespace submission
+
+// The CPU's side of a submission. It performs nothing: the caller does the work and reports what it
+// saw, and each report is checked against the one submission it claims to be about.
+//
+// The card can reach a submission's memory from `launch` on. Until its own fence has arrived and its
+// output has been read, nothing gives that memory back. If that never happens it stays quarantined
+// for the life of the process, even if the fence turns up later.
+//
+// Two rules hold after every call, refused or not. "At the card" means Ringing, InFlight or Complete:
+//   1. What is at the card belongs to an attached context. `expect` lets only those move on, `detach`
+//      quarantines what is there, and a generation never comes back.
+//   2. At most one submission for each die and context is at the card. `attach` knows one generation of
+//      each at a time, and `admit` lets each generation have one on its way.
+// A quarantined submission may still be running. That is why its memory stays.
+
+/// Names one submission. Another die, context or generation makes it another ticket.
+@derive(Copy, Eq, Hash, Show)
+pub struct Ticket {
+    pub owner: Owner
+    pub submission: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Why {
+    /// The doorbell call failed without saying whether the card heard it.
+    DoorbellUnknown
+    /// The caller stopped waiting, or lost track.
+    Abandoned
+    /// The fence held a number that is not ours.
+    ForeignFence(u32)
+    /// The card reported a fault although the fence arrived.
+    Faulted
+    /// The context went away first.
+    Detached
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Phase {
+    Filling
+    /// Everything reads back as written, the fence as 0.
+    Armed
+    /// The words are out of our hands, the doorbell call has not returned.
+    Ringing
+    InFlight
+    /// Our fence arrived. Output not read yet.
+    Complete
+    Published
+    /// The memory may be used again.
+    Released
+    Quarantined(Why)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Denied {
+    Plan(BadPlan)
+    /// No such submission, die, context or generation.
+    Unknown
+    /// This context is still attached, or not attached any more.
+    Attached
+    Detached
+    /// The context already has a submission on its way, or lost one.
+    Busy
+    /// Another submission has not given this memory back.
+    Held(Role)
+    /// Out of fence numbers. They never start over.
+    Exhausted
+    /// Not in this phase.
+    TooEarly(Phase)
+    /// A block does not read back as written.
+    NotWritten(Role)
+    /// The report is about other memory than this submission's.
+    WrongSource
+    ShortRead
+    /// Not our fence number.
+    Foreign(u32)
+    Faulted
+    /// Nobody asked whether the card faulted.
+    HealthUnknown
+}
+
+/// Where to point the card.
+@derive(Copy, Eq)
+pub struct Doorbell {
+    pub owner: Owner
+    pub at: u64
+    pub words: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Rang { Accepted, NotCalled, Unknown }
+
+/// Where the CPU really looked, not where it should have. The address alone is not enough: after a reuse
+/// the same address of the same context leads to another allocation, and old bytes would pass for new ones.
+@derive(Copy, Eq, Hash, Show)
+pub struct Source {
+    pub owner: Owner
+    pub at: u64
+    pub backing: u64
+}
+
+/// The right answer for one block.
+pub fn Block.source(b: Block, owner: Owner) -> Source { Source { owner, at: b.at, backing: b.backing } }
+
+/// What the CPU reads back from a block before the doorbell.
+pub struct Echo {
+    pub source: Source
+    pub bytes: Vec<u8>
+}
+
+/// One look at a fence.
+@derive(Copy)
+pub struct Seen {
+    pub source: Source
+    pub word: u32
+}
+
+/// Asked for after the fence, together with the output, and about the context that `source` names. A fence
+/// only says that the card got that far, not that the kernel ended well.
+@derive(Copy, Eq, Hash)
+pub enum Health { Clean, Faulted, Unknown }
+
+pub struct Reading {
+    pub source: Source
+    pub bytes: Vec<u8>
+    pub health: Health
+}
+
+/// Output, and exactly whose it is.
+@derive(Eq, Hash)
+pub struct Output {
+    pub ticket: Ticket
+    pub bytes: Vec<u8>
+}
+
+@derive(Eq, Hash)
+priv struct Job {
+    plan: Plan
+    phase: Phase
+}
+
+/// One per process, for all dies and contexts. Quarantine has to outlive a context.
+@derive(Eq, Hash)
+pub struct Host {
+    priv generation: u64
+    priv submission: u32
+    priv attached: Vec<Owner>
+    priv jobs: Vec<Job>
+}
+
+pub fn Host.new() -> Host { Host { generation: 0, submission: 0, attached: [], jobs: [] } }
+
+/// Call after the context exists. A context that comes back after `detach` gets a new generation.
+pub fn Host.attach(mut h: Host, die: u64, context: u64) -> Owner fails { Denied } {
+    for o in h.attached { if o.die == die && o.context == context { fail .Attached } }
+    h.generation += 1
+    let owner = Owner { die, context, generation: h.generation }
+    h.attached.push(owner)
+    owner
+}
+
+/// Whatever the card may still have been doing for this context is lost, and its memory with it. What the
+/// card has not heard of can only be released from now on.
+pub fn Host.detach(mut h: Host, owner: Owner) fails { Denied } {
+    if !h.attached.contains(owner) { fail .Detached }
+    h.attached.retain { o => o != owner }
+    for j in mut h.jobs { if j.plan.owner == owner && at_card(j.phase) { j.phase = .Quarantined(.Detached) } }
+}
+
+/// Plans a submission and holds its memory. One can be on its way at a time for each context. An earlier
+/// one that is published but not released is in nobody's way, it only keeps its memory.
+pub fn Host.admit(mut h: Host, owner: Owner, r: Request) -> Ticket fails { Denied } {
+    if !h.attached.contains(owner) { fail .Detached }
+    if h.submission == std.u32.MAX { fail .Exhausted }
+    let made = plan(owner, h.submission + 1, r) catch { e => fail .Plan(e) }
+    for j in h.jobs { if j.plan.owner == owner && !(j.phase is .Released | .Published) { fail .Busy } }
+    for j in h.jobs {
+        if j.phase is .Released { continue }
+        for (role, wanted) in made.blocks.all() {
+            for (_, held) in j.plan.blocks.all() {
+                // Addresses mean something only within one context, allocations everywhere.
+                if wanted.backing == held.backing || (j.plan.owner == owner && share_page(wanted, held)) { fail .Held(role) }
+            }
+        }
+    }
+    h.submission += 1
+    h.jobs.push(Job { plan: made, phase: .Filling })
+    Ticket { owner, submission: h.submission }
+}
+
+/// After the release only what tells submissions apart is left, `writes` is empty.
+pub fn Host.plan_of(h: Host, t: Ticket) -> view Plan fails { Denied } { h.jobs[h.find(t)?].plan }
+pub fn Host.phase(h: Host, t: Ticket) -> Phase fails { Denied } { h.jobs[h.find(t)?].phase }
+
+/// Call after writing all of `Plan.writes`. `read` is asked for each written part once, so none can be
+/// missing or left over.
+pub fn Host.arm(mut h: Host, t: Ticket, read: Block -> Echo) fails { Denied } {
+    let i = h.expect(t, .Filling)?
+    let p = h.jobs[i].plan
+    for w in p.writes {
+        let b = Block { bytes: w.bytes.len(), ..p.blocks.of(w.role) }
+        let back = read(b)
+        if back.source != b.source(t.owner) { fail .WrongSource }
+        if back.bytes != w.bytes { fail .NotWritten(w.role) }
+    }
+    h.jobs[i].phase = .Armed
+}
+
+/// There is no way to the doorbell but this, and from here on the submission counts as running.
+/// So a caller that dies between the two leaves nothing that looks free.
+pub fn Host.launch(mut h: Host, t: Ticket) -> Doorbell fails { Denied } {
+    let i = h.expect(t, .Armed)?
+    h.jobs[i].phase = .Ringing
+    let p = h.jobs[i].plan
+    let words: u64 = 0
+    for w in p.writes { if w.role is .Commands { words = w.bytes.len() / 4 } }
+    Doorbell { owner: t.owner, at: p.blocks.commands.at, words }
+}
+
+/// What the doorbell call said. `NotCalled` is only for a call that surely never reached the driver.
+pub fn Host.rang(mut h: Host, t: Ticket, reply: Rang) fails { Denied } {
+    let i = h.expect(t, .Ringing)?
+    h.jobs[i].phase = match reply {
+        .Accepted => .InFlight,
+        .NotCalled => .Armed,
+        .Unknown => .Quarantined(.DoorbellUnknown),
+    }
+}
+
+/// True once this submission's own fence has arrived.
+pub fn Host.poll(mut h: Host, t: Ticket, s: Seen) -> bool fails { Denied } {
+    let i = h.expect(t, .InFlight)?
+    if s.source != h.jobs[i].plan.blocks.fence.source(t.owner) { fail .WrongSource }
+    if s.word == 0 { return false }
+    if s.word != t.submission {
+        h.jobs[i].phase = .Quarantined(.ForeignFence(s.word))
+        fail .Foreign(s.word)
+    }
+    h.jobs[i].phase = .Complete
+    true
+}
+
+/// Hands the output out, once. `read` gets the written part of the output block and runs only now that the fence has arrived,
+/// so nobody can hand in bytes from before. A bad reading may be repeated, a fault may not: once somebody saw this context
+/// fault, nothing else that is wrong with the reading counts.
+pub fn Host.publish(mut h: Host, t: Ticket, read: Block -> Reading) -> Output fails { Denied } {
+    let i = h.expect(t, .Complete)?
+    let p = h.jobs[i].plan
+    let r = read(Block { bytes: 4 * p.lanes, ..p.blocks.out })
+    if r.source.owner == t.owner && r.health is .Faulted {
+        h.jobs[i].phase = .Quarantined(.Faulted)
+        fail .Faulted
+    }
+    if r.source != p.blocks.out.source(t.owner) { fail .WrongSource }
+    if r.bytes.len() != 4 * p.lanes { fail .ShortRead }
+    if !(r.health is .Clean) { fail .HealthUnknown }
+    h.jobs[i].phase = .Published
+    Output { ticket: t, bytes: r.bytes.clone() }
+}
+
+/// Gives the memory back. Only before the card could know of it, or after its output was read.
+pub fn Host.release(mut h: Host, t: Ticket) fails { Denied } {
+    let i = h.find(t)?
+    let phase = h.jobs[i].phase
+    if !(phase is .Filling | .Armed | .Published) { fail .TooEarly(phase) }
+    h.jobs[i].phase = .Released
+    // The ticket keeps its answers, the copies of all inputs would only pile up.
+    h.jobs[i].plan.writes.clear()
+}
+
+/// For a deadline, an interruption, or any doubt. Always possible, and never makes memory free that the card may reach.
+pub fn Host.abandon(mut h: Host, t: Ticket) fails { Denied } {
+    let i = h.find(t)?
+    if at_card(h.jobs[i].phase) { h.jobs[i].phase = .Quarantined(.Abandoned) }
+}
+
+priv fn at_card(p: Phase) -> bool { p is .Ringing | .InFlight | .Complete }
+
+priv fn Host.find(h: Host, t: Ticket) -> u64 fails { Denied } {
+    for i in 0..h.jobs.len() { if h.jobs[i].plan.submission == t.submission && h.jobs[i].plan.owner == t.owner { return i } }
+    fail .Unknown
+}
+
+/// Every step forward goes through here. `release` and `abandon` do not, they work for lost contexts too.
+priv fn Host.expect(h: Host, t: Ticket, phase: Phase) -> u64 fails { Denied } {
+    let i = h.find(t)?
+    if h.jobs[i].phase != phase { fail .TooEarly(h.jobs[i].phase) }
+    if !h.attached.contains(t.owner) { fail .Detached }
+    i
+}

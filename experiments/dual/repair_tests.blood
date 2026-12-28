@@ -1,0 +1,180 @@
+/// Regression tests for earlier defects, frozen before the repairs. Each counts its cases.
+namespace dual
+
+/// One failed request: nothing published, one fault of `die` at `step`, no misuse, and a spent pair.
+priv fn refused_once(mut lab: Lab, job: Job, die: u32, step: Step, causes: Vec<Cause>, unowned: u64) -> bool {
+    let pair = Pair.new(LIMIT)
+    let seen = request(mut lab, mut pair, job)
+    let faults = faults_of(seen)
+    if seen.out.is_some() || faults.len() != 1 || !lab.misuse.is_empty() { return false }
+    if faults[0].die != die || faults[0].step != step || !causes.contains(faults[0].cause) { return false }
+    if broken_rule(without(seen, unowned), NEVER) != "" { return false }
+    is_quarantined(request(mut lab, mut pair, job))
+}
+
+test "repair: a read that leaves bytes out publishes nothing" {
+    let good: u64 = 0
+    let total: u64 = 0
+    for job in small() {
+        let sizes: Vec<[u64; 2]> = match job {
+            .Pointwise { q, .. } => [[17, 16], [68, 64], [68, 64]]
+            .Swap(input) => [[512, 256], [512, 256]]
+            .Panels { part, .. } => [[8192, 32], [4096, 16]]
+        }
+        for die in 0u32..2 {
+            for buffer in 0..sizes.len() {
+                let end = GUARD + sizes[buffer][die]
+                // Everything, all but the guards, a short tail, and single words.
+                for (from, to) in [(0u64, end + GUARD), (GUARD, end), (end - 4, end + GUARD), (GUARD, GUARD + 4), (end - 4, end)] {
+                    total += 1
+                    let lab = timed(0, 0, false)
+                    // An output is read once before the kernel starts, and that read is a different test.
+                    let when = [buffer + 1 < sizes.len(), true, true]
+                    lab.short = .Some(Short { die, buffer, from, to, when })
+                    if refused_once(mut lab, job, die, .Read, [.Damaged, .Unwritten], NEVER) { good += 1 }
+                }
+            }
+        }
+    }
+    assert score(good, total) == "70 of 70"
+}
+
+test "repair: a driver's number is never taken for one of the coordinator's" {
+    let good: u64 = 0
+    let total: u64 = 0
+    let job = pointwise(.Dequant, 3)
+    let clean = once(timed(0, 0, true), job).log
+    for call in 0..clean.len() {
+        for code in [-1i32, -2, -3, -4, -5, -6, -7] {
+            total += 1
+            let lab = timed(0, 0, true)
+            lab.refuse = [call]
+            lab.code = code
+            let pair = Pair.new(LIMIT)
+            let seen = request(mut lab, mut pair, job)
+            if told(faults_of(seen), seen.log, code) && broken_rule(seen, NEVER) == "" && seen.out.is_none() && is_quarantined(request(mut lab, mut pair, job)) { good += 1 }
+        }
+    }
+    assert score(good, total) == "294 of 294"
+}
+
+test "repair: an address the die already holds is given back once" {
+    let good: u64 = 0
+    let total: u64 = 0
+    let job = pointwise(.Dequant, 64)
+    let clean = once(Lab.apart(), job).log
+    let first: u64 = 0
+    let nth: u64 = 0
+    for i in 0..clean.len() {
+        if !(clean[i].step is .Alloc) { continue }
+        if nth % 3 == 0 { first = clean[i].value }
+        nth += 1
+        if nth % 3 == 1 { continue }
+        // The same address, inside it, its last 16 bytes, and one that runs into it from below.
+        for odd in [first, first + 16, first + 528, first - 16] {
+            total += 1
+            let lab = Lab.apart()
+            lab.odd_call = i
+            lab.odd_value = odd
+            if refused_once(mut lab, job, clean[i].die, .Alloc, [.BadAddress], i) { good += 1 }
+        }
+    }
+    assert score(good, total) == "16 of 16"
+}
+
+test "repair: buffers that only touch are two buffers" {
+    // Each die's first buffer is 32 bytes and two guards, so 544. The second is 640.
+    let job = pointwise(.Dequant, 64)
+    let clean = once(Lab.new(), job)
+    let second = clean.log.find_index({ e => e.step is .Alloc && e.value != 0x100000 }) ?? 0
+    let good: u64 = 0
+    for beside in [0x100000u64 + 544, 0x100000 - 640] {
+        let lab = Lab.new()
+        lab.odd_call = second
+        lab.odd_value = beside
+        let seen = once(move lab, job)
+        if seen.log[second].value == beside && seen.out.is_some() && seen.out == clean.out && broken_rule(seen, NEVER) == "" { good += 1 }
+    }
+    assert score(good, 2) == "2 of 2"
+}
+
+test "repair: a null or repeated handle is neither used nor given back" {
+    let good: u64 = 0
+    let total: u64 = 0
+    for job in small() {
+        let clean = once(Lab.new(), job).log
+        for i in 0..clean.len() {
+            if !(clean[i].step is .Open | .Load) { continue }
+            // Only one of its own kind repeats a handle. doubt_tests.blood has the others.
+            let taken: Vec<u64> = [clean[k].value for k in 0..i if clean[k].step == clean[i].step]
+            taken.push(0)
+            for odd in taken {
+                total += 1
+                let lab = Lab.new()
+                lab.odd_call = i
+                lab.odd_value = odd
+                if refused_once(mut lab, job, clean[i].die, clean[i].step, [.BadHandle], i) { good += 1 }
+            }
+        }
+    }
+    assert score(good, total) == "18 of 18"
+}
+
+/// A swap whose result is `out`.
+priv fn swap_to(out: Vec<u8>) -> Job {
+    let input: Vec<u8> = Vec.filled(out.len(), 0u8)
+    for i in 0..out.len() / 4 { input.put_u32_le(4 * (i ^ 33), std.bytes.load_u32_le(out, 4 * i)) }
+    Job.Swap { input }
+}
+
+test "repair: a swap may move any word, and a word left out still shows" {
+    let good: u64 = 0
+    let total: u64 = 0
+    for shape in 0u64..7 {
+        for serial in 1u64..3 {
+            let out: Vec<u8> = []
+            for i in 0u64..192 {
+                // Die 1 counts its words from 0 again.
+                let w = if i < 128 { i } else { i - 128 }
+                out.push_u32_le(match shape {
+                    0 => 0x7fa00000 + ((40503 * w + serial) % 0x200000).to_u32()
+                    1 => 0x7fa00000 + ((40503 * w + serial + 0x100000 * (i / 128)) % 0x200000).to_u32()
+                    2 => 0
+                    3 => 0xffffffff
+                    4 => 0xa5a5a5a5 * (i & 1).to_u32()
+                    5 => 0x7fa00000 + i.to_u32()
+                    _ => mix(i, 5)
+                })
+            }
+            let job = swap_to(out)
+            let used = Pair.new(LIMIT)
+            let lab = Lab.new()
+            for _ in 1..serial { let _ = request(mut lab, mut used, swap(2)) }
+            total += 1
+            let seen = request(mut lab, mut used, job)
+            if seen.out is .Some(got) && got == out && lab.misuse.is_empty() { good += 1 }
+            for (die, from) in [(0u32, 0u64), (0, 127), (1, 0), (1, 63)] {
+                total += 1
+                let partial = Lab.new()
+                partial.skip = .Some(Skip { die, from: 4 * from, to: 4 * from + 4 })
+                if refused_once(mut partial, job, die, .Read, [.Unwritten], NEVER) { good += 1 }
+            }
+        }
+    }
+    assert score(good, total) == "70 of 70"
+}
+
+test "repair: the dies wait for different words, and no arithmetic returns one" {
+    let lab = timed(NEVER, NEVER, false)
+    let pair = Pair.new(2000)
+    let _ = request(mut lab, mut pair, pointwise(.Dequant, 64))
+    let left = lab.dies[0].memory[2].bytes.slice(GUARD, GUARD + 128)
+    let right = lab.dies[1].memory[2].bytes.slice(GUARD, GUARD + 128)
+    for i in 0u64..32 {
+        let a = std.bytes.load_u32_le(left, 4 * i)
+        let b = std.bytes.load_u32_le(right, 4 * i)
+        assert a != b
+        // Signalling NaNs: all exponent bits, the quiet bit clear, and something below it.
+        for w in [a, b] { assert w & 0x7fc00000 == 0x7f800000 && w & 0x3fffff != 0 }
+    }
+}

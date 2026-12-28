@@ -1,0 +1,69 @@
+/// The coordinator: both dies, one request, one result or none.
+namespace dual
+
+pub enum Error {
+    /// The request cannot run on two dies. No driver was called.
+    Invalid { why: str }
+    /// An earlier request of this process ended in a fault. Start a new process.
+    Quarantined
+    /// The caller asked to stop, and both dies gave everything back.
+    Cancelled
+    /// The first fault is the cause. The others followed while cleaning up. A die that kept something has a
+    /// `Withheld` for each thing it kept.
+    Failed { faults: Vec<Fault> }
+}
+
+/// Both dies, for one process. Keep one, and do not derive `Copy`: guards tell requests apart by `serial`.
+pub struct Pair {
+    priv serial: u64
+    priv limit: u64
+    priv spent: bool
+}
+
+/// `limit` is how long, in nanoseconds, a request may take until its result is complete. Once it is over, no
+/// kernel starts, a kernel that still runs is given up, and no result is returned. With 0, nothing ever starts.
+pub fn Pair.new(limit: u64) -> Pair { Pair { serial: 0, limit, spent: false } }
+
+pub fn Pair.run(mut pair: Pair, job: Job) -> Vec<u8> needs { Driver, Watch } fails { Error } {
+    if pair.spent || Driver.quarantined() { fail .Quarantined }
+    let pieces = split(job)?
+    let now = Watch.now()
+    let until = if pair.limit > std.u64.MAX - now { std.u64.MAX } else { now + pair.limit }
+    pair.serial += 1
+    let sides: Vec<Side> = [side_new(0, pair.serial, until), side_new(1, pair.serial, until)]
+    let faults: Vec<Fault> = []
+    work(mut sides, pieces) catch { fault => faults.push(fault) }
+    drain(mut sides, mut faults)
+    for i in [1u64, 0] { release(mut sides[i], mut faults) }
+    if faults.len() == 1 && faults[0].cause == .Stopped { fail .Cancelled }
+    if !faults.is_empty() {
+        pair.spent = true
+        Driver.quarantine()
+        fail Error.Failed { faults }
+    }
+    let out: Vec<u8> = []
+    for side in sides { out.append_copy(side.out) }
+    out
+}
+
+/// A launch cannot be taken back, so neither die starts before both are ready. Whichever finishes first
+/// is read first.
+priv fn work(mut sides: Vec<Side>, pieces: Vec<Piece>) needs { Driver, Watch } fails { Fault } {
+    let first = inspect(sides[0], pieces[0])?
+    let second = inspect(sides[1], pieces[1])?
+    if first.bus == second.bus { fail Fault { die: 1, step: .Traits, cause: .Unfit } }
+    let held = Held {}
+    for i in 0..sides.len() { acquire(mut sides[i], pieces[i], mut held)? }
+    for i in 0..sides.len() { start(mut sides[i], pieces[i], sides[i].spans.clone())? }
+    loop {
+        for i in 0..sides.len() {
+            if sides[i].kernel != .MayRun { continue }
+            unless_stopped(sides[i], .Wait)?
+            look(mut sides[i])?
+            if sides[i].kernel == .Idle { collect(mut sides[i], pieces[i])? }
+        }
+        if !sides.any({ s => s.kernel == .MayRun }) { return }
+        for side in sides { if side.kernel == .MayRun { in_time(side, .Wait)? } }
+        Watch.pause()
+    }
+}

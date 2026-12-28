@@ -1,0 +1,157 @@
+namespace flow
+
+// What machine code says about itself, from its first instruction on and without a typed program. A proof of a part
+// knows nothing else about the code around it.
+
+/// A store to global memory by instruction number and block, with its address if that is one 64-bit value.
+@derive(Copy)
+priv struct Put { at: u64, block: u64, to: Option<u64> }
+
+/// The terms at the start of every machine block that some way leads to, in a pool of their own. `never` is the
+/// first texture load that no lane ever does although its guard is a real one.
+priv struct Walk { pool: Pool, entry: Vec<Option<Vec<u64>>>, puts: Vec<Put>, never: Option<u64> }
+
+/// Go through the whole program until nothing changes. What differs between two ways into a block is unknown there, and
+/// so is what an instruction gives that is not modelled.
+priv fn walk(m: Program) -> Walk {
+    let first = starts(m)
+    let w = Walk { pool: Pool.new(), entry: Vec.filled(m.blocks.len(), .None), puts: [], never: .None }
+    w.entry[0] = .Some([unknown(mut w.pool, 0, n) for n in 0..NAMES])
+    let again = true
+    let last = false
+    while again || !last {
+        last = !again
+        again = false
+        for b in 0..m.blocks.len() {
+            let .Some(state) = w.entry[b].clone() else { continue }
+            let e = Pass { block: b, effects: [], loads: [], places: [], quiet: [] }
+            let on: u64 = 0
+            for k in 0..m.blocks[b].insts.len() {
+                let i = m.blocks[b].insts[k].clone()
+                let at = first[b] + k
+                on = flag_term(mut w.pool, state, i.when)
+                let l = Lane { block: b, at, on, state: state.clone(), constants: m.constants.clone() }
+                let known = true
+                let values = inst_terms(mut w.pool, mut e, l, i) catch { Refused { .. } => {
+                    known = false
+                    []
+                } }
+                if last && kind(i.op) == .TexLoad && i.when != NEVER && as_truth(w.pool, on) == .Some(false) && w.never.is_none() { w.never = .Some(at) }
+                if last && kind(i.op) == .GlobalStore { w.puts.push(Put { at, block: b, to: if known { .Some(e.effects[e.effects.len() - 1].at) } else { .None } }) }
+                write_values(mut w.pool, b, at, i, on, values, mut state)
+            }
+            let end = last_of(m.blocks[b])
+            let ways = successors(m, b)
+            for to in ways {
+                let there = state.clone()
+                // Lanes that go one of two ways know what the branch asked.
+                if kind(end.op) == .Leave && end.when != ALWAYS && end.when != NEVER && (ways.len() == 2 || end.op == .Exit) {
+                    learn(mut w.pool, on, target(end) == .Some(to), mut there)
+                }
+                for n in 0..NAMES { if rests_on(w.pool, there[n], to) { there[n] = unknown(mut w.pool, to, n) } }
+                let .Some(old) = w.entry[to].clone() else {
+                    w.entry[to] = .Some(there)
+                    again = true
+                    continue
+                }
+                for n in 0..NAMES {
+                    let none = unknown(mut w.pool, to, n)
+                    if old[n] != there[n] && old[n] != none {
+                        old[n] = none
+                        again = true
+                    }
+                }
+                w.entry[to] = .Some(old)
+            }
+        }
+        if again { last = false }
+    }
+    w
+}
+
+/// Every predicate that asks what `on` asks, or the opposite, is known now.
+priv fn learn(mut p: Pool, on: u64, holds: bool, mut state: Vec<u64>) {
+    if as_truth(p, on).is_some() { return }
+    let off = not(mut p, on)
+    for f in FLAGS_AT..CARRY_AT { if state[f] == on || state[f] == off { state[f] = truth(mut p, holds == (state[f] == on)) } }
+}
+
+/// `check_waits` counts every texture load with a guard, so one that no lane ever does must not be there.
+priv fn check_never(w: Walk) fails { Refused } { if w.never is .Some(at) { fail Refused { why: .Unmodelled(at) } } }
+
+/// The words of the launch, the data and the unknown words that the address in these two terms is made from. Not what
+/// is added to an address.
+priv fn roots(mut p: Pool, low: u64, high: u64) -> Vec<u64> {
+    let .Some(long) = whole(mut p, low, high) else { return [x for x in [low, high] if as_number(p, x).is_none()] }
+    let out: Vec<u64> = []
+    for x in p.nodes[long].args.clone() {
+        if p.nodes[x].tag == .DataLong { out.push(x) }
+        if p.nodes[x].tag == .BankLong { for r in halves_in_bank(mut p, x) { out.push(r) } }
+    }
+    out
+}
+
+priv fn halves_in_bank(mut p: Pool, x: u64) -> Vec<u64> {
+    let n = p.nodes[x].nums.clone()
+    [bank(mut p, n[0], n[1]), bank(mut p, n[0], n[1] + 4)]
+}
+
+/// Whether a term is made from one of these. What a load found is only that load, whatever its address was.
+priv fn made_from(mut p: Pool, t: u64, roots: Vec<u64>) -> bool {
+    let seen: Set<u64> = Set.new()
+    let open: Vec<u64> = [t]
+    while !open.is_empty() {
+        let x = open[open.len() - 1]
+        open = open.slice(0, open.len() - 1)
+        if !seen.insert(x) { continue }
+        if roots.contains(x) { return true }
+        let n = p.nodes[x].clone()
+        if n.tag == .BankLong { for r in halves_in_bank(mut p, x) { if roots.contains(r) { return true } } }
+        if n.tag == .Load || n.tag == .LoadByte || n.tag == .LoadHalf || n.tag == .Seen || n.tag == .Lookup || n.tag == .Above { continue }
+        for a in n.args { open.push(a) }
+    }
+    false
+}
+
+/// A proof of a part doesn't compare the code around it with anything. But if that code stores by way of an address where
+/// nobody should write, or hands one over that the typed program takes for another, then this sees it.
+/// `leaned` has the areas that the proof relied on, and `to` those that the typed program stores to.
+priv fn check_around(mut w: Walk, t: Typed, places: Vec<Place>, used: Vec<bool>, leaned: Vec<Area>, to: Vec<Area>) fails { Refused } {
+    if leaned.is_empty() { return }
+    let state: Option<Vec<u64>> = if places[0].at.is_none() && t.regions[0].end is .Go(.Next { block, .. }) && places[block].at is .Some(at) { w.entry[at].clone() } else { .None }
+    let from: Vec<u64> = []
+    for a in leaned {
+        let more: Vec<u64> = match a {
+            .Setting(x) => [bank(mut w.pool, 0, x), bank(mut w.pool, 0, x + 4)],
+            .Data(k) => {
+                let long = data_long(mut w.pool, k)
+                w.pool.nodes[long].args.clone()
+            }
+            .Param(v) => if state is .Some(s) && home_of(t, places, v) is .Some(.Two { low, high }) { roots(mut w.pool, s[low], s[high]) } else { [] },
+            .Unclear => [],
+        }
+        for x in more { from.push(x) }
+    }
+    for x in w.puts { if !used[x.block] && x.to is .Some(there) && made_from(mut w.pool, there, from) { fail Refused { why: .MayBeWritten { block: 0, at: x.at } } } }
+    let .Some(s) = state else { return }
+    let suspects: Vec<u64> = []
+    for v in t.regions[0].params { match home_of(t, places, v) {
+        .Some(.Two { low, high }) => if to.contains(.Param(v)) {
+            suspects.push(s[low])
+            suspects.push(s[high])
+        },
+        // A word that came from the address could lead back to it.
+        .Some(.Reg(r)) => suspects.push(s[r]),
+        _ => {}
+    } }
+    for a in to { if a is .Setting(x) { suspects.push(bank(mut w.pool, 0, x)) } }
+    // The part can also read half of an address itself and put it together again.
+    for r in t.regions { for step in r.steps { if step.act is .Setting(x) { suspects.push(bank(mut w.pool, 0, x)) } } }
+    for x in suspects { if made_from(mut w.pool, x, from) { fail Refused { why: .MayBeWritten { block: 0, at: 0 } } } }
+}
+
+/// Where the code in front leaves this parameter of the first block.
+priv fn home_of(t: Typed, places: Vec<Place>, v: u64) -> Option<Home> {
+    let k = t.regions[0].params.find_index({ x => x == v })?
+    .Some(places[0].homes[k])
+}

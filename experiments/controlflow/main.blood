@@ -1,0 +1,295 @@
+namespace flow
+
+// Work on local cuobjdump listings, which are not part of this package:
+//   flow match LISTING...     which instructions are known, and whether the section comes back the same
+//   flow blocks LISTING...    blocks, branches, reaching definitions and live registers, or a refusal
+//   flow prove FILE...        prove the kernels that kernels.blood lists, none so far. FILE is a listing, or an
+//                             image, which also has the constants and data that a listing leaves out
+//   flow seal LISTING...      take each kernel apart, put it together and look for its digest
+//   flow flips PART PARTS FILE...    change every bit under a proof, or the given part of them, and
+//                             list the changes that are still proven. All of them: 0 1
+// Our own code:
+//   flow emit short-sum       our own small sum as addresses, words and text
+//   flow sample SEED COUNT PARTS    random programs with code, input and expected output
+// Exit status 0 on success, 1 if reading or writing fails, 2 with nothing on stdout if refused. A kernel that
+// is not proven, or a file without any kernel that has a typed program here, is a refusal as well.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 { return 2 }
+        let out = try { answer(args[0].clone(), args.slice(1, args.len()))? } catch {
+            Refused { why } => {
+                std.sys.Stdio.eprintln("refused $why")
+                return 2
+            }
+            std.sys.IoError { .. } | std.Malformed { .. } => return 1
+        }
+        std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}
+
+priv fn answer(what: str, args: Vec<str>) -> str needs { std.sys.Fs } fails { Refused, std.sys.IoError, std.Malformed } {
+    let out: str = ""
+    if what == "sample" {
+        if args.len() != 3 { fail Refused { why: .Text(0) } }
+        let count = count_in(args[1])?
+        for k in 0..count { out.push(sampled(count_in(args[0])? + k, count_in(args[2])?)) }
+        return out
+    }
+    if what == "flips" {
+        if args.len() < 3 || count_in(args[0])? >= count_in(args[1])? { fail Refused { why: .Text(0) } }
+        for x in args.slice(2, args.len()) { out.push(flips(kernels_in(std.sys.Fs.read(x)?)?, claims(), count_in(args[0])?, count_in(args[1])?)?) }
+        return out
+    }
+    let known: Vec<str> = ["emit", "match", "blocks", "prove", "seal"]
+    if !known.contains(what) { fail Refused { why: .Text(0) } }
+    for x in args {
+        if what == "emit" {
+            out.push(draft(x)?)
+            continue
+        }
+        if what == "prove" {
+            out.push(proofs(kernels_in(std.sys.Fs.read(x)?)?, claims())?)
+            continue
+        }
+        let text = std.sys.Fs.read_text(x)?
+        out.push(match what {
+            "match" => matches(text)?,
+            "blocks" => blocks(text)?,
+            _ => seals(text)?,
+        })
+    }
+    if out.is_empty() { fail Refused { why: .NoClaim } }
+    out
+}
+
+priv fn count_in(x: str) -> u64 fails { Refused } {
+    std.num.parse_u64(x) catch { std.Malformed { .. } | std.Overflow { .. } => fail Refused { why: .Text(0) } }
+}
+
+/// kernel, instructions, known, same text, same word from the text, blocks, whole section the same
+priv fn matches(text: str) -> str fails { Refused } {
+    let rows = table()
+    let out: str = ""
+    for k in read_listing(text)? {
+        let m = match_listing(rows, k)
+        out.push("${k.name}\t${m.lines}\t${m.known}\t${m.same_text}\t${m.same_word}\t${m.blocks}\t${m.whole}\t${m.first_gap}\n")
+    }
+    out
+}
+
+priv fn joined(xs: Vec<u64>) -> str {
+    let shown: Vec<str> = []
+    for x in xs { shown.push(if x == NOBODY { "-" } else { name_text(x) }) }
+    if shown.is_empty() { "none" } else { std.text.join(shown, " ") }
+}
+
+priv fn name_text(n: u64) -> str { if n == CARRY_AT { "CC" } else if n >= FLAGS_AT { "P${n - FLAGS_AT}" } else { "R$n" } }
+
+priv fn places(xs: Vec<u64>) -> str { std.text.join([if x == NOBODY { "-" } else { hex(address_of(x)) } for x in xs], " ") }
+
+/// What the checks found, block by block: first address, size, whether the warp is together, how it
+/// ends, where the predicate of the branch was written and what is live on each edge.
+priv fn blocks(text: str) -> str fails { Refused } {
+    let rows = table()
+    let out: str = ""
+    for k in read_listing(text)? {
+        let p = (read_section(rows, k.words) catch { Refused { .. } => {
+            out.push("${k.name}\tnot covered\n")
+            continue
+        } }).program
+        // Whether a barrier can depend on what somebody writes is not for a listing to say.
+        let verdict = audit(p, global_loads(p)) catch { Refused { why } => {
+            out.push("${k.name}\trefused $why\n")
+            continue
+        } }
+        let first = starts(p)
+        let from = origins(p)
+        let live = living(p)
+        out.push("${k.name}\t${first[p.blocks.len()]} instructions, ${p.blocks.len()} blocks, ${registers(p)} registers, ${live.most} registers and ${live.most_flags} predicates live at most\n")
+        for b in 0..p.blocks.len() {
+            let last = first[b + 1] - 1
+            let end = p.blocks[b].insts[last - first[b]].clone()
+            out.push("${hex(target_of(first[b]))}\t${p.blocks[b].insts.len()}\t${if verdict.apart[b] { "apart" } else { "together" }}\t")
+            if kind(end.op) == .Leave && end.when != ALWAYS {
+                out.push("@${flag_text(end.when)} ${if end.op == .Exit { "EXIT" } else { "BRA" }}, ${if verdict.alike[b] { "alike" } else { "may split" }}, set at ${places(from.writers[last][from.reads[last].find_index({ r => r >= FLAGS_AT }) ?? 0])}")
+            } else { out.push(if end.op == .Exit { "EXIT" } else if end.op == .Branch { "BRA" } else { "falls" }) }
+            for to in successors(p, b) { out.push("\t-> ${hex(target_of(first[to]))} live ${joined(live.at(to))}") }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn global_loads(p: Program) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    for b in p.blocks { for i in b.insts {
+        if kind(i.op) == .GlobalLoad || kind(i.op) == .TexLoad { out.push(at) }
+        at += 1
+    } }
+    out
+}
+
+/// The kernels of an image, or of a listing, where constants, data and their places stay unknown.
+pub fn kernels_in(file: Vec<u8>) -> Vec<Image> fails { Refused, std.Malformed } {
+    if file.len() >= 4 && little(file, 0, 4)? == 0x46_4c_45_7f { return read_image(file)? }
+    let text = std.text.from_utf8(file)?
+    [Image { name: k.name.clone(), words: k.words.clone(), constants: [], data: [], links: [] } for k in read_listing(text)?]
+}
+
+/// For every kernel that `known` has a typed program for: what the proof covers and what it rests on.
+pub fn proofs(kernels: Vec<Image>, known: Vec<Claim>) -> str fails { Refused } {
+    let rows = table()
+    let out: str = ""
+    for k in kernels { for c in known {
+        if c.name != k.name { continue }
+        let m = k.read(rows)?.program
+        let done = prove(m, c.typed, c.places)?
+        out.push("${k.name}\tproven\t${done.blocks} blocks\t${done.instructions} of ${starts(m)[m.blocks.len()]} instructions\t${done.loads} loads\t${done.effects} stores and barriers\n")
+        for a in done.assumes { out.push("${k.name}\tif ${assumed_text(a, m)}\n") }
+    } }
+    if out.is_empty() { fail Refused { why: .NoClaim } }
+    out
+}
+
+priv fn assumed_text(a: Assumed, m: Program) -> str {
+    match a {
+        .NeverWritten(from) => "while it runs no store of this kernel, by way of any pointer, and nobody else writes where it loads by way of ${area_text(from, m)}",
+        .StoresStayOut(to) => "its stores by way of ${area_text(to, m)} stay out of those places, whatever their offsets are",
+        .GuardedLoadsCount => "TEXDEPBAR and .T count a load whose predicate is false, even for all lanes",
+        .WarpNumber => "threadIdx.x / 32 is the same in all lanes of a warp",
+        .FullWarps => "every warp has all 32 lanes, since it shuffles",
+        .CodeBefore(n) => "the code in front of ${hex(address_of(n))}, which is not compared, leaves there what the parameters mean",
+        .CodeBehind(n) => "nothing is asked of the code from ${hex(address_of(n))} on, which is not compared",
+    }
+}
+
+priv fn area_text(a: Area, m: Program) -> str {
+    match a {
+        .Setting(x) => "c[0x0][${hex(x)}]",
+        .Data(k) => "the address of ${m.data[k].name}",
+        .Param(_) | .Unclear => "a start value",
+    }
+}
+
+/// Our own code for a typed program: address, word and text of every instruction. Control words are
+/// left out, because nobody has observed this code with any.
+priv fn draft(name: str) -> str fails { Refused } {
+    let typed = match name {
+        "short-sum" => short_sum(),
+        _ => fail Refused { why: .Text(0) },
+    }
+    drafted(name, typed)?
+}
+
+/// The same for any typed program.
+pub fn drafted(name: str, typed: Typed) -> str fails { Refused } {
+    let d = emit(typed)?
+    let out = "# $name: ${d.program.blocks.len()} blocks, ${d.proven.instructions} instructions, ${registers(d.program)} registers. Timing is not known.\n"
+    for x in place(d.program)? { out.push("${hex(x.at)} 0x${wide_hex(x.word)} ${render(x.inst)}\n") }
+    out
+}
+
+priv fn wide_hex(x: u64) -> str {
+    let digits = hex(x)[2..hex(x).len()].clone()
+    "${"0000000000000000"[0..16 - digits.len()]}$digits"
+}
+
+/// Change every bit of every instruction that a proof covers, one at a time, and try the proof again.
+/// Prints each change that is still proven, for a run of the changed code elsewhere, and how the others
+/// were refused. Only every change whose number is `part` modulo `parts`.
+pub fn flips(kernels: Vec<Image>, known: Vec<Claim>, part: u64, parts: u64) -> str fails { Refused } {
+    let rows = table()
+    let out: str = ""
+    for k in kernels { for c in known {
+        if c.name != k.name { continue }
+        let whole = k.read(rows)?.program
+        // A kernel that isn't proven as it is would have no change that still is.
+        let _ = prove(whole, c.typed, c.places)?
+        let covered = covered_words(whole, c)
+        let seen: u64 = 0
+        let tried: u64 = 0
+        let unknown_word: u64 = 0
+        let refused: u64 = 0
+        let still: u64 = 0
+        for at in covered { for bit in 0..64 {
+            seen += 1
+            if seen % parts != part { continue }
+            tried += 1
+            let changed = k.clone()
+            changed.words[at] = changed.words[at] ^ (1 << bit)
+            let words = changed.words.clone()
+            let m = (changed.read(rows) catch { Refused { .. } => {
+                unknown_word += 1
+                continue
+            } }).program
+            let _ = prove(m, c.typed, c.places) catch { Refused { .. } => {
+                refused += 1
+                continue
+            } }
+            still += 1
+            out.push("${hex(8 * at)} $bit 0x${wide_hex(words[at])} ${render(decode_at(rows, words[at], 8 * at)?)}\n")
+        } }
+        out.push("# ${k.name}: $tried changes, $unknown_word give no known section, $refused refused, $still still proven\n")
+    } }
+    if out.is_empty() { fail Refused { why: .NoClaim } }
+    out
+}
+
+/// Word numbers of the instructions in the blocks of a claim.
+priv fn covered_words(m: Program, c: Claim) -> Vec<u64> {
+    let first = starts(m)
+    let out: Vec<u64> = []
+    for b in 0..c.places.len() {
+        if c.typed.regions[b].end == .Outside { continue }
+        if c.places[b].at is .Some(at) { for n in first[at]..first[at + 1] { if !out.contains(address_of(n) / 8) { out.push(address_of(n) / 8) } } }
+    }
+    out.sort()
+    out
+}
+
+/// By address. Which lane stored first means nothing.
+priv fn push_words(mut out: str, name: str, words: Map<u64, u64>) {
+    let places: Vec<u64> = []
+    for at in words.keys_view() { places.push(at) }
+    places.sort()
+    for at in places { out.push("$name ${hex(at)} ${hex(words.get_cloned(at) ?? 0)}\n") }
+}
+
+/// One random program: its code, launch values and input, and what a run of the typed program stores.
+/// Whoever runs the code elsewhere can compare.
+priv fn sampled(seed: u64, parts: u64) -> str {
+    let t = sample(seed, parts)
+    let d = emit(t) catch { Refused { why } => return "program $seed refused $why\n" }
+    let code = place(d.program) catch { Refused { why } => return "program $seed refused $why\n" }
+    let w = World { bank: Map.new(), global: Map.new(), shared: [], stores: Map.new() }
+    let state = seed
+    for (at, x) in [(0x140u64, 0xfffffe00u64), (0x144, 1), (0x148, 0xffffff00), (0x14c, 4), (0x150, next_random(mut state) & LOW), (0x154, next_random(mut state) % 40)] { w.bank.insert(at, x) }
+    for k in 0..INPUT_WORDS {
+        // Halves, small enough to stay exact for a while.
+        w.global.insert(0x1fffffe00 + 4 * k, bits_from((next_random(mut state) % 257).to_f32() * 0.5 - 64.0))
+    }
+    let out = "program $seed ${t.regions.len()} typed blocks ${d.program.blocks.len()} blocks ${registers(d.program)} registers\n"
+    for x in code { out.push("code ${hex(x.at)} 0x${wide_hex(x.word)}\n") }
+    push_words(mut out, "bank", w.bank)
+    push_words(mut out, "input", w.global)
+    run(t, Launch { blocks: 1, lanes: 32 }, mut w, 2000) catch { why => {
+        out.push("stuck $why\n")
+        return out
+    } }
+    push_words(mut out, "store", w.stores)
+    out
+}
+
+/// Take every kernel apart, put it together again and look the result up.
+priv fn seals(text: str) -> str fails { Refused } {
+    let rows = table()
+    let out: str = ""
+    for k in read_listing(text)? {
+        let r = read_section(rows, k.words)?
+        out.push("${k.name}\t${seal(r.program, r.control)?.name}\n")
+    }
+    out
+}

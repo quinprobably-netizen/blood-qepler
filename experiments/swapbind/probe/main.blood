@@ -1,0 +1,230 @@
+/// What the worker cannot show: images under a manifest that describes them truthfully, two requests in one process, and
+/// calls that `swapbind.run` never makes. For judge.py only.
+///
+///   swapprobe truthful IMAGE MASK ENTRY   one request, with the manifest made from the image itself
+///   swapprobe twice IMAGE                 two requests, one after the other
+///   swapprobe latched IMAGE               one request in a process that SIGTERM quarantines
+///   swapprobe stopping IMAGE              one request whose caller wants it to end after SIGTERM
+///   swapprobe again IMAGE                 the same, then a second request that nobody wants to end
+///   swapprobe sizes IMAGE                 requests whose sizes are wrong
+///   swapprobe stale IMAGE                 a module, a function, a plan and buffers used after their release, and an early read. The
+///                                         third and the fifth allocation have to get the address of the one before
+namespace swapprobe
+
+/// The same C functions that swapbind calls, without its order.
+priv extern service Raw {
+    fn property(mut value: i32, attribute: i32, function: u64) -> i32 = "cuFuncGetAttribute"
+    fn launch(
+        function: u64, grid_x: u32, grid_y: u32, grid_z: u32, block_x: u32, block_y: u32, block_z: u32
+        shared_bytes: u32, input: u64, output: u64
+    ) -> i32 = "k80_launch_swap"
+    fn fake_driver() -> i32 = "k80_fake_driver"
+    /// In latch.c.
+    fn latch_on_sigterm() -> i32 = "swapprobe_latch_on_sigterm"
+    fn stop_on_sigterm() -> i32 = "swapprobe_stop_on_sigterm"
+    fn stopped() -> i32 = "swapprobe_stopped"
+}
+
+/// Patient unless `stopping` has asked for the signal.
+priv layer swapbind.Caller.Patient: swapbind.Caller needs { Raw } {
+    fn wants_stop() -> bool { Raw.stopped() != 0 }
+    fn failing(_first: swapbind.Trouble) {}
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, cuda.Api, swapbind.Api, Raw, swapbind.Caller.Patient } {
+        let args = std.os.args()
+        if Raw.fake_driver() != 1 || args.len() < 2 { return 2 }
+        let image = std.sys.Fs.read(args[1]) catch { std.sys.IoError { .. } => return 2 }
+        match args[0] {
+            "truthful" => {
+                let mask = std.num.parse_u64(std.sys.Env.arg(2) ?? "") ?? 0
+                say(outcome(image, std.sys.Env.arg(3) ?? "swap", mask))
+            }
+            "twice" => {
+                say(outcome(image, "swap", 33))
+                say(outcome(image, "swap", 33))
+            }
+            "latched" => {
+                if Raw.latch_on_sigterm() != 0 { return 2 }
+                say(outcome(image, "swap", 33))
+            }
+            "stopping" => {
+                if Raw.stop_on_sigterm() != 0 { return 2 }
+                say(outcome(image, "swap", 33))
+            }
+            "again" => {
+                for _ in 0..2 {
+                    if Raw.stop_on_sigterm() != 0 { return 2 }
+                    say(outcome(image, "swap", 33))
+                }
+            }
+            "sizes" => sizes(image)
+            "stale" => stale(image) catch {
+                cuda.Refused { code } => {
+                    say("unexpected status $code")
+                    return 3
+                }
+                swap_launch.InvalidLaunch { why } => {
+                    say("unexpected refusal, $why")
+                    return 3
+                }
+            }
+            _ => return 2
+        }
+    }
+    0
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("no stdout") } }
+
+/// Two blocks of words that all differ.
+priv fn sample() -> Vec<u8> {
+    let all = std.bytes.Bytes.new()
+    for i in 0u32..128 { all.push_u32_le(0x5a000000 + i * 0x10203) }
+    std.bytes.Bytes.into_vec(move all)
+}
+
+priv fn truthful(image: Vec<u8>, entry: str) -> swap_launch.Manifest {
+    swap_launch.Manifest { entry: entry.clone(), bytes: image.len(), sha256: std.crypto.sha256(image) }
+}
+
+priv fn outcome(image: Vec<u8>, entry: str, mask: u64) -> str needs { cuda.Api, swapbind.Api, swapbind.Caller } {
+    let r = swapbind.Request { ordinal: 1, image: image.clone(), manifest: truthful(image, entry), mask, blocks: 2, input: sample() }
+    let result = swapbind.run(r) catch { fault => return told(fault) }
+    "result ${std.enc.hex_str(std.crypto.sha256(result))}"
+}
+
+/// The worker's lines after a fault, but for the first one.
+priv fn told(fault: swapbind.Fault) -> str {
+    let all = "${fault.first} cleanup=${fault.cleanup.len()} quarantined=${fault.quarantined}"
+    for t in fault.cleanup { all.push("\n$t") }
+    all
+}
+
+/// `blocks` says one thing and `input` another, or neither can be. The last ones would need more memory than there is, so
+/// they have to be refused by number.
+priv fn sizes(image: Vec<u8>) needs { cuda.Api, swapbind.Api, swapbind.Caller, std.sys.Stdio } {
+    for blocks in [0u64, 1, 3, 0x17ffffe, 0x17fffff, 0x2000000, 0x2000001, std.u64.MAX] {
+        let r = swapbind.Request { ordinal: 1, image: image.clone(), manifest: swapbind.swap_manifest(), mask: 33, blocks, input: sample() }
+        let _ = swapbind.run(r) catch {
+            fault => {
+                say("$blocks: ${told(fault)}")
+                continue
+            }
+        }
+        say("$blocks: a result")
+    }
+    let short = sample().slice(0, 256)
+    let _ = swapbind.run_canonical(1, image.clone(), move short) catch {
+        fault => {
+            say("canonical: ${told(fault)}")
+            return
+        }
+    }
+    say("canonical: a result")
+}
+
+/// The driver's own status, or 0.
+priv fn send(c: swap_launch.Call) -> i32 needs { Raw } {
+    Raw.launch(c.function, c.grid[0], c.grid[1], c.grid[2], c.block[0], c.block[1], c.block[2], c.dynamic_shared, c.cells[0], c.cells[1])
+}
+
+priv fn property(function: u64, which: i32) -> (i32, i32) needs { Raw } {
+    let value: i32 = -1
+    let code = Raw.property(mut value, which, function)
+    (code, value)
+}
+
+priv fn planned(s: swap_launch.Session, input: swap_launch.Buffer, output: swap_launch.Buffer) -> str {
+    let _ = s.plan(input, output, 2) catch { swap_launch.InvalidLaunch { why } => return why }
+    "planned"
+}
+
+priv fn given_up(mut s: swap_launch.Session, b: swap_launch.Buffer) -> str {
+    let _ = s.release(b) catch { swap_launch.InvalidLaunch { why } => return why }
+    "given up"
+}
+
+/// A module in the context, and a session of the contract that has accepted it.
+priv fn begin(image: swap_launch.Image, context: u64) -> swap_launch.Session needs { cuda.Api, Raw } fails { cuda.Refused, swap_launch.InvalidLaunch } {
+    let k80 = swap_launch.Device { die: 1, major: 3, minor: 7, threads_per_block: 1024, block_x: 1024, grid_x: 2147483647, shared_per_block: 49152, warp: 32 }
+    let s = swap_launch.Session.open(k80, context)?
+    let module = cuda.load_module(image.bytes.view_of())?
+    let function = cuda.find_function(module, image.entry)?
+    let (threads_per_block, shared_bytes, binary_version) = (property(function, 0).1, property(function, 1).1, property(function, 6).1)
+    s.load(image, swap_launch.Loaded { module, function, threads_per_block, shared_bytes, binary_version })?
+    s
+}
+
+priv fn stale(bytes: Vec<u8>) needs { cuda.Api, Raw, std.sys.Stdio } fails { cuda.Refused, swap_launch.InvalidLaunch } {
+    let image = swap_launch.check_image(bytes.view_of(), truthful(bytes, "swap"))?
+    cuda.init()?
+    let context = cuda.create_context(cuda.device(1)?, 0)?
+    let size = swap_launch.buffer_bytes(2)?
+    let blank: Vec<u8> = Vec.filled(size, 0x11u8)
+    let (at_input, at_output) = (cuda.alloc(size)?, cuda.alloc(size)?)
+
+    let s = begin(image, context)?
+    let (input, output) = (s.adopt(at_input, size)?, s.adopt(at_output, size)?)
+    let old = s.plan(input, output, 2)?
+    cuda.unload_module(s.unload()?)?
+    say("released module: ${planned(s, input, output)}")
+    say("released module: attribute ${property(old.function, 1).0}, launch ${send(old)}")
+
+    // The same image again. Its function has another handle, and the old plan is still of no use.
+    let t = begin(image, context)?
+    let (from, to) = (t.adopt(at_input, size)?, t.adopt(at_output, size)?)
+    say("stale plan: launch ${send(old)}")
+    // The same addresses in the same context, and still allocated. But another session handed out these two.
+    say("buffers of the first session: ${planned(t, input, output)}")
+    say("the same allocations, adopted again: ${planned(t, from, to)}")
+
+    cuda.copy_in(from.data().base, sample().view_of())?
+    cuda.copy_in(at_output, blank.view_of())?
+    let now = t.plan(from, to, 2)?
+    say("launch ${send(now)}")
+    let got: Vec<u8> = Vec.filled(512, 0u8)
+    cuda.copy_out(mut got, to.data().base)?
+    say("early read: ${if got.view_of().any({ b => b != 0x11 }) { "changed" } else { "as before the launch" }}")
+    cuda.synchronize()?
+    cuda.copy_out(mut got, to.data().base)?
+    say("after the wait: ${std.enc.hex_str(std.crypto.sha256(got))}")
+
+    // Freed, and then the driver gives out the address again.
+    cuda.free(t.release(to)?)?
+    let at_again = cuda.alloc(size)?
+    let again = t.adopt(at_again, size)?
+    say("freed output: the address is ${if at_again == at_output { "back" } else { "gone" }}")
+    say("freed output: ${planned(t, from, to)}, ${given_up(mut t, to)}")
+    say("the buffer that has its address: ${planned(t, from, again)}")
+    let at_last = cuda.alloc(size)?
+    let last = t.adopt(at_last, size)?
+    cuda.free(t.release(last)?)?
+
+    cuda.free(t.release(from)?)?
+    say("released input: ${planned(t, from, again)}")
+    say("released input: launch ${send(now)}")
+    say("released input: synchronize ${waited()}")
+    cuda.free(t.release(again)?)?
+    cuda.unload_module(t.unload()?)?
+    cuda.destroy_context(context)?
+
+    // The context ends and another one begins, with the same handle and an address from before.
+    let next = cuda.create_context(cuda.device(1)?, 0)?
+    let u = begin(image, next)?
+    let (at_first, at_second) = (cuda.alloc(size)?, cuda.alloc(size)?)
+    let (first, second) = (u.adopt(at_first, size)?, u.adopt(at_second, size)?)
+    say("next context: the handle is ${if next == context { "back" } else { "gone" }}, the address is ${if at_first == at_last { "back" } else { "gone" }}")
+    say("a buffer from before: ${planned(u, last, second)}, ${given_up(mut u, last)}")
+    say("the buffer that has its address: ${planned(u, first, second)}")
+    cuda.free(u.release(second)?)?
+    cuda.free(u.release(first)?)?
+    cuda.unload_module(u.unload()?)?
+    cuda.destroy_context(next)?
+}
+
+priv fn waited() -> i32 needs { cuda.Api } {
+    cuda.synchronize() catch { cuda.Refused { code } => return code }
+    0
+}

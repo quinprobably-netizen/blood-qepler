@@ -1,0 +1,155 @@
+namespace gpuc
+
+// Every public function that takes a kernel, code, slots or numbers has to answer. A trap would end
+// this test. The inputs are correct kernels and code with a few fields replaced by the numbers at
+// which something overflows or runs past a list.
+
+const EXTREMES: [u64; 24] = [
+    0, 1, 2, 3, 4, 7, 8, 63, 254, 255, 256, 257, 1023, 1024, 1025, 0x3ffff, 0x40000, 0xffffff, 0x1000000, 0x7fffffff, 0x80000000, 0xffffffff,
+    0x8000000000000000, std.u64.MAX,
+]
+
+priv fn some_number(mut state: u64) -> u64 {
+    let n = EXTREMES[roll(mut state, 24)]
+    // Next to it, too.
+    match roll(mut state, 4) { 0 if n > 0 => n - 1, 1 if n < std.u64.MAX => n + 1, _ => n }
+}
+
+priv fn some_node(mut state: u64) -> Node {
+    let (a, b, c) = (some_number(mut state), some_number(mut state), some_number(mut state))
+    match roll(mut state, 17) {
+        0 => .LaneX,
+        1 => .BlockX,
+        2 => .AsSigned(a),
+        3 => .XorImm { of: a, imm: b },
+        4 => .MulAdd { of: a, by: b, plus: c },
+        5 => .Load { buffer: a, index: b },
+        6 => .LoadPlus { buffer: a, index: b, plus: c },
+        7 => .Store { buffer: a, index: b, value: c },
+        8 => .SharedLoad(a),
+        9 => .SharedStore { index: a, value: b },
+        10 => .Barrier,
+        11 => .LeaveFrom { index: a, limit: b },
+        12 => .ShuffleXor1(a),
+        13 => .Scalar(a),
+        14 => .ToF32(a),
+        15 => .Mul(a, b),
+        _ => .Add(a, b),
+    }
+}
+
+/// The numbers of a node, some of them replaced.
+priv fn nudged(n: Node, mut state: u64) -> Node {
+    let x = some_number(mut state)
+    match n {
+        .MulAdd { of, by, plus } => match roll(mut state, 3) { 0 => .MulAdd { of: x, by, plus }, 1 => .MulAdd { of, by: x, plus }, _ => .MulAdd { of, by, plus: x } },
+        .LoadPlus { buffer, index, plus } => match roll(mut state, 3) { 0 => .LoadPlus { buffer: x, index, plus }, 1 => .LoadPlus { buffer, index: x, plus }, _ => .LoadPlus { buffer, index, plus: x } },
+        .Load { buffer, index } => if roll(mut state, 2) == 0 { .Load { buffer: x, index } } else { .Load { buffer, index: x } },
+        .Store { buffer, index, value } => match roll(mut state, 3) { 0 => .Store { buffer: x, index, value }, 1 => .Store { buffer, index: x, value }, _ => .Store { buffer, index, value: x } },
+        .LeaveFrom { index, limit } => if roll(mut state, 2) == 0 { .LeaveFrom { index: x, limit } } else { .LeaveFrom { index, limit: x } },
+        .XorImm { of, imm } => if roll(mut state, 2) == 0 { .XorImm { of: x, imm } } else { .XorImm { of, imm: x } },
+        _ => some_node(mut state),
+    }
+}
+
+test "extreme kernels and launches" {
+    let state: u64 = 0x9e3779b97f4a7c15
+    let bases: Vec<Kernel> = [pointwise(.S8, true), swap(), panel_sum(2, 6656, false), panel_sum(8, 845, true), panel_sum(3, 77, true)]
+    let (typed, launched, drafted, compiled): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for _ in 0..2000 {
+        let k = bases[roll(mut state, 5)].clone()
+        for _ in 0..roll(mut state, 3) {
+            let at = roll(mut state, k.nodes.len())
+            k.nodes[at] = nudged(k.nodes[at], mut state)
+        }
+        if roll(mut state, 8) == 0 { k.lanes = some_number(mut state) }
+        if roll(mut state, 8) == 0 { k.shared_words = some_number(mut state) }
+        if roll(mut state, 8) == 0 { k.params.truncate(roll(mut state, k.params.len())) }
+        if roll(mut state, 8) == 0 { k.nodes.truncate(roll(mut state, k.nodes.len())) }
+        let l = Launch { blocks: some_number(mut state), lanes: if roll(mut state, 2) == 0 { k.lanes } else { some_number(mut state) }, extents: [some_number(mut state) for _ in 0..k.params.len()] }
+        if (try { check(k)?.len() }) is .Ok(_) { typed += 1 }
+        if safe_with(k, l) is .None { launched += 1 }
+        if (try { compile_for(k, l)?.registers }) is .Ok(_) { compiled += 1 }
+        if (try { draft(k, some_number(mut state))?.len() }) is .Ok(_) { drafted += 1 }
+        let p = PanelSum { count: some_number(mut state), fours: some_number(mut state), guarded: roll(mut state, 2) == 0 }
+        let _ = answer_for(p, l)
+        let _ = exact_answer(p)
+    }
+    // The numbers reach all the way in.
+    assert typed > 200 && launched > 5 && drafted > 30 && compiled > 0
+}
+
+priv fn some_arg(mut state: u64) -> Arg {
+    let x = some_number(mut state)
+    match roll(mut state, 7) { 0 => .Absent, 1 => .Val(x), 2 => .Pair(x, some_number(mut state)), 3 => .Four(x), 4 => .Zero, 5 => .Bank(x), _ => .Imm(x) }
+}
+
+priv fn some_field(mut state: u64) -> Field {
+    let x = some_number(mut state)
+    match roll(mut state, 4) { 0 => .Absent, 1 => .Reg(x), 2 => .Bank(x), _ => .Imm(x) }
+}
+
+test "extreme code and slots" {
+    let state: u64 = 0xd1b54a32d192ed03
+    let bases = [lower(k)? for k in [pointwise(.S8, true), swap(), panel_sum(2, 845, true), panel_sum(3, 77, true)]]
+    let (sound, assigned, encoded): (u64, u64, u64) = (0, 0, 0)
+    for _ in 0..2000 {
+        let from = bases[roll(mut state, 4)].clone()
+        let regs = allocate(from, Limits { registers: 40, reserved: [1] }, 10000)?
+        let slots = place(from, regs)?
+        let code = from.clone()
+        for _ in 0..roll(mut state, 3) {
+            let at = roll(mut state, code.insts.len())
+            match roll(mut state, 6) {
+                0 => code.insts[at].d = some_arg(mut state),
+                1 => code.insts[at].a = some_arg(mut state),
+                2 => code.insts[at].b = some_arg(mut state),
+                3 => code.insts[at].c = some_arg(mut state),
+                4 => code.insts[at].carry = .Some(some_number(mut state)),
+                _ => code.insts[at].pred = .Some(some_number(mut state)),
+            }
+        }
+        match roll(mut state, 12) {
+            0 => code.fours.push(some_number(mut state)),
+            1 => code.pairs.push((some_number(mut state), some_number(mut state))),
+            2 => code.pins.push((some_number(mut state), some_number(mut state))),
+            3 => code.live_out.push(some_number(mut state)),
+            4 => code.classes.truncate(roll(mut state, code.classes.len())),
+            5 => code.insts.truncate(roll(mut state, code.insts.len())),
+            _ => {}
+        }
+        if roll(mut state, 3) == 0 { regs[roll(mut state, regs.len())] = some_number(mut state) }
+        if roll(mut state, 3) == 0 { slots[roll(mut state, slots.len())].a = some_field(mut state) }
+        if roll(mut state, 3) == 0 { slots[roll(mut state, slots.len())].b = some_field(mut state) }
+        if roll(mut state, 3) == 0 { slots[roll(mut state, slots.len())].d = some_field(mut state) }
+        let limits = Limits { registers: some_number(mut state), reserved: [some_number(mut state)] }
+        if (try {
+            check_code(code)?
+            0u64
+        }) is .Ok(_) { sound += 1 }
+        let _ = try { ranges(code)?.len() }
+        let _ = try { live_after(code)?.len() }
+        let _ = try { most_live(code)? }
+        let _ = try { allocate(code, limits, roll(mut state, 2000))?.len() }
+        let _ = try { fewest(code, [some_number(mut state)], 50)? }
+        if (try {
+            check_allocation(code, regs, limits)?
+            0u64
+        }) is .Ok(_) { assigned += 1 }
+        let _ = try {
+            replay_allocation(code, regs, limits)?
+            0u64
+        }
+        let order: Vec<u64> = [i for i in 0..code.insts.len()]
+        if order.len() > 0 && roll(mut state, 2) == 0 { order[roll(mut state, order.len())] = some_number(mut state) }
+        let _ = try { reorder(code, order)?.insts.len() }
+        let _ = try { recognise(code, slots)?.regs.len() }
+        let _ = try { seal(slots)?.len() }
+        for x in slots {
+            let _ = render(x)
+            if (try { encode(x)? }) is .Ok(_) { encoded += 1 }
+        }
+        let _ = try { decode(some_number(mut state))? }
+    }
+    assert sound > 200 && assigned > 30 && encoded > 300
+}

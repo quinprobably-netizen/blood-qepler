@@ -1,0 +1,47 @@
+/// Printed by golden.py from validation/panels.py. Do not edit.
+namespace dual
+
+/// A whole request: its size (lanes, words or float4 outputs) and the CRC-32 of its inputs and result.
+@derive(Copy)
+struct Golden {
+    kernel: Kernel
+    size: u64
+    panels: u64
+    given: u32
+    want: u32
+}
+
+const GOLDEN: [Golden; 32] = [
+    Golden { kernel: Kernel.Dequant, size: 2, panels: 1, given: 0xb4c53a96, want: 0xb4755e00 },
+    Golden { kernel: Kernel.Dequant, size: 3, panels: 1, given: 0x3381993e, want: 0x4ab9040e },
+    Golden { kernel: Kernel.Dequant, size: 33, panels: 1, given: 0xdbab3b97, want: 0xf232b9d1 },
+    Golden { kernel: Kernel.Dequant, size: 1025, panels: 1, given: 0xf9a0eccf, want: 0xd8bf301c },
+    Golden { kernel: Kernel.Dequant, size: 2047, panels: 1, given: 0x1514a041, want: 0x17310c86 },
+    Golden { kernel: Kernel.Dequant, size: 2048, panels: 1, given: 0x85bdb500, want: 0xfdf2939b },
+    Golden { kernel: Kernel.Offset, size: 2, panels: 1, given: 0x2a200b6c, want: 0x65164e31 },
+    Golden { kernel: Kernel.Offset, size: 3, panels: 1, given: 0x4286f7b2, want: 0x7a1f470e },
+    Golden { kernel: Kernel.Offset, size: 33, panels: 1, given: 0xa95e4dee, want: 0xa204aafd },
+    Golden { kernel: Kernel.Offset, size: 1025, panels: 1, given: 0xacfa009c, want: 0xd3c1cf3f },
+    Golden { kernel: Kernel.Offset, size: 2047, panels: 1, given: 0xf0da9173, want: 0x5a09c81b },
+    Golden { kernel: Kernel.Offset, size: 2048, panels: 1, given: 0xb00b07f6, want: 0xdc3558d9 },
+    Golden { kernel: Kernel.UnsignedWeight, size: 2, panels: 1, given: 0xbb30ec44, want: 0x2f53ddf2 },
+    Golden { kernel: Kernel.UnsignedWeight, size: 3, panels: 1, given: 0x390ad1df, want: 0x0ff0c32f },
+    Golden { kernel: Kernel.UnsignedWeight, size: 33, panels: 1, given: 0x6e04e545, want: 0x7b2de598 },
+    Golden { kernel: Kernel.UnsignedWeight, size: 1025, panels: 1, given: 0x18ce6927, want: 0x7afc6f30 },
+    Golden { kernel: Kernel.UnsignedWeight, size: 2047, panels: 1, given: 0x85d8254b, want: 0x13e310cb },
+    Golden { kernel: Kernel.UnsignedWeight, size: 2048, panels: 1, given: 0x30e26897, want: 0x1176f535 },
+    Golden { kernel: Kernel.UnsignedOffset, size: 2, panels: 1, given: 0xe0067a9d, want: 0xfb6e0e37 },
+    Golden { kernel: Kernel.UnsignedOffset, size: 3, panels: 1, given: 0x4c7ebcaa, want: 0xdb9df0db },
+    Golden { kernel: Kernel.UnsignedOffset, size: 33, panels: 1, given: 0xd1abb6b9, want: 0x4fd7e5d1 },
+    Golden { kernel: Kernel.UnsignedOffset, size: 1025, panels: 1, given: 0x33726e43, want: 0xd124a61c },
+    Golden { kernel: Kernel.UnsignedOffset, size: 2047, panels: 1, given: 0x37984e76, want: 0x40e30fda },
+    Golden { kernel: Kernel.UnsignedOffset, size: 2048, panels: 1, given: 0xd32239f4, want: 0x7a63fc38 },
+    Golden { kernel: Kernel.Swap, size: 128, panels: 1, given: 0x30f31e9a, want: 0x4a6c05b1 },
+    Golden { kernel: Kernel.Swap, size: 192, panels: 1, given: 0x6e8e534b, want: 0xd0390bb4 },
+    Golden { kernel: Kernel.Swap, size: 448, panels: 1, given: 0xc6081001, want: 0xe049d182 },
+    Golden { kernel: Kernel.Swap, size: 4160, panels: 1, given: 0x4052b30b, want: 0x8fa45c7a },
+    Golden { kernel: Kernel.Panels, size: 257, panels: 2, given: 0xfebc4c11, want: 0x01678e7b },
+    Golden { kernel: Kernel.Panels, size: 513, panels: 8, given: 0xa9884683, want: 0xb55d0ea6 },
+    Golden { kernel: Kernel.Panels, size: 6656, panels: 2, given: 0x6d0a4d3b, want: 0xc91f4a48 },
+    Golden { kernel: Kernel.Panels, size: 845, panels: 8, given: 0xc721e231, want: 0x87edb82c }
+]

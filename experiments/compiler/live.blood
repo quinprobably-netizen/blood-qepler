@@ -1,0 +1,46 @@
+namespace gpuc
+
+/// Instruction i reads at time 2i and writes at 2i + 1. A value holds its register from its
+/// write to its last read, so the last reader may write the same register.
+@derive(Copy, Eq)
+pub struct Range { pub from: u64, pub to: u64 }
+
+pub fn Range.overlaps(a: Range, b: Range) -> bool { a.from <= b.to && b.from <= a.to }
+
+/// One range per value. A value nobody reads holds its register at its write only. Values that
+/// leave the code are read by the last instruction.
+pub fn ranges(code: Code) -> Vec<Range> fails { Refused } {
+    check_code(code)?
+    let out = Vec.filled(code.classes.len(), Range { from: 0, to: 0 })
+    for at in 0..code.insts.len() {
+        let e = code.insts[at].effects()
+        for v in e.reads { out[v].to = 2 * at }
+        for v in e.writes { out[v] = Range { from: 2 * at + 1, to: 2 * at + 1 } }
+    }
+    for v in code.live_out { out[v].to = 2 * (code.insts.len() - 1) }
+    out
+}
+
+/// Registers holding a value that is still needed after each instruction.
+pub fn live_after(code: Code) -> Vec<u64> fails { Refused } {
+    let all = ranges(code)?
+    let out: Vec<u64> = []
+    for at in 0..code.insts.len() {
+        let n: u64 = 0
+        for v in 0..all.len() { if code.classes[v] == .Word && all[v].from <= 2 * at + 1 && all[v].to > 2 * at + 1 { n += 1 } }
+        out.push(n)
+    }
+    out
+}
+
+/// The most registers in use at one time. No assignment can use fewer.
+pub fn most_live(code: Code) -> u64 fails { Refused } {
+    let all = ranges(code)?
+    let most: u64 = 0
+    for at in 0..code.insts.len() {
+        let n: u64 = 0
+        for v in 0..all.len() { if code.classes[v] == .Word && all[v].from <= 2 * at + 1 && all[v].to >= 2 * at + 1 { n += 1 } }
+        most = std.num.max(most, n)
+    }
+    most
+}

@@ -1,0 +1,397 @@
+namespace launch
+
+// What a request does when it cannot know: whether the kernel still runs,
+// whether a failed call made something, whether a plan is its own. The fake and
+// the helpers are those of session_tests.blood.
+
+// Plays the host, but answers call `at` with a reply of the wrong kind after
+// the fake has done the work.
+priv fn attempt_garbled(at: u64, hits: Vec<Hit>) -> Seen {
+    let fake = vendor()
+    fake.hits = hits.clone()
+    let s = Session.begin(sample())
+    let result = loop {
+        match move Session.next(move s) {
+            .Ask { call, pending } => {
+                let reply = try fake.answer(call)
+                if fake.log.len() == at && reply.is_ok() { reply = .Ok(.Bytes([])) }
+                s = Pending.settle(move pending, move reply)
+            }
+            .Finished(result) => break result
+        }
+    }
+    Seen { result: move result, live: fake.live(), log: fake.log.clone(), complaints: fake.complaints.clone() }
+}
+
+priv fn calls(seen: Seen, name: Name) -> u64 {
+    let n: u64 = 0
+    for event in seen.log {
+        if event.name == name { n += 1 }
+    }
+    n
+}
+
+test "driver unwind: an unreadable launch reply is waited for" {
+    let seen = attempt_garbled(16, [])
+    let .Err(fault) = seen.result else { assert false; return }
+    assert fault.first == Trouble { step: .Launch, cause: .Refused("unexpected reply") }
+    assert fault.cleanup.len() == 0 && fault.quarantined
+    // One synchronize directly after the launch, then the five releases.
+    assert seen.log.len() == 22 && seen.log[16].name == .Synchronize
+    assert calls(seen, .Synchronize) == 1 && calls(seen, .Free) == 3
+    assert seen.live == 0 && seen.complaints.len() == 0
+}
+
+test "driver unwind: a launch nobody can wait for keeps its memory" {
+    // The launch started the kernel and reported a failure, or answered
+    // something unreadable. Then the synchronize fails, or is unreadable too.
+    for garbled in [false, true] {
+        let hits: Vec<Hit> = [Hit { at: 17, code: 719 }]
+        if !garbled { hits.push(Hit { at: 16, code: 700, late: true }) }
+        let seen = if garbled { attempt_garbled(16, hits) } else { attempt_hits(hits) }
+        let .Err(fault) = seen.result else { assert false; return }
+        let cause: Cause = if garbled { .Refused("unexpected reply") } else { .Driver(700) }
+        assert fault.first == Trouble { step: .Launch, cause: move cause }
+        assert fault.cleanup.len() == 6 && fault.quarantined
+        assert fault.cleanup[0] == Trouble { step: .Sync, cause: .Driver(719) }
+        assert fault.cleanup.slice(1, 6) == withheld()
+        assert seen.log.len() == 17 && seen.live == 5 && seen.complaints.len() == 0
+    }
+    let seen = attempt_garbled(17, [Hit { at: 16, code: 700, late: true }])
+    let .Err(fault) = seen.result else { assert false; return }
+    assert fault.first == Trouble { step: .Launch, cause: .Driver(700) }
+    assert fault.cleanup[0] == Trouble { step: .Sync, cause: .Refused("unexpected reply") }
+    assert fault.cleanup.slice(1, 6) == withheld()
+    assert fault.quarantined && seen.log.len() == 17 && seen.live == 5
+}
+
+test "driver unwind: an unreadable synchronize is not tried again" {
+    let seen = attempt_garbled(17, [])
+    let .Err(fault) = seen.result else { assert false; return }
+    assert fault.first == Trouble { step: .Sync, cause: .Refused("unexpected reply") }
+    assert fault.cleanup == withheld() && fault.quarantined
+    assert calls(seen, .Synchronize) == 1 && seen.log.len() == 17 && seen.live == 5
+}
+
+test "driver unwind: a failed acquisition is in doubt unless it was never made" {
+    let at: Vec<u64> = [7, 8, 10, 11, 12]
+    for k in at {
+        // The same status, whether or not the driver made something. A session
+        // that tells them apart has read more than the status.
+        let faults: Vec<Fault> = []
+        for late in [false, true] {
+            let seen = attempt_hits([Hit { at: k, code: 2, late }])
+            let .Err(fault) = seen.result else { assert false; return }
+            assert fault.quarantined && fault.cleanup.len() == 0
+            assert seen.live == (if late { 1u64 } else { 0 }) && seen.complaints.len() == 0
+            faults.push(fault.clone())
+        }
+        assert faults[0] == faults[1]
+        // The layer never asked the driver, so nothing can be held.
+        let seen = attempt_hits([Hit { at: k, code: NOT_CALLED }])
+        let .Err(fault) = seen.result else { assert false; return }
+        assert fault.first.cause == .Driver(NOT_CALLED) && !fault.quarantined && seen.live == 0
+    }
+    // Anywhere else that code excuses nothing.
+    for k in [16u64, 17, 21, 25] {
+        let seen = attempt_hits([Hit { at: k, code: NOT_CALLED }])
+        let .Err(fault) = seen.result else { assert false; return }
+        assert fault.quarantined == (k != 16)
+        assert calls(seen, .Synchronize) == 1
+    }
+}
+
+// Plays the host until the launch is due, then hands over the open session.
+priv fn before_launch(mut fake: Fake) -> Machine {
+    let s = Session.begin(sample())
+    for _ in 0..15 {
+        match move Session.next(move s) {
+            .Ask { call, pending } => { s = Pending.settle(move pending, try fake.answer(call)) }
+            .Finished(_) => {
+                assert false
+                s = Session.begin(sample())
+            }
+        }
+    }
+    let Session { m } = move s
+    m
+}
+
+priv fn finish(move m: Machine, mut fake: Fake) -> Result<Vec<f32>, Fault> {
+    let s = Session { m: move m }
+    loop {
+        match move Session.next(move s) {
+            .Ask { call, pending } => { s = Pending.settle(move pending, try fake.answer(call)) }
+            .Finished(result) => return result
+        }
+    }
+}
+
+// Every way a plan can differ from the one that belongs to `good`.
+priv fn spoofs(good: Launch) -> Vec<Launch> {
+    let list: Vec<Launch> = []
+    for i in 0..22 {
+        let l = good.clone()
+        match i {
+            0 => l.session += 1
+            1 => l.args.q += 1
+            2 => l.args.x = good.args.out
+            3 => l.args.out = good.args.x
+            4 => l.args.out += 4
+            5 => l.args.q = 0
+            6 => l.args.out = std.u64.MAX - 3
+            7 => l.grid[0] = 2
+            8 => l.grid[1] = 0
+            9 => l.grid[2] = 9
+            10 => l.block[0] = 0
+            11 => l.block[0] += 1
+            12 => l.block[0] = std.u32.MAX
+            13 => l.block[0] = 0x40000001
+            14 => l.block[1] = 2
+            15 => l.block[2] = 0
+            16 => l.offsets[0] = 4
+            17 => l.offsets[1] = 12
+            18 => l.offsets[3] = 99
+            19 => l.args.scale = std.f32.NAN
+            20 => l.args.scale = std.f32.from_bits(0x7f800000)
+            _ => l.args.scale = std.f32.from_bits(0xff800000)
+        }
+        list.push(move l)
+    }
+    list
+}
+
+test "driver unwind: a spoofed launch never reaches the driver" {
+    let fake = vendor()
+    let m = before_launch(mut fake)
+    let good = m.launch.clone().unwrap_or(empty_launch())
+    let list = spoofs(good)
+    let bad: Vec<str> = []
+    for i in 0..list.len() {
+        let fake = vendor()
+        let m = before_launch(mut fake)
+        m.launch = .Some(list[i].clone())
+        let result = finish(move m, mut fake)
+        let .Err(fault) = result else { bad.push("$i: published"); continue }
+        if fault.first.step != .Launch || !(fault.first.cause is .Refused(_)) { bad.push("$i: wrong first error") }
+        // Refused here, so nothing runs and nothing is in doubt.
+        if fault.cleanup.len() != 0 || fault.quarantined { bad.push("$i: in doubt") }
+        if fake.log.len() != 20 || fake.log[15].name != .Free { bad.push("$i: wrong calls") }
+        if fake.live() != 0 || fake.complaints.len() != 0 { bad.push("$i: leaked") }
+    }
+    assert std.text.join(bad, "; ") == ""
+    // The control: the same path with its own plan.
+    assert finish(move m, mut fake).is_ok() && fake.log.len() == 25
+}
+
+priv fn empty_launch() -> Launch {
+    Launch {
+        session: 0
+        grid: [0, 0, 0]
+        block: [0, 0, 0]
+        args: Values { q: 0, scale: 0.0, x: 0, out: 0 }
+        offsets: [0, 0, 0, 0]
+    }
+}
+
+test "driver unwind: a session that lost its plan or its output still says so" {
+    let fake = vendor()
+    let m = before_launch(mut fake)
+    m.launch = .None
+    let .Err(fault) = finish(move m, mut fake) else { assert false; return }
+    assert fault.first == Trouble { step: .Launch, cause: .Refused("nothing planned") }
+    assert !fault.quarantined && fake.live() == 0
+
+    let idle = Machine { case: sample(), stage: .Unwind, registry: Registry.new(), troubles: [] }
+    let .Err(fault) = finish(move idle, mut fake) else { assert false; return }
+    assert fault.first == Trouble { step: .Verify, cause: .Refused("finished without output") }
+}
+
+test "driver unwind: misplaced memory closes the registry in doubt" {
+    // Allocations of 1,000 bytes beside one at 0x10000: address, length, accepted.
+    let rows: Vec<(u64, u64, bool)> = [
+        (0x10000 - 1000, 1000, true),
+        (0x10000 - 999, 1000, false),
+        (0x10000 + 999, 1000, false),
+        (0x10000 + 1000, 1000, true),
+        (0x10000 + 10, 10, false),
+        (0x10000 - 10, 5000, false),
+        (std.u64.MAX - 1000, 1000, true),
+        (std.u64.MAX - 999, 1000, false),
+        (std.u64.MAX, 1000, false),
+        (0x20000, std.u64.MAX, false),
+    ]
+    for row in rows {
+        // Beside the newest allocation, then beside an older one.
+        for older in [false, true] {
+            let r = Registry.new()
+            r.adopt(.Context, 77, 0)?
+            r.adopt(.Memory(.Q), 0x10000, 1000)?
+            if older { r.adopt(.Memory(.X), 0x900000, 1000)? }
+            let role: Role = .Out
+            assert (try r.adopt(.Memory(role), row.0, row.1)).is_ok() == row.2
+            assert r.closed == !row.2 && r.unsure == !row.2
+            // What the driver handed out goes back once, either way.
+            assert r.take() == .Some(Owned { kind: .Memory(role), handle: row.0, bytes: row.1 })
+        }
+    }
+}
+
+test "driver unwind: the registry admits only its own launch" {
+    let r = Registry.new()
+    r.adopt(.Context, 77, 0)?
+    r.adopt(.Memory(.Q), 0x10000, 512 + 3)?
+    r.adopt(.Memory(.X), 0x20000, 512 + 12)?
+    r.adopt(.Memory(.Out), 0x30000, 512 + 12)?
+    let d = Device { session: 77, major: 3, minor: 7, limit: 1024 }
+    let good = plan(d, Buffers { q: r.span(.Q)?, scale: 0.5, x: r.span(.X)?, out: r.span(.Out)? }, 3)?
+    assert !refused(r, good)
+    let admitted: Vec<u64> = []
+    let list = spoofs(good)
+    for i in 0..list.len() {
+        if !refused(r, list[i]) { admitted.push(i) }
+    }
+    assert admitted == []
+
+    // Its own addresses, but nothing a float can be read from.
+    r = Registry.new()
+    r.adopt(.Context, 77, 0)?
+    r.adopt(.Memory(.Q), 0x10000, 512 + 3)?
+    r.adopt(.Memory(.X), 0x20002, 512 + 12)?
+    r.adopt(.Memory(.Out), 0x30000, 512 + 12)?
+    good.args.x = 0x20102
+    assert refused(r, good)
+}
+
+test "driver unwind: more than 1024 lanes are refused in memory that would hold them" {
+    let r = Registry.new()
+    r.adopt(.Context, 77, 0)?
+    r.adopt(.Memory(.Q), 0x10000, 512 + 2000)?
+    r.adopt(.Memory(.X), 0x20000, 512 + 8000)?
+    r.adopt(.Memory(.Out), 0x30000, 512 + 8000)?
+    let d = Device { session: 77, major: 3, minor: 7, limit: 1024 }
+    let launch = plan(d, Buffers { q: r.span(.Q)?, scale: 0.5, x: r.span(.X)?, out: r.span(.Out)? }, 1024)?
+    assert !refused(r, launch)
+    launch.block[0] = 1025
+    assert refused(r, launch)
+}
+
+// The suite is only as good as what its fake objects to.
+test "driver unwind: the fake objects to what no session should do" {
+    let fake = vendor()
+    let m = before_launch(mut fake)
+    let function = m.function
+    let good = m.launch.clone().unwrap_or(empty_launch())
+    let missed: Vec<u64> = []
+    let list = spoofs(good)
+    for i in 0..list.len() {
+        let other = vendor()
+        let _ = before_launch(mut other)
+        let reply = try other.answer(.Launch { function, launch: list[i].clone() })
+        if reply.is_ok() || other.complaints.len() != 1 { missed.push(i) }
+    }
+    assert missed == []
+
+    // Releases while the kernel may run, and a second launch.
+    assert (try fake.answer(.Launch { function, launch: good.clone() })).is_ok()
+    for call in [Call.Free(OUT), .Unload(MOD), .DestroyContext(CTX)] {
+        let other = fake.clone()
+        let _ = try other.answer(call)
+        assert other.complaints == ["release while the kernel may run"]
+    }
+    let twice = fake.clone()
+    assert (try twice.answer(.Launch { function, launch: good })).is_err()
+
+    // A retry of the first call. A second request is one only if it was announced.
+    for requests in [1u64, 2] {
+        let other = vendor()
+        other.requests = requests
+        other.hits = [Hit { at: 1, code: 100 }]
+        assert (try other.answer(.Init)).is_err()
+        assert (try other.answer(.Init)).is_ok()
+        assert other.complaints.len() == (if requests == 1 { 1u64 } else { 0 })
+    }
+}
+
+// Answers one call with the wrong kind of reply after the driver has done it.
+priv layer Driver.Garbled(at: u64): Driver needs { Driver, Driver.FakeControl } {
+    fn call(call: Call) -> Reply fails { DriverError } {
+        let turn = Driver.FakeControl.look().log.len() + 1
+        let reply = Driver.call(call)?
+        if turn == at { .Bytes([]) } else { reply }
+    }
+    ..
+}
+
+test "driver service: an unreadable launch or synchronize ends the process's work" {
+    for row in [(16u64, 22u64, 0u64), (17, 17, 5)] {
+        provide { Driver.Fake(vendor()), Driver.Garbled(row.0) } {
+            let .Err(first) = try run(sample()) else { assert false; return }
+            assert first.quarantined && Driver.quarantined()
+            let .Err(second) = try run(sample()) else { assert false; return }
+            assert second.quarantined && second.first.step == .Check
+            let seen = Driver.FakeControl.look()
+            assert seen.log.len() == row.1 && seen.live() == row.2 && seen.complaints.len() == 0
+        }
+    }
+}
+
+test "driver service: a failed synchronize or acquisition ends the process's work" {
+    for row in [(7u64, 7u64), (12, 16), (17, 17)] {
+        let fake = vendor()
+        fake.hits = [Hit { at: row.0, code: 719, late: true }]
+        provide { Driver.Fake(move fake) } {
+            let .Err(first) = try run(sample()) else { assert false; return }
+            assert first.quarantined && first.first.cause == .Driver(719)
+            let .Err(second) = try run(sample()) else { assert false; return }
+            assert second.quarantined && second.first.step == .Check
+            let seen = Driver.FakeControl.look()
+            assert seen.log.len() == row.1 && seen.live() > 0 && seen.complaints.len() == 0
+        }
+    }
+}
+
+test "driver service: a quarantined driver is not called" {
+    provide { Driver.Fake(vendor()) } {
+        Driver.quarantine()
+        let .Err(e) = try Driver.call(.Init) else { assert false; return }
+        assert e.code == NOT_CALLED && Driver.FakeControl.look().log.len() == 0
+    }
+}
+
+// A layer that distrusts its driver for a reason of its own.
+priv layer Driver.Wary: Driver needs { Driver } {
+    fn call(call: Call) -> Reply fails { DriverError } {
+        let release = call is .DestroyContext(_)
+        let reply = Driver.call(call)?
+        if release { Driver.quarantine() }
+        reply
+    }
+    ..
+}
+
+test "driver service: a fault reports a latch that the layer set" {
+    let fake = vendor()
+    fake.hits = [Hit { at: 14, code: 1 }]
+    provide { Driver.Fake(move fake), Driver.Wary } {
+        let .Err(fault) = try run(sample()) else { assert false; return }
+        assert fault.first == Trouble { step: .CopyIn(.X), cause: .Driver(1) }
+        assert fault.cleanup.len() == 0 && fault.quarantined && Driver.quarantined()
+    }
+}
+
+// A layer whose latch does not hold.
+priv layer Driver.Forgetful: Driver needs { Driver } {
+    fn quarantine() {}
+    fn quarantined() -> bool { false }
+    ..
+}
+
+test "driver service: a fault stays in doubt when the layer forgets" {
+    let fake = vendor()
+    fake.hits = [Hit { at: 25, code: 9 }]
+    provide { Driver.Fake(move fake), Driver.Forgetful } {
+        let .Err(fault) = try run(sample()) else { assert false; return }
+        assert fault.first == Trouble { step: .Destroy, cause: .Driver(9) } && fault.quarantined
+    }
+}

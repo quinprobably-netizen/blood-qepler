@@ -1,0 +1,7 @@
+namespace q8link
+
+/// The worker without the lock, to be linked against the 14 real names under a library name that nothing provides.
+/// steps.sh looks at its imports and widths, never starts it and deletes it.
+pub fn main() -> u8 {
+    provide { std.sys.Host, cuda.Api, q8bind.Api } { q8bind.serve(std.os.args().view_of()) }
+}

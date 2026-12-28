@@ -1,0 +1,104 @@
+namespace sm37
+
+// Expected instruction words are copied from evidence/sm37/*.sass, not computed here.
+
+priv fn sample(symbol: str, input: ByteInput, last: Step) -> Program {
+    Program { symbol: symbol.clone(), input, steps: [.ScaleF32, last] }
+}
+
+priv fn read_u64(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 { v |= b[at + i].to_u64() << (8 * i) }
+    v
+}
+
+/// The 24 code words, found through the section table rather than a fixed file offset.
+priv fn code_words(image: std.bytes.Bytes) -> Vec<u64> {
+    let b = image.view_of()
+    let text = read_u64(b, 40) + 8 * 64
+    assert read_u64(b, text + 32) == 192
+    let at = read_u64(b, text + 24)
+    let out: Vec<u64> = []
+    for i in 0..24 { out.push(read_u64(b, at + 8 * i)) }
+    out
+}
+
+priv fn changed_offsets(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..24 { if a[i] != b[i] { out.push(8 * i) } }
+    out
+}
+
+priv fn letters(n: u64) -> str {
+    let s: str = ""
+    for _ in 0..n { s.push("q") }
+    s
+}
+
+priv fn refused(p: Program) -> bool {
+    let _ = compile(p) catch { Unsupported { .. } => return true }
+    false
+}
+
+test "program family" {
+    let signed_mul = code_words(compile(sample("fresh_kernel", .Signed, .MulF32))?)
+    let signed_add = code_words(compile(sample("fresh_kernel", .Signed, .AddF32))?)
+    let unsigned_mul = code_words(compile(sample("fresh_kernel", .Unsigned, .MulF32))?)
+    let unsigned_add = code_words(compile(sample("fresh_kernel", .Unsigned, .AddF32))?)
+
+    let last: Vec<u64> = [0x78]
+    let sign: Vec<u64> = [0x38, 0x68]
+    assert changed_offsets(signed_mul, signed_add) == last
+    assert changed_offsets(unsigned_mul, unsigned_add) == last
+    assert changed_offsets(signed_mul, unsigned_mul) == sign
+    assert changed_offsets(signed_add, unsigned_add) == sign
+    assert signed_mul[15] == 0xe3400000021c0002
+    assert signed_add[15] == 0xe2c00000021c0002
+    assert signed_mul[7] == 0xc1800000001c0808
+    assert unsigned_mul[7] == 0xc0800000001c0808
+    assert signed_mul[13] == 0xe5c00000011c9802
+    assert unsigned_mul[13] == 0xe5c00000011c1802
+
+    for name in ["z", "__", "a_much_longer_symbol", letters(63)] {
+        assert code_words(compile(sample(name, .Signed, .MulF32))?) == signed_mul
+        assert code_words(compile(sample(name, .Unsigned, .AddF32))?) == unsigned_add
+    }
+
+    assert compile(sample("dequant", .Signed, .MulF32))?.view_of() == image("dequant", true, false).view_of()
+    assert compile(sample("offset", .Signed, .AddF32))?.view_of() == image("offset", true, true).view_of()
+    assert compile(sample("unsigned_weight", .Unsigned, .MulF32))?.view_of() == image("unsigned_weight", false, false).view_of()
+    assert compile(sample("unsigned_offset", .Unsigned, .AddF32))?.view_of() == image("unsigned_offset", false, true).view_of()
+}
+
+test "program names" {
+    // ptxas refuses a lone underscore. It also shares the string "_param" with its own
+    // table entry, so this writer's bytes would differ from the reference.
+    for name in ["", "_", "_param", "A", "dequanT", "a1", "a b", "a ", "a.b", "a\n", "a\0", "a/b", "é", letters(64), letters(300)] {
+        assert refused(sample(name, .Signed, .MulF32))
+        assert refused(sample(name, .Unsigned, .AddF32))
+    }
+    for name in ["a", "__", "_a", "param", "text", letters(63)] {
+        assert !refused(sample(name, .Signed, .MulF32))
+    }
+}
+
+test "program order" {
+    let orders: Vec<Vec<Step>> = [
+        [],
+        [.ScaleF32],
+        [.MulF32],
+        [.AddF32],
+        [.MulF32, .ScaleF32],
+        [.AddF32, .ScaleF32],
+        [.ScaleF32, .ScaleF32],
+        [.MulF32, .AddF32],
+        [.ScaleF32, .MulF32, .AddF32],
+        [.ScaleF32, .AddF32, .MulF32],
+        [.ScaleF32, .ScaleF32, .MulF32],
+        [.ScaleF32, .MulF32, .MulF32],
+    ]
+    for steps in orders {
+        assert refused(Program { symbol: "fresh_kernel", input: .Signed, steps: steps.clone() })
+        assert refused(Program { symbol: "fresh_kernel", input: .Unsigned, steps: steps.clone() })
+    }
+}

@@ -1,0 +1,107 @@
+namespace swapbind
+
+// What can go wrong, and what that means for the request and for the process.
+//
+// A request is a transaction: whatever it got from the driver it gives back, once, before `run` returns. Two things
+// outlive it. What could not be given back stays with the process until that ends (`Cause.Kept`). And after some
+// troubles the process itself is no longer good for another request (`Fault.quarantined`).
+
+/// The two allocations of a request.
+@derive(Copy, Eq, Show)
+pub enum Role { Input, Output }
+
+/// Where a request was. `Check`, `Plan`, `Verify` and `Publish` run on the host.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Check
+    Init
+    Device
+    /// What the driver says about the die. Nothing is held yet.
+    Qualify
+    Open
+    Load
+    Find
+    /// What the driver says about the function.
+    Describe
+    Allocate(Role)
+    /// The copy to the device, and the look at what arrived.
+    Write(Role)
+    Plan
+    Launch
+    Wait
+    Read(Role)
+    Verify
+    Free(Role)
+    Unload
+    Close
+    /// Everything has been given back. What is left is to pass the result on.
+    Publish
+}
+
+@derive(Eq, Show)
+pub enum Cause {
+    /// The driver's own status, or 999 for a negative one.
+    Driver(i32)
+    /// Turned down here, by the binding or by the launch contract. The driver may be fine.
+    Refused(str)
+    /// The driver reported success, but what it gave is missing or cannot be right.
+    Contradiction(str)
+    /// Not given back, and why. Only the end of the process returns it.
+    Kept(str)
+    /// The caller wanted the request to end.
+    Stopped
+}
+
+@derive(Eq, Show)
+pub struct Trouble {
+    pub step: Step
+    pub cause: Cause
+}
+
+/// Why there is no result. Whatever could be given back has been, once.
+@derive(Eq, Show)
+pub struct Fault {
+    /// Never replaced by what cleanup ran into afterwards.
+    pub first: Trouble
+    pub cleanup: Vec<Trouble>
+    /// This process gets nothing more from the driver, and only its end is sure to return everything.
+    pub quarantined: bool
+}
+
+priv const LATCHED: str = "this process is quarantined"
+
+priv fn refused(step: Step, why: str) -> Trouble { Trouble { step, cause: .Refused(why.clone()) } }
+
+priv fn contradiction(step: Step, why: str) -> Trouble { Trouble { step, cause: .Contradiction(why.clone()) } }
+
+/// A driver status, as the binding passes it on.
+priv fn blame(step: Step, code: i32) -> Trouble {
+    if code == cuda.NOT_CALLED { return refused(step, "the binding made no call") }
+    Trouble { step, cause: .Driver(code) }
+}
+
+/// Whether the process has to end after this trouble.
+priv fn needs_restart(t: Trouble) -> bool {
+    match t.cause {
+        .Refused(_) => false
+        .Contradiction(_) | .Kept(_) => true
+        .Driver(code) => !is_turned_down(t.step, code)
+        .Stopped => leaves_copies_unchecked(t.step)
+    }
+}
+
+/// The only errors after which a driver counts as usable: no device, or no such device, before anything is held (100 and
+/// 101). Everywhere else an error denies what the driver has just given out, or leaves open what the process holds, or
+/// means nothing. That includes 701, a launch that did not occur for want of resources: the driver may say so of one that
+/// did, and a launch that needs too much was wrong anyway. A new process is a cheap answer to all that.
+priv fn is_turned_down(step: Step, code: i32) -> bool {
+    match step {
+        .Init | .Device => code is 100 | 101
+        _ => false
+    }
+}
+
+/// Whether a stop here comes between a copy or a launch and the comparison that would show whether it did its work. Nobody
+/// will compare now, so nobody can say that nothing was lost. At `Launch` everything sent has been compared, and at
+/// `Publish` everything that came back. A stop right before the first copy counts too, which costs a process and no more.
+priv fn leaves_copies_unchecked(step: Step) -> bool { step is .Write(_) | .Wait | .Read(_) | .Verify }

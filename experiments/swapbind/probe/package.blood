@@ -1,0 +1,13 @@
+Package {
+    name: "swapprobe"
+    entry: "swapprobe.main"
+    ffi: Ffi {
+        symbols: ["cuFuncGetAttribute", "k80_launch_swap", "k80_fake_driver", "swapprobe_latch_on_sigterm", "swapprobe_stop_on_sigterm", "swapprobe_stopped"]
+        linux: Link { c_sources: ["latch.c"] }
+    }
+    deps: [
+        Dep { name: "swapbind", source: .Path { path: "../bind" }, allow_ffi: true }
+        Dep { name: "swap_launch", source: .Path { path: "../../swap/launch" } }
+        Dep { name: "cuda", source: .Path { path: "../../../driver/cuda" }, allow_ffi: true }
+    ]
+}

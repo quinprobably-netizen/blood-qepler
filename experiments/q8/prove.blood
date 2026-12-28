@@ -1,0 +1,154 @@
+namespace q8
+
+// Follow every register of a graph by meaning. Nothing here knows how `lower` built it.
+
+/// What a register holds. Panel(k, lane) is one loaded float, Sum(k, lane) is ((p0 + p1) + p2) + ... + pk.
+@derive(Copy, Eq)
+priv enum Held {
+    Unset
+    Stack
+    Block
+    Thread
+    VectorSize
+    Vector
+    Low(u32)
+    High(u32)
+    Panel(u32, u32)
+    Sum(u32, u32)
+}
+
+/// Registers available to a graph. ptxas needs 37 at most here.
+const REGISTERS: u32 = 63
+
+priv fn number(o: Operand) -> u32 fails { Unsupported } {
+    match o {
+        .Reg(n) if n < REGISTERS => n,
+        _ => fail Unsupported {},
+    }
+}
+
+/// First register of an aligned group.
+priv fn group(o: Operand, size: u32) -> u32 fails { Unsupported } {
+    let n = number(o)?
+    if n % size != 0 || n + size > REGISTERS { fail Unsupported {} }
+    n
+}
+
+priv fn holds(regs: [Held], o: Operand, want: Held) fails { Unsupported } {
+    if regs[number(o)?.to_u64()] != want { fail Unsupported {} }
+}
+
+/// Both halves of one pointer, in an even register pair.
+priv fn holds_pointer(regs: [Held], o: Operand, param: u32) fails { Unsupported } {
+    let n = group(o, 2)?
+    if regs[n.to_u64()] != .Low(param) || regs[n.to_u64() + 1] != .High(param) { fail Unsupported {} }
+}
+
+priv fn only(ok: bool) fails { Unsupported } { if !ok { fail Unsupported {} } }
+
+/// Write one register and return the highest one written so far.
+priv fn put(mut regs: Vec<Held>, top: u32, n: u32, value: Held) -> u32 {
+    regs[n.to_u64()] = value
+    std.num.max(top, n)
+}
+
+priv fn ordered(regs: [Held], before: Operand, panel: Operand) -> Option<Held> fails { Unsupported } {
+    let .Panel(k, lane) = regs[number(panel)?.to_u64()] else { return .None }
+    if k == 0 { return .None }
+    let left = regs[number(before)?.to_u64()]
+    if left == .Sum(k - 1, lane) || (k == 1 && left == .Panel(0, lane)) { return .Some(.Sum(k, lane)) }
+    .None
+}
+
+/// Accept a graph only if each thread with a vector stores the ascending sum of that vector exactly once, and every
+/// other thread leaves before touching memory. A guarded shape gets that from its code, up to the 2^24 blocks where the
+/// 32-bit vector index wraps. The other kind only when launched as exactly `blocks(s)`. Returns the registers used.
+priv fn prove(g: [Inst], s: Shape) -> u32 fails { Unsupported } {
+    let regs: Vec<Held> = Vec.with_capacity(REGISTERS.to_u64())
+    for _ in 0..REGISTERS { regs.push(.Unset) }
+    let carry: Option<u32> = .None // the pointer whose low half set the carry flag
+    let compared = false
+    only(s.guarded || tail(s) == BLOCK)?
+    let bounded = !s.guarded
+    let stored = false
+    let done = false
+    let top: u32 = 0
+    for i in g {
+        only(!done)?
+        match i.op {
+            .LoadStack => {
+                only(i.d == .Reg(1) && i.a == .Absent && i.b == .Const(0x44) && i.c == .Absent)?
+                top = put(mut regs, top, 1, .Stack)
+            },
+            .BlockX | .ThreadX => {
+                only(i.a == .Absent && i.b == .Absent && i.c == .Absent)?
+                top = put(mut regs, top, number(i.d)?, if i.op == .BlockX { .Block } else { .Thread })
+            },
+            .MovImm => {
+                only(i.a == .Absent && i.b == .Imm(16) && i.c == .Absent)?
+                top = put(mut regs, top, number(i.d)?, .VectorSize)
+            },
+            .Index => {
+                holds(regs.view_of(), i.a, .Block)?
+                holds(regs.view_of(), i.c, .Thread)?
+                only(i.b == .Imm(BLOCK))?
+                top = put(mut regs, top, number(i.d)?, .Vector)
+            },
+            .PastEnd => {
+                holds(regs.view_of(), i.a, .Vector)?
+                only(i.d == .Absent && i.b == .Imm(s.fours) && i.c == .Absent)?
+                compared = true
+            },
+            .ExitPast => {
+                only(compared && !bounded && i.d == .Absent && i.a == .Absent && i.b == .Absent && i.c == .Absent)?
+                // Threads without a vector end here, and they need the stack pointer too.
+                only(regs[1] == .Stack)?
+                bounded = true
+            },
+            .AddressLow => {
+                holds(regs.view_of(), i.a, .Vector)?
+                only((i.b == .Const(PART) || i.b == .Const(OUT)) && i.c == .Absent)?
+                let param = if i.b == .Const(PART) { PART } else { OUT }
+                top = put(mut regs, top, number(i.d)?, .Low(param))
+                carry = .Some(param)
+            },
+            .AddressHigh => {
+                holds(regs.view_of(), i.a, .Vector)?
+                holds(regs.view_of(), i.c, .VectorSize)?
+                let .Some(param) = carry else { fail Unsupported {} }
+                only(i.b == .Const(param + 4))?
+                top = put(mut regs, top, number(i.d)?, .High(param))
+            },
+            .Load4 => {
+                holds_pointer(regs.view_of(), i.a, PART)?
+                let .Imm(at) = i.b else { fail Unsupported {} }
+                let k = at / stride(s)
+                only(bounded && at % stride(s) == 0 && k < s.count && i.c == .Absent)?
+                let d = group(i.d, 4)?
+                for lane in 0u32..4 { top = put(mut regs, top, d + lane, .Panel(k, lane)) }
+            },
+            .Add => {
+                only(i.c == .Absent)?
+                let sum = ordered(regs.view_of(), i.a, i.b)?
+                if sum == .None { sum = ordered(regs.view_of(), i.b, i.a)? }
+                let .Some(value) = sum else { fail Unsupported {} }
+                top = put(mut regs, top, number(i.d)?, value)
+            },
+            .Store4 => {
+                // The sums come from loads, so the bound has been passed.
+                holds_pointer(regs.view_of(), i.a, OUT)?
+                only(!stored && i.b == .Absent && i.c == .Absent)?
+                let d = group(i.d, 4)?
+                for lane in 0u32..4 { holds(regs.view_of(), .Reg(d + lane), .Sum(s.count - 1, lane))? }
+                stored = true
+            },
+            .Exit => {
+                only(stored && i.d == .Absent && i.a == .Absent && i.b == .Absent && i.c == .Absent)?
+                done = true
+            },
+        }
+    }
+    // R1 keeps the stack pointer to the end.
+    only(done && regs[1] == .Stack)?
+    top + 1
+}

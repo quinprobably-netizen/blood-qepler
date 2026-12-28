@@ -1,0 +1,5 @@
+Package {
+    name: "q8fake"
+    entry: "q8fake.main"
+    ffi: Ffi { symbols: ["k80_fake_*"] }
+}

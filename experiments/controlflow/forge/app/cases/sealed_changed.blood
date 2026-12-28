@@ -1,0 +1,18 @@
+namespace app
+
+// refused: sealed_field_write: words
+/// Without a listing there is no such section here, so this only has to build.
+test "another package changes a sealed section" {
+    let t = flow.Typed.new()
+    let start = t.block("start", [])
+    let y = t.step(start, .LongSetting(0x148))
+    let _ = t.step(start, .Store { at: y, values: [t.step(start, .Setting(0x150))] })
+    let draft = flow.emit(t)?
+    let control: Vec<u64> = [2 << 58 for _ in 0..(flow.place(draft.program)?.len() + 6) / 7]
+    let sealed = flow.seal(draft.program, control) catch { flow.Refused { why } => {
+        assert why == .TimingUnproven
+        return
+    } }
+    sealed.words = [] // here
+    assert !sealed.words.is_empty()
+}

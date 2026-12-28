@@ -1,0 +1,647 @@
+namespace launch
+
+// One request against the Driver API, as a state machine that never calls the
+// driver itself. It hands out the next call as a value and takes the reply, so
+// the whole error path can be checked without a driver. `run` is the only code
+// here that performs a call.
+
+/// A nonzero Driver API status.
+@derive(Copy, Eq, Show)
+pub struct DriverError { code: i32 }
+
+/// The code of a layer that turned the call down and never made it. No driver
+/// status is negative.
+pub const NOT_CALLED: i32 = -1
+
+@derive(Copy, Eq, Show)
+pub enum Attribute {
+    ComputeMajor
+    ComputeMinor
+    MaxBlockWidth
+    MaxThreadsPerBlock
+}
+
+/// One driver call. Each case stands for exactly one libcuda symbol.
+pub enum Call {
+    /// cuInit
+    Init
+    /// cuDeviceGet, by ordinal
+    Device(i32)
+    /// cuDeviceGetAttribute
+    Attribute { which: Attribute, device: i32 }
+    /// cuCtxCreate_v2
+    CreateContext(i32)
+    /// cuModuleLoadData
+    LoadModule(Vec<u8>)
+    /// cuModuleGetFunction. The entry has no terminating zero.
+    FindFunction { module: u64, entry: str }
+    /// cuMemAlloc_v2, in bytes
+    Allocate(u64)
+    /// cuMemcpyHtoD_v2
+    CopyIn { to: u64, bytes: Vec<u8> }
+    /// cuLaunchKernel. Point at four separate cells that outlive the call.
+    Launch { function: u64, launch: Launch }
+    /// cuCtxSynchronize
+    Synchronize
+    /// cuMemcpyDtoH_v2
+    CopyOut { from: u64, bytes: u64 }
+    /// cuMemFree_v2
+    Free(u64)
+    /// cuModuleUnload
+    Unload(u64)
+    /// cuCtxDestroy_v2
+    DestroyContext(u64)
+}
+
+/// What a successful call returned, exactly as the driver gave it. A null
+/// handle is still a `Handle`: deciding who owns what is the session's job.
+pub enum Reply {
+    Done
+    Value(i32)
+    Handle(u64)
+    Bytes(Vec<u8>)
+}
+
+pub service Driver {
+    /// Makes this one call once and never retries it. After an error, whatever
+    /// the driver wrote to an out-parameter means nothing and stays behind.
+    fn call(call: Call) -> Reply fails { DriverError }
+    /// Latches for the life of the process, without calling the driver. From then
+    /// on `call` fails with `NOT_CALLED`. `run` does this once nothing is left to
+    /// release, so a layer must not latch on its own in the middle of a request.
+    fn quarantine()
+    fn quarantined() -> bool
+}
+
+/// What the frozen manifest says about one image.
+pub struct Manifest {
+    entry: str
+    bytes: u64
+    sha256: [u8; 32]
+}
+
+/// One request. `q` and `x` hold one value per lane.
+pub struct Case {
+    ordinal: i32
+    manifest: Manifest
+    image: Vec<u8>
+    q: Vec<u8>
+    scale: f32
+    x: Vec<f32>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Role { Q, X, Out }
+
+/// Where a request was. `Check`, `Qualify`, `Plan` and `Verify` run on the host.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Check
+    Init
+    Device
+    Attribute(Attribute)
+    Qualify
+    Context
+    Module
+    Function
+    Allocate(Role)
+    Plan
+    CopyIn(Role)
+    Launch
+    Sync
+    CopyOut(Role)
+    Verify
+    Free(Role)
+    Unload
+    Destroy
+}
+
+@derive(Eq, Show)
+pub enum Cause {
+    Driver(i32)
+    Refused(str)
+}
+
+@derive(Eq, Show)
+pub struct Trouble {
+    step: Step
+    cause: Cause
+}
+
+/// Why there is no output. `first` is what went wrong first and is never
+/// replaced by what cleanup ran into afterwards.
+@derive(Eq, Show)
+pub struct Fault {
+    first: Trouble
+    cleanup: Vec<Trouble>
+    /// Something may still be held or running. The process must exit without
+    /// another request.
+    quarantined: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Context
+    Module
+    Memory(Role)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Owned {
+    kind: Kind
+    handle: u64
+    bytes: u64
+}
+
+pub struct Refusal { why: str }
+
+// ---------------------------------------------------------------- ownership
+
+/// Every allocation is this many guard bytes, the data, then as many again.
+pub const GUARD: u64 = 256
+
+// A signaling NaN. No FP32 operation returns one, so a lane that still holds it
+// was never written.
+const POISON: u32 = 0x7fa5a5a5
+
+/// What this one request acquired, oldest first. Filled only from successful
+/// driver replies, so a number supplied by a caller never establishes ownership.
+pub struct Registry {
+    priv owned: Vec<Owned>
+    /// Set by the first refusal or release. Nothing is admitted afterwards.
+    priv closed: bool
+    /// Something may be held that this registry cannot release, or the driver
+    /// gave out memory that cannot be right.
+    priv unsure: bool
+}
+
+pub fn Registry.new() -> Registry { Registry { owned: [], closed: false, unsure: false } }
+
+/// Takes ownership of something the driver just handed over. A refusal closes
+/// the registry. Whatever it did take is still released once.
+pub fn Registry.adopt(mut r: Registry, kind: Kind, handle: u64, bytes: u64) fails { Refusal } {
+    let why = r.objection(kind, handle)
+    if why != "" {
+        r.closed = true
+        r.unsure = true
+        fail Refusal { why }
+    }
+    r.owned.push(Owned { kind, handle, bytes })
+    let last = r.owned.len() - 1
+    if bytes > std.u64.MAX - handle {
+        r.closed = true
+        r.unsure = true
+        fail Refusal { why: "allocation wraps around" }
+    }
+    for i in 0..last {
+        let o = r.owned[i]
+        if is_memory(o.kind) && is_memory(kind) && o.handle < handle + bytes && handle < o.handle + o.bytes {
+            r.closed = true
+            r.unsure = true
+            fail Refusal { why: "allocations overlap" }
+        }
+    }
+}
+
+priv fn is_memory(kind: Kind) -> bool { kind is .Memory(_) }
+
+/// Why a handle cannot be owned, or nothing.
+priv fn Registry.objection(r: Registry, kind: Kind, handle: u64) -> str {
+    if r.closed { return "the session is closing" }
+    if handle == 0 { return "null handle" }
+    if (r.owned.len() == 0) != (kind == .Context) { return "expected one context, first" }
+    for o in r.owned {
+        if o.kind == kind { return "acquired twice" }
+        if o.handle == handle && is_memory(o.kind) && is_memory(kind) { return "address already owned" }
+    }
+    ""
+}
+
+/// The data between the guards of one live allocation.
+pub fn Registry.span(r: Registry, role: Role) -> Span fails { Refusal } {
+    if r.closed { fail Refusal { why: "the session is closing" } }
+    for o in r.owned {
+        if o.kind == .Memory(role) {
+            if o.bytes < 2 * GUARD { fail Refusal { why: "no room for guards" } }
+            return Span { base: o.handle + GUARD, bytes: o.bytes - 2 * GUARD, session: r.owned[0].handle }
+        }
+    }
+    fail Refusal { why: "no such allocation" }
+}
+
+/// Checks a plan against what is live now, and again for its shape. A plan alone
+/// cannot keep an address alive, and anyone can write one down.
+pub fn Registry.admit(r: Registry, launch: Launch) fails { Refusal } {
+    let q = r.span(.Q)?
+    let x = r.span(.X)?
+    let out = r.span(.Out)?
+    let a = launch.args
+    if launch.session != q.session { fail Refusal { why: "planned in another context" } }
+    if a.q != q.base || a.x != x.base || a.out != out.base {
+        fail Refusal { why: "planned with other allocations" }
+    }
+    if a.x % 4 != 0 || a.out % 4 != 0 { fail Refusal { why: "planned with unaligned buffers" } }
+    if !a.scale.is_finite() { fail Refusal { why: "planned with a scale that is no number" } }
+    if launch.offsets != [0, 8, 16, 24] { fail Refusal { why: "planned for other parameters" } }
+    let n = launch.block[0].to_u64()
+    if launch.grid != [1, 1, 1] || launch.block[1] != 1 || launch.block[2] != 1 || n == 0 || n > 1024 {
+        fail Refusal { why: "planned for another shape" }
+    }
+    if n > q.bytes || 4 * n > x.bytes || 4 * n > out.bytes { fail Refusal { why: "too many lanes" } }
+}
+
+/// Gives up the newest object for its single release attempt.
+pub fn Registry.take(mut r: Registry) -> Option<Owned> {
+    r.closed = true
+    (try r.owned.pop()).ok()
+}
+
+// ------------------------------------------------------------- state machine
+
+@derive(Copy)
+priv enum Stage {
+    Forward(Step)
+    Unwind
+}
+
+/// What the kernel may be doing to this request's memory.
+@derive(Copy, Eq)
+priv enum Kernel {
+    /// Never launched, or a synchronize has succeeded since.
+    Ended
+    /// Handed to the driver. Whatever that answered, it may run.
+    MayRun
+    /// The synchronize did not succeed. Nobody will ever know.
+    Lost
+}
+
+priv struct Machine {
+    case: Case
+    stage: Stage
+    registry: Registry
+    /// The first error, then what cleanup ran into.
+    troubles: Vec<Trouble>
+    device: i32 = 0
+    major: i32 = 0
+    minor: i32 = 0
+    width: i32 = 0
+    threads: i32 = 0
+    limit: u32 = 0
+    module: u64 = 0
+    function: u64 = 0
+    launch: Option<Launch> = .None
+    kernel: Kernel = .Ended
+    read_q: Vec<u8> = []
+    read_x: Vec<u8> = []
+    read_out: Vec<u8> = []
+    /// Set only once every host check has passed.
+    output: Option<Vec<f32>> = .None
+}
+
+/// Ready to be asked for its next call.
+pub linear struct Session { priv m: Machine }
+
+/// One call is with the driver. Only its reply leads back to a session, so no
+/// host can ask twice, or look for output early.
+pub linear struct Pending { priv m: Machine, priv step: Step }
+
+pub linear enum Turn {
+    Ask { call: Call, pending: Pending }
+    Finished(Result<Vec<f32>, Fault>)
+}
+
+/// Checks the request itself. A refused one finishes without a single call.
+pub fn Session.begin(case: Case) -> Session {
+    let m = Machine { case: case.clone(), stage: .Forward(.Init), registry: Registry.new(), troubles: [] }
+    let why = objection(case)
+    if why != "" { m.stop(.Check, .Refused(why)) }
+    Session { m: move m }
+}
+
+/// Why a request cannot run, or nothing.
+priv fn objection(case: Case) -> str {
+    let n = case.q.len()
+    if n == 0 || n > 1024 || case.x.len() != n { return "expected 1 to 1024 lanes in both inputs" }
+    // Every operation then has a known result, and no lane can look unwritten.
+    if !case.scale.is_finite() || case.x.view_of().any({ x => !x.is_finite() }) { return "expected finite inputs" }
+    if !is_entry(case.manifest.entry) { return "invalid entry name" }
+    if case.image.len() != case.manifest.bytes { return "the image has another size than its manifest" }
+    let digest = std.crypto.sha256(case.image)
+    if case.image.len() == 0 || !std.slice.eq(digest, case.manifest.sha256) { return "the image does not match its manifest" }
+    ""
+}
+
+/// A C identifier, so it cannot be cut short by a zero byte.
+priv fn is_entry(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let digit = c >= '0' && c <= '9'
+        if !letter && (i == 0 || !digit) { return false }
+    }
+    true
+}
+
+pub fn Session.next(move s: Session) -> Turn {
+    let Session { m } = move s
+    if m.stage is .Forward(step) {
+        match move (try m.forward(step)) {
+            .Ok(call) => {
+                if step is .Launch { m.kernel = .MayRun }
+                return .Ask { call: move call, pending: Pending { m: move m, step } }
+            }
+            .Err(e) => m.stop(step, .Refused(e.why.clone()))
+        }
+    }
+    // The launch went wrong before its synchronize. That comes first now.
+    if m.kernel == .MayRun { return .Ask { call: .Synchronize, pending: Pending { m: move m, step: .Sync } } }
+    while m.registry.take() is .Some(o) {
+        let (step, call) = release(o)
+        if m.kernel == .Ended { return .Ask { call: move call, pending: Pending { m: move m, step } } }
+        // The kernel may still use it. Only the end of the process can free it.
+        m.stop(step, .Refused("not released, the device may still be using it"))
+    }
+    // Nothing is left to release. This is the only place output leaves.
+    let quarantined = m.registry.unsure
+    let Machine { troubles, output, .. } = move m
+    if troubles.len() == 0 {
+        if output is .Some(values) { return .Finished(.Ok(values.clone())) }
+        troubles.push(Trouble { step: .Verify, cause: .Refused("finished without output") })
+    }
+    .Finished(.Err(Fault { first: troubles[0].clone(), cleanup: troubles.slice(1, troubles.len()), quarantined }))
+}
+
+pub fn Pending.settle(move p: Pending, move reply: Result<Reply, DriverError>) -> Session {
+    let Pending { m, step } = move p
+    let unwinding = m.stage is .Unwind
+    if step is .Sync {
+        m.kernel = if reply is .Ok(.Done) { .Ended } else { .Lost }
+        if m.kernel == .Lost { m.registry.unsure = true }
+    }
+    match move reply {
+        .Err(e) => {
+            // Released or not, made or not, nobody can tell. The status may even
+            // belong to an earlier call. It gets no second attempt.
+            if unwinding || needs_restart(e.code) || (acquires(step) && e.code != NOT_CALLED) {
+                m.registry.unsure = true
+            }
+            m.stop(step, .Driver(e.code))
+        }
+        .Ok(r) => if unwinding {
+            if !(r is .Done) {
+                m.registry.unsure = true
+                m.stop(step, .Refused("unexpected reply"))
+            }
+        } else {
+            let took = try m.accept(step, r)
+            if took is .Err(e) {
+                m.stop(step, .Refused(e.why.clone()))
+                return Session { m: move m }
+            }
+            if host_step(step) is .Some(check) {
+                let passed = try m.examine(check)
+                if passed is .Err(e) {
+                    m.stop(check, .Refused(e.why.clone()))
+                    return Session { m: move m }
+                }
+            }
+            m.advance(step)
+        }
+    }
+    Session { m: move m }
+}
+
+priv fn acquires(step: Step) -> bool { step is .Context | .Module | .Allocate(_) }
+
+// CUDA 11.4 CUresult requires a new process for these errors, even if a
+// later synchronize succeeds or the error surfaced during an unrelated copy.
+priv fn needs_restart(code: i32) -> bool {
+    code == 700 || code == 702 || (code >= 714 && code <= 719) || code == 911
+}
+
+priv fn release(o: Owned) -> (Step, Call) {
+    match o.kind {
+        .Context => (.Destroy, .DestroyContext(o.handle))
+        .Module => (.Unload, .Unload(o.handle))
+        .Memory(role) => (.Free(role), .Free(o.handle))
+    }
+}
+
+priv fn Machine.stop(mut m: Machine, step: Step, move cause: Cause) {
+    m.troubles.push(Trouble { step, cause: move cause })
+    m.stage = .Unwind
+}
+
+priv fn Machine.advance(mut m: Machine, step: Step) {
+    m.stage = match step {
+        .Init => .Forward(.Device)
+        .Device => .Forward(.Attribute(.ComputeMajor))
+        .Attribute(.ComputeMajor) => .Forward(.Attribute(.ComputeMinor))
+        .Attribute(.ComputeMinor) => .Forward(.Attribute(.MaxBlockWidth))
+        .Attribute(.MaxBlockWidth) => .Forward(.Attribute(.MaxThreadsPerBlock))
+        .Attribute(.MaxThreadsPerBlock) => .Forward(.Context)
+        .Context => .Forward(.Module)
+        .Module => .Forward(.Function)
+        .Function => .Forward(.Allocate(.Q))
+        .Allocate(.Q) => .Forward(.Allocate(.X))
+        .Allocate(.X) => .Forward(.Allocate(.Out))
+        .Allocate(.Out) => .Forward(.CopyIn(.Q))
+        .CopyIn(.Q) => .Forward(.CopyIn(.X))
+        .CopyIn(.X) => .Forward(.CopyIn(.Out))
+        .CopyIn(.Out) => .Forward(.Launch)
+        .Launch => .Forward(.Sync)
+        .Sync => .Forward(.CopyOut(.Out))
+        .CopyOut(.Out) => .Forward(.CopyOut(.Q))
+        .CopyOut(.Q) => .Forward(.CopyOut(.X))
+        .CopyOut(.X) => .Unwind
+        .Check | .Qualify | .Plan | .Verify | .Free(_) | .Unload | .Destroy => .Unwind
+    }
+}
+
+/// Bytes of data, without guards.
+priv fn Machine.extent(m: Machine, role: Role) -> u64 {
+    if role == .Q { m.case.q.len() } else { 4 * m.case.q.len() }
+}
+
+// Each allocation has its own guard byte, so a stray copy of one shows up.
+priv fn mark(role: Role) -> u8 {
+    match role {
+        .Q => 0xa7
+        .X => 0xb6
+        .Out => 0xc5
+    }
+}
+
+/// What an allocation holds before the launch.
+priv fn Machine.frame(m: Machine, role: Role) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(m.extent(role) + 2 * GUARD)
+    for _ in 0..GUARD { b.push_byte(mark(role)) }
+    match role {
+        .Q => b.push_bytes(m.case.q)
+        .X => for x in m.case.x { b.push_u32_le(x.to_bits()) }
+        .Out => for _ in m.case.x { b.push_u32_le(POISON) }
+    }
+    for _ in 0..GUARD { b.push_byte(mark(role)) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn Machine.forward(m: Machine, step: Step) -> Call fails { Refusal } {
+    match step {
+        .Init => .Init
+        .Device => .Device(m.case.ordinal)
+        .Attribute(which) => .Attribute { which, device: m.device }
+        .Context => .CreateContext(m.device)
+        .Module => .LoadModule(m.case.image.clone())
+        .Function => .FindFunction { module: m.module, entry: m.case.manifest.entry.clone() }
+        .Allocate(role) => .Allocate(m.extent(role) + 2 * GUARD)
+        .CopyIn(role) => .CopyIn { to: m.registry.span(role)?.base - GUARD, bytes: m.frame(role) }
+        .Launch => match m.launch {
+            .Some(launch) => {
+                m.registry.admit(launch)?
+                .Launch { function: m.function, launch: launch.clone() }
+            }
+            .None => fail Refusal { why: "nothing planned" }
+        }
+        .Sync => .Synchronize
+        .CopyOut(role) => .CopyOut {
+            from: m.registry.span(role)?.base - GUARD
+            bytes: m.extent(role) + 2 * GUARD
+        }
+        .Check | .Qualify | .Plan | .Verify | .Free(_) | .Unload | .Destroy => {
+            fail Refusal { why: "not a forward call" }
+        }
+    }
+}
+
+/// Records what a successful forward call returned.
+priv fn Machine.accept(mut m: Machine, step: Step, reply: Reply) fails { Refusal } {
+    match step {
+        .Device => m.device = reply.value()?
+        .Attribute(.ComputeMajor) => m.major = reply.value()?
+        .Attribute(.ComputeMinor) => m.minor = reply.value()?
+        .Attribute(.MaxBlockWidth) => m.width = reply.value()?
+        .Attribute(.MaxThreadsPerBlock) => m.threads = reply.value()?
+        .Context => { let _ = m.adopt(.Context, reply, 0)? }
+        .Module => m.module = m.adopt(.Module, reply, 0)?
+        .Function => {
+            m.function = reply.handle()?
+            if m.function == 0 { fail Refusal { why: "null handle" } }
+        }
+        .Allocate(role) => { let _ = m.adopt(.Memory(role), reply, m.extent(role) + 2 * GUARD)? }
+        .CopyOut(role) => {
+            let .Bytes(b) = reply else { fail Refusal { why: "unexpected reply" } }
+            if b.len() != m.extent(role) + 2 * GUARD { fail Refusal { why: "short read" } }
+            match role {
+                .Out => m.read_out = b.clone()
+                .Q => m.read_q = b.clone()
+                .X => m.read_x = b.clone()
+            }
+        }
+        _ => if !(reply is .Done) {
+            // The driver may have started it and nobody said so.
+            if step is .Launch { m.registry.unsure = true }
+            fail Refusal { why: "unexpected reply" }
+        }
+    }
+}
+
+priv fn Machine.adopt(mut m: Machine, kind: Kind, reply: Reply, bytes: u64) -> u64 fails { Refusal } {
+    let .Handle(handle) = reply else {
+        // The driver made something and nobody said what.
+        m.registry.unsure = true
+        fail Refusal { why: "unexpected reply" }
+    }
+    m.registry.adopt(kind, handle, bytes)?
+    handle
+}
+
+priv fn Reply.value(r: Reply) -> i32 fails { Refusal } {
+    if r is .Value(v) { v } else { fail Refusal { why: "unexpected reply" } }
+}
+
+priv fn Reply.handle(r: Reply) -> u64 fails { Refusal } {
+    if r is .Handle(h) { h } else { fail Refusal { why: "unexpected reply" } }
+}
+
+/// The host's own check, if one follows this call.
+priv fn host_step(step: Step) -> Option<Step> {
+    match step {
+        .Attribute(.MaxThreadsPerBlock) => .Some(.Qualify)
+        .Allocate(.Out) => .Some(.Plan)
+        .CopyOut(.X) => .Some(.Verify)
+        _ => .None
+    }
+}
+
+priv fn Machine.examine(mut m: Machine, check: Step) fails { Refusal } {
+    match check {
+        .Qualify => {
+            if m.major != 3 || m.minor != 7 { fail Refusal { why: "expected compute capability 3.7" } }
+            let limit = std.num.min(m.width, m.threads)
+            if limit <= 0 { fail Refusal { why: "the device reports no usable block" } }
+            m.limit = limit.to_u32()
+            if m.case.q.len() > m.limit.to_u64() { fail Refusal { why: "too many lanes for this device" } }
+        }
+        .Plan => m.arrange()?
+        .Verify => m.verify()?
+        _ => ()
+    }
+}
+
+priv fn Machine.verify(mut m: Machine) fails { Refusal } {
+    if !std.slice.eq(m.read_q, m.frame(.Q)) || !std.slice.eq(m.read_x, m.frame(.X)) {
+        fail Refusal { why: "an input or its guard changed" }
+    }
+    let end = GUARD + m.extent(.Out)
+    for i in 0..GUARD {
+        if m.read_out[i] != mark(.Out) || m.read_out[end + i] != mark(.Out) {
+            fail Refusal { why: "an output guard changed" }
+        }
+    }
+    let words = [std.bytes.load_u32_le(m.read_out, GUARD + 4 * i) for i in 0..m.case.x.len()]
+    if words.contains(POISON) { fail Refusal { why: "an output lane was never written" } }
+    m.output = .Some([std.f32.from_bits(w) for w in words])
+}
+
+priv fn Machine.arrange(mut m: Machine) fails { Refusal } {
+    let q = m.registry.span(.Q)?
+    let x = m.registry.span(.X)?
+    let out = m.registry.span(.Out)?
+    let device = Device {
+        session: q.session
+        major: m.major.to_u32()
+        minor: m.minor.to_u32()
+        limit: m.limit
+    }
+    let launch = plan(device, Buffers { q, scale: m.case.scale, x, out }, m.case.q.len()) catch {
+        InvalidLaunch { why } => fail Refusal { why }
+    }
+    m.launch = .Some(move launch)
+}
+
+// ------------------------------------------------------------------ the host
+
+/// Runs one request in its own context. Returns output only after everything
+/// succeeded, including every release. After a fault with `quarantined` set,
+/// this process gets no further request to the driver.
+pub fn run(case: Case) -> Vec<f32> needs { Driver } fails { Fault } {
+    if Driver.quarantined() {
+        let first = Trouble { step: .Check, cause: .Refused("this process is quarantined") }
+        fail Fault { first, cleanup: [], quarantined: true }
+    }
+    let s = Session.begin(case)
+    loop {
+        match move Session.next(move s) {
+            .Ask { call, pending } => { s = Pending.settle(move pending, try Driver.call(call)) }
+            .Finished(result) => match move result {
+                .Ok(values) => return values
+                .Err(fault) => {
+                    // The layer may also have latched for a reason of its own.
+                    if fault.quarantined { Driver.quarantine() } else { fault.quarantined = Driver.quarantined() }
+                    fail fault
+                }
+            }
+        }
+    }
+}

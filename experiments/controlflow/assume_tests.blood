@@ -1,0 +1,172 @@
+namespace flow
+
+// What a proof takes for granted has to be said by the typed program, and to stand in the result.
+
+/// x = Load(c[0x0][0x140]), Store(c[0x0][0x148], x), and the program says of `said` that nobody writes there.
+priv fn copy_that_says(said: Area) -> Typed {
+    let t = typed_simple_load_store()
+    t.never_written(said)
+    t
+}
+
+test "a program may not store where it says that nobody writes" {
+    check_typed(copy_that_says(.Setting(0x140)))?
+    // The area it stores to, no area at all, an address that no launch value has, a parameter and data that aren't there.
+    for a in [Area.Setting(0x148), .Unclear, .Setting(0x144), .Setting(0x8000), .Param(0), .Data(0)] { assert (try check_typed(copy_that_says(a))).is_err() }
+    // Further on from the same address, from the sum of two, and from a number.
+    for how in 0..4 {
+        let t = copy_that_says(.Setting(0x140))
+        let from = t.step(0, .LongSetting(0x140))
+        let to = t.step(0, .LongSetting(0x148))
+        let number = t.step(0, .Widen { of: t.step(0, .Setting(0x150)), signed: false })
+        let at = if how == 0 { move_by(mut t, 0, to, 16) } else if how == 1 { move_by(mut t, 0, from, 16) } else if how == 2 { t.step(0, .AddLong { a: to, b: from, factor: 1 }) } else { number }
+        let _ = t.step(0, .Store { at, values: [t.step(0, .Number(1))] })
+        assert (try check_typed(t)).is_ok() == (how == 0)
+    }
+    // An address that comes by way of another block, from either of two launch values.
+    let t = copy_that_says(.Setting(0x140))
+    let next = t.block("next", [.Long])
+    let on = test_with(mut t, 0, .Eq, false, t.step(0, .LaneX), 0)
+    let to = t.step(0, .LongSetting(0x148))
+    let from = t.step(0, .LongSetting(0x140))
+    let _ = t.step(next, .Store { at: t.param(next, 0), values: [t.step(next, .Number(1))] })
+    t.finish(0, .Branch { on, yes: .Next { block: next, args: [to] }, no: .Next { block: next, args: [to] } })
+    check_typed(t)?
+    t.finish(0, .Branch { on, yes: .Next { block: next, args: [to] }, no: .Next { block: next, args: [from] } })
+    assert (try check_typed(t)).is_err()
+}
+
+test "a proof names what it takes for granted" {
+    assert emit(typed_simple_load_store())?.proven.assumes.is_empty()
+    assert emit(typed_store_then_load_same_addr())?.proven.assumes.is_empty()
+    let nobody: Assumed = .NeverWritten(.Setting(0x140))
+    let stays_out: Assumed = .StoresStayOut(.Setting(0x148))
+    assert emit(copy_that_says(.Setting(0x140)))?.proven.assumes == [nobody, stays_out]
+    // Said, and of no use here.
+    assert emit(copy_that_says(.Setting(0x170)))?.proven.assumes.is_empty()
+    // A store by way of a third address, with an offset from the launch, and one of the first kind again.
+    let t = copy_that_says(.Setting(0x140))
+    let offset = t.step(0, .Widen { of: t.step(0, .Setting(0x160)), signed: true })
+    for a in [0x150u64, 0x148] { let _ = t.step(0, .Store { at: t.step(0, .AddLong { a: t.step(0, .LongSetting(a)), b: offset, factor: 4 }), values: [t.step(0, .Number(1))] }) }
+    assert emit(t)?.proven.assumes == [nobody, stays_out, .StoresStayOut(.Setting(0x150))]
+    // The number of a warp decides whether its lanes shuffle. Nobody uses the result, so the code has no shuffle.
+    let t = Typed.new()
+    let start = t.block("start", [])
+    let some = t.block("some", [])
+    let on = test_with(mut t, start, .Eq, false, warp_number(mut t, start), 0)
+    let x = t.step(start, .FloatBits(0x40000000))
+    t.finish(start, .Branch { on, yes: .Next { block: some, args: [] }, no: .Stop })
+    let _ = t.step(some, .Above { of: x, by: 1 })
+    assert emit(t)?.proven.assumes == [.WarpNumber]
+    // Shuffles alone, by a distance or a number.
+    for act in [Act.Above { of: 0, by: 1 }, .Lookup { of: 0, index: 1 }] {
+        let t = Typed.new()
+        let b = t.block("all", [])
+        let _ = t.step(b, .FloatBits(0x40000000))
+        let _ = t.step(b, .LaneX)
+        let y = t.step(b, act)
+        let _ = t.step(b, .Store { at: t.step(b, .LongSetting(0x148)), values: [y] })
+        assert emit(t)?.proven.assumes == [.FullWarps]
+    }
+    // A load that only lane 0 does stands between another one and the wait for it.
+    let t = copied(1, .None)
+    let from = t.step(0, .LongSetting(0x140))
+    let first = test_with(mut t, 0, .Eq, false, t.step(0, .LaneX), 0)
+    let _ = t.step(0, .Load { at: from, words: 1, as: .Float, when: .Some(first) })
+    let set = "$TWO_ADDRESSES; S2R R0, SR_TID.X; ISETP.EQ.U32.AND P1, PT, R0, RZ, PT; LDG.E.P R6, [R2]; @P1 LDG.E.P RZ, [R2]"
+    let done = prove(read_code(["$set; TEXDEPBAR 0x1; ST.E [R4], R6; EXIT"])?, t, in_order(1, []))?
+    assert done.assumes == [nobody, stays_out, .GuardedLoadsCount]
+    let done = prove(read_code(["$set; TEXDEPBAR 0x0; ST.E [R4], R6; EXIT"])?, t, in_order(1, []))?
+    assert done.assumes == [nobody, stays_out]
+}
+
+test "a proof names the loads that nobody changes" {
+    // The one load, by the number of its instruction, and only if the program says so.
+    let said = emit(copy_that_says(.Setting(0x140)))?
+    let code = said.program
+    let at: Vec<u64> = []
+    let n: u64 = 0
+    for b in code.blocks { for i in b.insts {
+        if kind(i.op) == .GlobalLoad { at.push(n) }
+        n += 1
+    } }
+    assert at.len() == 1 && said.proven.steady == at
+    assert emit(typed_simple_load_store())?.proven.steady.is_empty()
+    assert emit(copy_that_says(.Setting(0x170)))?.proven.steady.is_empty()
+}
+
+test "a proof of a part names the code around it" {
+    // The part begins with instruction 6 and ends in front of 14.
+    let t = typed_partial_loop_with_tex_and_bar()
+    let done = prove(read_code([SET_UP, WAITS, "EXIT"])?, t, part_of_loop())?
+    assert done.assumes == [.NeverWritten(.Param(t.param(0, 0))), .FullWarps, .CodeBefore(6), .CodeBehind(14)]
+    assert done.blocks == 1 && done.instructions == 8 && done.loads == 1 && done.effects == 1
+    // A whole program has no code around it.
+    for a in prove(read_code(with_block(9, ""))?, counting(), count_places())?.assumes { assert !(a is .CodeBefore(_) | .CodeBehind(_)) }
+}
+
+test "waits hold with and without the loads under a predicate" {
+    let test_lane = "$TWO_ADDRESSES; S2R R0, SR_TID.X; ISETP.EQ.U32.AND P1, PT, R0, RZ, PT"
+    // The code, whether it is right if such a load counts, and if it does not.
+    let cases: Vec<(str, bool, bool)> = [
+        ("LDG.E.P R6, [R2]; @P1 LDG.E.P R7, [R2]; TEXDEPBAR 0x1; ST.E [R4], R6", true, false),
+        ("@P1 LDG.E.P R6, [R2]; LDG.E.P R7, [R2]; TEXDEPBAR 0x1; @P1 ST.E [R4], R6", true, true),
+        ("LDG.E.T R6, [R2]; @P1 LDG.E.P R7, [R2]; TEXDEPBAR 0x0; ST.E [R4], R6", true, false),
+        ("@P1 LDG.E.T R6, [R2]; @P1 LDG.E.P R7, [R2]; TEXDEPBAR 0x0; @P1 ST.E [R4], R6", true, true),
+        ("@P1 LDG.E.T R6, [R2]; @!P1 LDG.E.P R7, [R2]; TEXDEPBAR 0x0; @P1 ST.E [R4], R6", true, false),
+        ("LDG.E.P R6, [R2]; @!PT LDG.E.P R7, [R2]; TEXDEPBAR 0x1; ST.E [R4], R6", false, false),
+        ("LDG.E.P R6, [R2]; LDG.E.P R7, [R2]; @P1 TEXDEPBAR 0x0; ST.E [R4], R6", false, false),
+    ]
+    for (code, trusting, strict) in cases {
+        let p = read_code(["$test_lane; $code; EXIT"])?
+        assert (try check_waits(p, true)).is_ok() == trusting && (try check_waits(p, false)).is_ok() == strict
+    }
+    // One way brings one load more than the other, and the fewest count.
+    let head = "$test_lane; LDG.E.P R6, [R2]; @P1 BRA 0x2"
+    for (wait, fine) in [("0x0", true), ("0x1", false)] {
+        let p = read_code([head.clone(), "LDG.E.P R7, [R2]", "TEXDEPBAR $wait; ST.E [R4], R6; EXIT"])?
+        assert (try check_waits(p, true)).is_ok() == fine
+    }
+}
+
+test "a run stops if somebody writes where nobody should" {
+    // Load, and then a store to the same place or to another one. The two launch values are the program's to tell apart.
+    for (to, end) in [(0x1000u64, Option<Stuck>.Some(.Written(0x1000))), (0x2000, .None)] {
+        let w = empty_world(0)
+        w.global.insert(0x1000, 7)
+        put_long(mut w, 0x140, 0x1000)
+        put_long(mut w, 0x148, to)
+        let r = try run(copy_that_says(.Setting(0x140)), Launch { blocks: 1, lanes: 32 }, mut w, 50)
+        assert r.err() == end
+        // The store comes first.
+        let t = Typed.new()
+        let b = t.block("all", [])
+        t.never_written(.Setting(0x140))
+        let _ = t.step(b, .Store { at: t.step(b, .LongSetting(0x148)), values: [t.step(b, .Number(7))] })
+        let _ = t.step(b, .Load { at: t.step(b, .LongSetting(0x140)), words: 1, as: .Word, when: .None })
+        w.stores.clear()
+        w.kept.clear()
+        assert (try run(t, Launch { blocks: 1, lanes: 32 }, mut w, 50)).err() == end
+    }
+    // Without such words, a load sees the store before it.
+    let w = empty_world(0)
+    w.global.insert(0x1000, 7)
+    w.bank.insert(0x150, 9)
+    put_long(mut w, 0x140, 0x1000)
+    put_long(mut w, 0x148, 0x2000)
+    run(typed_store_then_load_same_addr(), Launch { blocks: 1, lanes: 32 }, mut w, 50)?
+    assert w.stores.get_cloned(0x2000) == .Some(9)
+}
+
+test "the sections that count as observed are fourteen different ones" {
+    let seen: Set<str> = Set.new()
+    for (name, digest) in OBSERVED {
+        assert !name.is_empty() && digest.len() == 64
+        for k in 0..64 { assert "0123456789abcdef".contains(digest[k..k + 1]) }
+        let _ = seen.insert(digest.clone())
+    }
+    assert seen.len() == 14
+    // SHA-256 of no words at all, as FIPS 180-4 has it, so the digest is that and nothing else.
+    assert lower_hex(std.crypto.sha256(std.bytes.Bytes.new().view_of())) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert observed([]).is_none() && observed([0]).is_none()
+}

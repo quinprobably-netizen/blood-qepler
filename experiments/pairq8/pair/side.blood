@@ -1,0 +1,439 @@
+namespace pairq8
+
+// One worker: its process, its three pipes, and what it may say when. Nothing here waits for anything.
+
+/// CLOCK_BOOTTIME in nanoseconds. Every time in this program is one of these.
+pub extern service Boot {
+    fn now() -> u64 = "pairq8_boottime"
+    /// 0, or the last time that this clock gave before it failed. `now` goes on by a substitute then.
+    fn failed() -> u64 = "pairq8_clock_failed"
+}
+
+/// Dates events while this program is busy or asleep, and knows its processes and pipes. lookout.c has the details.
+/// Everything but `sweep` is about a worker's END, one of the four below, or about STOP.
+pub extern service Lookout {
+    fn start(signals: i32, since: u64) -> i32 = "pairq8_lookout"
+    fn watch(worker: u32, pid: u32, since: u64) -> i32 = "pairq8_watch"
+    /// Record the last known absence before consuming the event.
+    fn reading(slot: u32) = "pairq8_reading"
+    /// When an event came. Now at the latest.
+    fn seen(slot: u32, mut span: [u64]) = "pairq8_seen"
+    /// It has been dealt with, so the next one gets its own date.
+    fn again(slot: u32) = "pairq8_again"
+    /// Bytes in a worker's stdin, or -1 if it can't read them any more.
+    fn unread(worker: u32) -> i32 = "pairq8_unread"
+    /// Kill every child but these two, and say how many there were.
+    fn sweep(a: u32, b: u32, mut left: [u32]) -> i32 = "pairq8_sweep"
+}
+
+priv const IN: u32 = 0
+priv const OUT: u32 = 1
+priv const ERR: u32 = 2
+priv const END: u32 = 3
+priv const EACH: u32 = 4
+priv const STOP: u32 = 8
+
+/// It happened between these two: it wasn't there yet at `after`, and it was at `by`. They are equal if it is known
+/// exactly, as for a deadline.
+@derive(Copy)
+pub struct Span {
+    pub after: u64
+    pub by: u64
+}
+
+priv fn seen(slot: u32) -> Span needs { Lookout } {
+    let span: [u64; 2] = [0, 0]
+    Lookout.seen(slot, mut span)
+    Span { after: span[0], by: span[1] }
+}
+
+/// Something that went wrong. The worker itself gives no time.
+pub struct Fault {
+    pub who: str
+    pub what: str
+    pub at: Span
+    /// Nothing was wrong but the time.
+    pub late: bool = false
+}
+
+pub linear struct Side {
+    child: std.sys.IoChild
+    pid: u32
+    /// The die it was sent to, as an ordinal, and its half.
+    die: u32
+    slice: q8.Slice
+    /// SHA-256 of the request, worked out here.
+    input: str
+    /// Bytes of the request that its pipe has taken, in how many writes, and whether that pipe is still open.
+    sent: u64 = 0
+    writes: u32 = 0
+    in_open: bool = true
+    /// What came on stdout and stderr so far. Both are bounded. The rest of what a worker with too much to say has to say
+    /// is read and dropped, so that it isn't held up and can still end by itself.
+    out: Vec<u8> = []
+    err: Vec<u8> = []
+    out_open: bool = true
+    err_open: bool = true
+    ready: Option<Ready> = .None
+    /// Bytes of the READY line with its end.
+    line: u64 = 0
+    /// It may have been told GO, and then it may be running a kernel.
+    launched: bool = false
+    result: Vec<u8> = []
+    exit: Option<std.sys.Exit> = .None
+    /// When it ended, if it has.
+    ended: Span
+    /// It has closed a pipe that it still needs, and what that means if it isn't ending.
+    shut: Option<Fault> = .None
+    /// The first thing that was wrong with this worker.
+    fault: Option<Fault> = .None
+    /// It has to be over by then.
+    until: u64
+    /// It outlived SIGKILL.
+    stuck: bool = false
+    /// When the last look at it began, and when things happened. 0 if they never did.
+    looked: u64
+    ready_seen: Span
+    go_at: u64 = 0
+    killed_at: u64 = 0
+}
+
+/// Bytes of stderr that are kept. A worker that did well says nothing there.
+priv const MOST_ERR: u64 = 4096
+
+/// How long a worker without GO has to give everything back, and what is left of one that has ended to let go.
+priv const GRACE: u64 = 1000000000
+
+/// A process that ends closes its pipes, and only then can it be waited for. So long after a pipe it is still running.
+priv const MOMENT: u64 = 100000000
+
+/// Reads of each pipe of a dead worker in one look.
+priv const PASSES: u64 = 4
+
+/// For the kernel to finish a kill.
+priv const SLACK: u64 = 1000000000
+
+pub fn Side.start(worker: str, die: u32, slice: q8.Slice, input: str, until: u64) -> Side needs { std.sys.Process, Boot, Lookout } fails { std.sys.IoError } {
+    let began = Boot.now()
+    let command = std.sys.Command {
+        program: worker.clone()
+        args: ["$die", "${slice.count}", "${slice.from}", "${slice.fours}"]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+    // Every end that stays here is closed in children, so no worker holds the other's stdin. The ends don't block, and
+    // each worker leads a process group of its own.
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    let pid = child.pid()
+    if Lookout.watch(die, pid, began) != 0 {
+        std.sys.IoChild.abort(move child)
+        fail std.sys.io(.Invalid, worker)
+    }
+    Side {
+        child: move child
+        pid, die, slice, until
+        input: input.clone()
+        looked: began
+        ended: Span { after: 0, by: 0 }
+        ready_seen: Span { after: 0, by: 0 }
+    }
+}
+
+/// The earliest fault stays. One that came after the time was up isn't the first.
+priv fn Side.blame(mut s: Side, what: str, at: Span) {
+    let next = if at.after >= s.until { s.overdue() } else { Fault { who: "die ${s.die}", what: what.clone(), at } }
+    keep_first(mut s.fault, move next)
+}
+
+priv fn keep_first(mut stored: Option<Fault>, move incoming: Fault) {
+    let next = move incoming
+    // The first fault happened after the earliest lower bound and by the
+    // earliest upper bound. Keep the description that proved the upper bound.
+    if stored is .Some(prev) {
+        if next.at.by >= prev.at.by {
+            if next.at.after >= prev.at.after { return }
+            let lower = next.at.after
+            next = prev.clone()
+            next.at.after = lower
+        } else { next.at.after = std.num.min(prev.at.after, next.at.after) }
+    }
+    stored = .Some(move next)
+}
+
+/// For what shows only by trying: the last look didn't have it.
+priv fn Side.blame_now(mut s: Side, what: str) needs { Boot } { s.blame(what, Span { after: s.looked, by: Boot.now() }) }
+
+/// Its time is up, and that is known to the nanosecond.
+priv fn Side.overdue(s: Side) -> Fault {
+    let what = if s.exit.is_some() && s.ended.by <= s.until { "something it left behind holds its pipes" } else { "it did not end in time" }
+    Fault { who: "die ${s.die}", what, at: Span { after: s.until, by: s.until }, late: true }
+}
+
+/// The date of what this worker's END shows now.
+priv fn Side.seen(s: Side, end: u32) -> Span needs { Lookout } { seen(EACH * s.die + end) }
+
+/// It has ended, been waited for, and nobody holds its pipes any more. Or nothing more can be done.
+pub fn Side.is_over(s: Side) -> bool {
+    s.stuck || (s.exit.is_some() && (s.killed_at != 0 || (!s.out_open && !s.err_open)))
+}
+
+/// Move whatever can be moved right now, and judge it. Returns whether anything did.
+pub fn Side.look(mut s: Side, whole: [u8]) -> bool needs { Boot, Lookout } { s.look_with(whole, true) }
+
+/// Read what an unlaunched worker has already done without writing more input to it.
+pub fn Side.drain(mut s: Side, whole: [u8]) needs { Boot, Lookout } { let _ = s.look_with(whole, false) }
+
+priv fn Side.look_with(mut s: Side, whole: [u8], sending: bool) -> bool needs { Boot, Lookout } {
+    if s.is_over() { return false }
+    let began = Boot.now()
+    let moved = false
+    // First, so that everything it ever wrote is in the pipes when they are read below.
+    if s.exit.is_none() {
+        s.exit = s.child.try_wait() catch {
+            std.sys.IoError { .. } => {
+                s.blame_now("it cannot be waited for")
+                .None
+            }
+        }
+        if s.exit.is_some() {
+            s.ended = s.seen(END)
+            // Nothing is left to protect. Whoever still holds its pipes has a moment from now on to let go of them. Not from
+            // its end: after a long pause that would be over before anybody has looked for the end of the pipes.
+            s.until = std.num.min(s.until, Boot.now() + GRACE)
+            moved = true
+        }
+    }
+    if sending { moved = s.send(whole) || moved }
+    // stderr first: a worker tells its fault there before it closes anything.
+    moved = s.take_err() || moved
+    moved = s.take_out(whole.len()) || moved
+    // What a dead worker has left in its pipes takes a few reads, and the end of a pipe one more. Unless somebody else holds
+    // them, all of it is there now.
+    for _ in 0..PASSES {
+        if s.exit.is_some() && (s.out_open || s.err_open) {
+            moved = s.take_err() || moved
+            moved = s.take_out(whole.len()) || moved
+        }
+    }
+    if s.launched {
+        if moved && !s.out_open && !s.err_open && s.exit is .Some(exit) { s.judge_end(exit) }
+    } else { s.judge_wait(whole.len(), sending) }
+    s.looked = began
+    moved
+}
+
+priv const CUT_READY: str = "a READY that is cut short"
+
+/// What a worker may not do before GO, apart from talking: end, or close a pipe. GO would go to nobody, or its result.
+priv fn Side.judge_wait(mut s: Side, input: u64, sending: bool) needs { Boot, Lookout } {
+    // Both pipes can have closed before this look. A later message can be waiting too.
+    if s.in_open && (s.sent == input || !sending || s.exit.is_some()) && Lookout.unread(s.die) < 0 {
+        if s.sent == input { s.close_early("it closed its stdin before GO", s.seen(IN)) }
+        // A reaped worker may have stopped reading long before it exited.
+        else if s.exit.is_some() { s.close_early("it did not take its input", s.seen(IN)) }
+        // During cancellation there is no write to discover the missing reader.
+        else { s.blame("it did not take its input", s.seen(IN)) }
+    }
+    // If it is ending, how it ended says more than that its pipes went first.
+    let still_there = if s.exit.is_some() { s.ended.after } else { Boot.now() }
+    if s.shut is .Some(shut) && still_there > shut.at.by + MOMENT { return s.blame(shut.what.clone(), shut.at) }
+    // An exit before GO proves failure even if a delayed read is the first
+    // thing that revealed a problem. Preserve the specific diagnosis for
+    // a worker that exited partway through its line.
+    if s.exit is .Some(exit) {
+        if s.fault is .Some(f) && f.what == CUT_READY { return s.blame(CUT_READY, s.ended) }
+        s.blame("it ended with ${text_of(exit)} before GO", s.ended)
+    }
+}
+
+priv fn Side.close_early(mut s: Side, what: str, at: Span) {
+    keep_first(mut s.shut, Fault { who: "die ${s.die}", what: what.clone(), at })
+}
+
+/// Nothing speaks against GO, or it has it.
+pub fn Side.is_fit(s: Side) -> bool { s.launched || (s.ready.is_some() && s.fault.is_none() && s.shut.is_none()) }
+
+/// The next part of the request, as much as the pipe has room for. An empty one takes 65,536 bytes and the larger
+/// request has 212,992. A worker that doesn't read holds up nobody.
+priv fn Side.send(mut s: Side, whole: [u8]) -> bool needs { Boot, Lookout } {
+    if !s.in_open || s.sent == whole.len() || s.exit.is_some() || s.fault.is_some() { return false }
+    let n = s.child.write_some(whole[s.sent..]) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .WouldBlock) { s.blame("it did not take its input", s.seen(IN)) }
+            return false
+        }
+    }
+    s.sent += n
+    s.writes += 1
+    true
+}
+
+priv fn Side.take_err(mut s: Side) -> bool needs { Boot, Lookout } {
+    if !s.err_open { return false }
+    let some = std.bytes.Bytes.new()
+    Lookout.reading(EACH * s.die + ERR)
+    let n = s.child.read_stderr_within(mut some, 0) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .TimedOut) { s.blame_now("its stderr cannot be read") }
+            return false
+        }
+    }
+    if s.err.len() <= MOST_ERR { s.err.append_copy(std.bytes.Bytes.into_vec(move some)) }
+    if n == 0 { s.err_open = false } else { s.blame("it said ${s.first_words()}", s.seen(ERR)) }
+    true
+}
+
+/// The first line on its stderr.
+priv fn Side.first_words(s: Side) -> str {
+    let all = std.text.from_utf8_lossy(s.err.view_of()[..std.num.min(s.err.len(), 300)])
+    let end = all.find("\n") catch { std.NotFound { .. } => all.len() }
+    all[..end].clone()
+}
+
+priv fn Side.take_out(mut s: Side, input: u64) -> bool needs { Boot, Lookout } {
+    let most = if s.launched { s.line + answer_len(16 * s.slice.fours.to_u64()) } else { LONGEST_LINE }
+    if !s.out_open { return false }
+    let some = std.bytes.Bytes.new()
+    Lookout.reading(EACH * s.die + OUT)
+    let n = s.child.read_stdout_within(mut some, 0) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .TimedOut) { s.blame_now("its stdout cannot be read") }
+            return false
+        }
+    }
+    let before = s.out.len()
+    if s.out.len() <= most { s.out.append_copy(std.bytes.Bytes.into_vec(move some)) }
+    let at = s.seen(OUT)
+    if n == 0 { s.out_open = false } else { Lookout.again(EACH * s.die + OUT) }
+    if s.launched {
+        if before <= most && s.out.len() > most {
+            // The first byte may be legal even though the last one is not.
+            s.blame(TOO_MUCH, if before == most { at } else { Span { after: at.after, by: Boot.now() } })
+        }
+        return true
+    }
+    if s.ready.is_none() { s.hear_ready(before, n == 0, input, at) } else if n > 0 { s.blame("it spoke before GO", at) }
+    if n == 0 { s.close_early("it closed its stdout before GO", at) }
+    true
+}
+
+/// READY has to be one line, about this die's half of this request, once the worker has all `input` bytes of it.
+priv fn Side.hear_ready(mut s: Side, before: u64, ended: bool, input: u64, at: Span) needs { Boot, Lookout } {
+    // No suffix can repair the wrong first byte of the required JSON object.
+    if before == 0 && !ended && s.out.view_of()[0] != '{' { return s.blame("a malformed READY", at) }
+    let end: u64 = 0
+    while end < s.out.len() && s.out.view_of()[end] != '\n' { end += 1 }
+    if end == s.out.len() && end < LONGEST_LINE {
+        // An end without READY is judged by the exit status, which says more.
+        if ended && end > 0 { s.blame(CUT_READY, at) }
+        return
+    }
+    // Readability proves the line was complete only when the first newly
+    // available byte was its newline. A longer read may merge several writes.
+    let line = if end == before && end < s.out.len() { at } else { Span { after: at.after, by: Boot.now() } }
+    let .Some(ready) = Ready.of(s.out.view_of()[..end]) else { return s.blame("a malformed READY", line) }
+    // READY made the pipe readable. A tail in this same read could have arrived later.
+    if s.out.len() > end + 1 { return s.blame("it spoke before GO", Span { after: at.after, by: Boot.now() }) }
+    // What the pipe has taken may still lie in it.
+    if s.sent != input || Lookout.unread(s.die) > 0 { return s.blame("READY before it had its input", line) }
+    if (ready.count, ready.from, ready.fours) != (s.slice.count, s.slice.from, s.slice.fours) { return s.blame("READY for another slice", line) }
+    if ready.input != s.input { return s.blame("READY with another input", line) }
+    s.ready = .Some(move ready)
+    s.line = end + 1
+    s.ready_seen = line
+}
+
+/// After GO, with both pipes at their end and the process waited for. Its result counts only with exit status 0.
+priv fn Side.judge_end(mut s: Side, exit: std.sys.Exit) needs { Boot } {
+    if exit != (std.sys.Exit.Code { code: 0 }) { return s.blame("it ended with ${text_of(exit)}", s.ended) }
+    // The read crossing the length limit dated this exact fault already.
+    if s.fault.is_some() && s.out.len() > s.line + answer_len(16 * s.slice.fours.to_u64()) { return }
+    // Nobody looks at a result before all of it is there, so what is wrong with it can be as old as GO.
+    s.result = result_of(s.out.view_of()[s.line..], 16 * s.slice.fours.to_u64()) catch { Refused { why } => return s.blame(why, Span { after: s.go_at, by: Boot.now() }) }
+}
+
+pub fn text_of(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "status $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "an unknown status",
+    }
+}
+
+/// The other worker's own line, unchanged. After this nothing takes the launch back.
+pub fn Side.go(mut s: Side, line: [u8]) needs { std.sys.Process, Boot } {
+    s.go_at = Boot.now()
+    // The worker has read its whole input, or it wouldn't have been taken for ready. So the pipe is empty, and a line
+    // goes in at once. SIGPIPE is ignored: a worker that has just died is an error of this write and nothing worse.
+    let n = s.child.write_some(line) catch { std.sys.IoError { .. } => 0 }
+    s.launched = n > 0
+    if n != line.len() { s.blame_now("it did not take GO") }
+    s.hang_up()
+}
+
+/// Without GO a worker launches nothing. It sees the end of its stdin and gives everything back.
+pub fn Side.call_off(mut s: Side) needs { std.sys.Process, Boot } {
+    s.hang_up()
+    s.until = std.num.min(s.until, Boot.now() + GRACE)
+}
+
+priv fn Side.hang_up(mut s: Side) needs { std.sys.Process } {
+    s.child.close_stdin()
+    s.in_open = false
+}
+
+/// Kill it if its time is up. The other worker isn't waited for and isn't touched.
+pub fn Side.enforce(mut s: Side) needs { std.sys.Process, Boot } {
+    let now = Boot.now()
+    if s.is_over() || now < s.until { return }
+    if s.killed_at == 0 {
+        if s.fault.is_none() { s.fault = .Some(s.overdue()) }
+        s.killed_at = now
+        // A number that has been waited for may belong to somebody else by now. What an ended worker left is for `Strays`.
+        if s.exit.is_none() { std.sys.Process.kill(s.pid.to_u64(), std.sys.SIGKILL) catch { std.os.Errno { .. } => { s.stuck = true } } }
+    } else if now >= s.killed_at + SLACK { s.stuck = true }
+}
+
+/// It has ended, and what it left behind has had its moment.
+pub fn Side.has_left(s: Side, now: u64) -> bool { s.exit.is_some() && now >= s.until }
+
+/// It has ended, somebody still holds its pipes, and the moment isn't over.
+pub fn Side.is_letting_go(s: Side, now: u64) -> bool { s.exit.is_some() && !s.is_over() && now < s.until }
+
+/// Its number, as long as nobody else can have it.
+pub fn Side.own_pid(s: Side) -> u32 { if s.exit.is_none() { s.pid } else { 0 } }
+
+/// 0 if it isn't stuck.
+pub fn Side.stuck_pid(s: Side) -> u32 { if s.stuck { s.pid } else { 0 } }
+
+/// The last thing done with a worker: close its pipes. By now it is over, and `Strays` has seen to what it left behind.
+pub fn Side.end(move s: Side) needs { std.sys.Process } {
+    let Side { child, .. } = move s
+    // Not `abort`: it would kill a group whose number may belong to somebody else, or wait for a process that never ends.
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(std.sys.IoDetachError { child: left, .. }) => std.sys.IoChild.abort(move left),  // Never on Linux.
+    }
+}
+
+/// What workers leave behind. This process is handed it, even from another session, and it has no other children.
+pub struct Strays {
+    /// Those that the last sweep found, and since when every one has found some. 0 if the last one found none.
+    pids: Vec<u32> = []
+    since: u64 = 0
+    /// They outlived SIGKILL.
+    stuck: bool = false
+}
+
+/// Kill all of them. Returns whether there is nothing more to do.
+pub fn Strays.sweep(mut s: Strays, a: u32, b: u32) -> bool needs { Boot, Lookout } {
+    let left: [u32; 16] = [0; 16]
+    let found = Lookout.sweep(a, b, mut left)
+    let now = Boot.now()
+    s.pids = std.slice.to_vec(left[..std.num.clamp(found, 0, 16).to_u64()])
+    if found == 0 { s.since = 0 } else if s.since == 0 { s.since = now }
+    s.stuck = found != 0 && now >= s.since + SLACK
+    found == 0 || s.stuck
+}

@@ -1,0 +1,36 @@
+namespace q8
+
+/// The request is outside the checked shapes, or a graph failed a check. Nothing was emitted.
+@derive(Copy)
+pub struct Unsupported {}
+
+/// `count` contiguous FP32 panels of `fours` float4 vectors each.
+@derive(Copy, Eq)
+pub struct Shape {
+    pub count: u32
+    pub fours: u32
+    /// The code itself leaves past the last vector. Without it, only a launch of exactly `blocks` stays in the buffers.
+    pub guarded: bool
+}
+
+/// Threads per block, fixed in every image.
+pub const BLOCK: u32 = 256
+
+/// The two reductions with a reference: 2048 × 13 × 2048 and 260 × 13 × 8192.
+pub fn shape(count: u32) -> Shape fails { Unsupported } {
+    match count {
+        2 => Shape { count: 2, fours: 6656, guarded: false },
+        8 => Shape { count: 8, fours: 845, guarded: true },
+        _ => fail Unsupported {},
+    }
+}
+
+pub fn blocks(s: Shape) -> u32 { (s.fours + BLOCK - 1) / BLOCK }
+
+/// Vectors written by the last block.
+pub fn tail(s: Shape) -> u32 { (s.fours - 1) % BLOCK + 1 }
+
+/// Bytes from one panel to the next.
+pub fn stride(s: Shape) -> u32 { 16 * s.fours }
+
+pub fn symbol(s: Shape) -> str { "q8_panels${s.count}" }

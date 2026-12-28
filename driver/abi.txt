@@ -1,0 +1,16 @@
+# clang's reading of cuda.h from CUDA 11.4.3, sha256 deb15013ce354e204edf03c7704cd1a78122070ae89205317a06375b47390698
+# symbol, result, parameters. ptr covers opaque handles as well as out-parameters.
+cuCtxCreate_v2 i32 ptr i32 i32
+cuCtxDestroy_v2 i32 ptr
+cuCtxSynchronize i32
+cuDeviceGetAttribute i32 ptr i32 i32
+cuDeviceGet i32 ptr i32
+cuInit i32 i32
+cuLaunchKernel i32 ptr i32 i32 i32 i32 i32 i32 i32 ptr ptr ptr
+cuMemAlloc_v2 i32 ptr i64
+cuMemcpyDtoH_v2 i32 ptr i64 i64
+cuMemcpyHtoD_v2 i32 i64 ptr i64
+cuMemFree_v2 i32 i64
+cuModuleGetFunction i32 ptr ptr ptr
+cuModuleLoadData i32 ptr ptr
+cuModuleUnload i32 ptr

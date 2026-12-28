@@ -1,0 +1,139 @@
+namespace gpuc
+
+// Which instructions must keep their order. This is about results only. An order that passes can
+// still be wrong on the card if a result is read before it is ready. See timing.blood.
+
+/// Data is read after write, Reuse is write after read, Overwrite is write after write.
+@derive(Copy, Eq)
+pub enum Cause { Data, Reuse, Overwrite, Memory }
+
+/// `on` is the value or register, or 0 for Memory.
+@derive(Copy, Eq)
+pub struct Edge { pub from: u64, pub to: u64, pub cause: Cause, pub on: u64 }
+
+/// Conservative. Two global accesses may touch the same byte unless both are reads, and so may
+/// two shared accesses. A barrier holds every access and every shuffle in place. Where lanes leave,
+/// everything stays on its side.
+priv fn memory_conflict(a: Memory, b: Memory) -> bool {
+    if a == .End || b == .End || a == .Leave || b == .Leave { return true }
+    if a == .Free || b == .Free { return false }
+    if a == .Fence || b == .Fence { return true }
+    match (a, b) {
+        (.GlobalWrite, .GlobalRead) | (.GlobalRead, .GlobalWrite) | (.GlobalWrite, .GlobalWrite) => true,
+        (.SharedWrite, .SharedRead) | (.SharedRead, .SharedWrite) | (.SharedWrite, .SharedWrite) => true,
+        _ => false,
+    }
+}
+
+priv fn edges(all: Vec<Effects>) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    for to in 0..all.len() {
+        for from in 0..to {
+            for r in all[to].reads { if all[from].writes.contains(r) { out.push(Edge { from, to, cause: .Data, on: r }) } }
+            for r in all[to].writes {
+                if all[from].reads.contains(r) { out.push(Edge { from, to, cause: .Reuse, on: r }) }
+                if all[from].writes.contains(r) { out.push(Edge { from, to, cause: .Overwrite, on: r }) }
+            }
+            if memory_conflict(all[from].memory, all[to].memory) { out.push(Edge { from, to, cause: .Memory, on: 0 }) }
+        }
+    }
+    out
+}
+
+/// Every pair that must keep its order in placed code, registers and the carry flag included. The
+/// slots do not say which value a register or the flag holds, so every reuse stays in its order,
+/// and so does every carry chain. An order it allows is sound. It refuses some that are too. A slot
+/// that no form allows keeps its place.
+pub fn depends(slots: Vec<Slot>) -> Vec<Edge> { edges([s.effects() for s in slots]) }
+
+/// Every pair that must keep its order before registers are chosen. Two carry chains that cross
+/// are not pairs, so `reorder` checks the flag separately.
+pub fn edges_before(code: Code) -> Vec<Edge> { edges([i.effects() for i in code.insts]) }
+
+/// The pairs of placed code when the values are still known. Each carry value stands on its own, as
+/// in `edges_before`, so whole chains may change places. Each register keeps its values in order.
+/// Nothing may move if the code is malformed or cannot have these registers.
+pub fn placed_edges(code: Code, regs: Vec<u64>) -> Vec<Edge> {
+    let checked = try {
+        check_code(code)?
+        check_constraints(code, regs, Limits { registers: ZERO_REG, reserved: [] })?
+    }
+    if checked is .Err(_) { return edges([stuck() for _ in code.insts]) }
+    let all: Vec<Effects> = []
+    for i in code.insts {
+        let e = i.effects()
+        all.push(Effects { reads: [own_flag(regs, v) for v in e.reads], writes: [own_flag(regs, v) for v in e.writes], memory: e.memory })
+    }
+    edges(all)
+}
+
+/// The register of a word, or a number past them all for one carry value.
+priv fn own_flag(regs: Vec<u64>, v: u64) -> u64 { if regs[v] == CARRY { PRED + 1 + v } else { regs[v] } }
+
+/// `order[i]` is the old position of the instruction now at i. Edges have to be between two of the
+/// `count` instructions.
+pub fn check_order(all: Vec<Edge>, count: u64, order: Vec<u64>) fails { Refused } {
+    if order.len() != count { fail Refused { why: .NotAnOrder } }
+    for e in all { if e.from >= count || e.to >= count { fail Refused { why: .WrongSize } } }
+    let now = Vec.filled(count, count)
+    for i in 0..count {
+        if order[i] >= count || now[order[i]] != count { fail Refused { why: .NotAnOrder } }
+        now[order[i]] = i
+    }
+    for e in all { if now[e.from] > now[e.to] { fail Refused { why: .Order { before: e.from, after: e.to } } } }
+}
+
+/// Change the order before registers are chosen. Only real data flow, memory and the single
+/// carry flag count here, since no register is reused yet.
+pub fn reorder(code: Code, order: Vec<u64>) -> Code fails { Refused } {
+    check_code(code)?
+    check_order(edges_before(code), code.insts.len(), order)?
+    let out = Code { insts: [code.insts[i] for i in order], ..code.clone() }
+    check_code(out)?
+    out
+}
+
+/// (setter, reader) of every carry value. One that nobody reads ends at its setter, which still
+/// overwrites the flag. Tests of P0 need no chains, because nothing crosses the exit that reads them.
+pub fn carry_chains(code: Code) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for from in 0..code.insts.len() {
+        if shape(code.insts[from].op).carry != .Sets { continue }
+        let read = false
+        for to in from + 1..code.insts.len() {
+            if code.insts[to].carry != code.insts[from].carry { continue }
+            out.push((from, to))
+            read = true
+        }
+        if !read { out.push((from, from)) }
+    }
+    out
+}
+
+/// How many orders respect every edge and never set the carry flag between a setter and its
+/// reader in `chains`. `depends` already orders the flag, so its edges go without chains.
+/// Counts by the set of instructions issued so far, 2^count steps. None for more than 22, when a
+/// count leaves 64 bits, and if an edge or a chain names an instruction that is not there.
+pub fn legal_orders(all: Vec<Edge>, chains: Vec<(u64, u64)>, count: u64) -> Option<u64> {
+    if count > 22 { return .None }
+    for e in all { if e.from >= count || e.to >= count { return .None } }
+    for (from, to) in chains { if from >= count || to >= count { return .None } }
+    let needs = Vec.filled(count, 0u64)
+    for e in all { needs[e.to] = needs[e.to] | (1u64 << e.from) }
+    let sets: u64 = 0
+    for (from, _) in chains { sets = sets | (1u64 << from) }
+    let ways = Vec.filled(1u64 << count, 0u64)
+    ways[0] = 1
+    for done in 0..(1u64 << count) - 1 {
+        let n = ways[done]
+        if n == 0 { continue }
+        let busy = false
+        for (from, to) in chains { if (done >> from) & 1 == 1 && (done >> to) & 1 == 0 { busy = true } }
+        for i in 0..count {
+            let bit = 1u64 << i
+            if done & bit != 0 || done & needs[i] != needs[i] || (busy && sets & bit != 0) { continue }
+            ways[done | bit] = ways[done | bit].checked_add(n) catch { std.Overflow { .. } => return .None }
+        }
+    }
+    .Some(ways[(1u64 << count) - 1])
+}

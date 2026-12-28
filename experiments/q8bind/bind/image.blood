@@ -1,0 +1,39 @@
+namespace q8bind
+
+/// SHA-256 of the nine images ptxas 11.4.3 made. Seven are in experiments/q8/slices/reference/reference.sha256, the
+/// two whole ones in experiments/q8/oracle/reference.sha256.
+priv const PINS: [(str, str); 9] = [
+    ("q8_panels2", "346102cbdfa0395bea8624161a55f618962b16ef838b77eff0a8f83c09ae02df"),
+    ("q8_panels8", "bc1219805938f5150750eda8903dc92c2aa359e937e4382d7ec9133f08a34266"),
+    ("q8_slice2_3251", "642d65f4697e6ad330b632c39077ebfbc29bc4f76c1173b7d624d993c9849a1e"),
+    ("q8_slice2_3328", "36d2555735055df1f2cd980344b1d33a1264673a88e68a38e6fd1c5a730f3bbd"),
+    ("q8_slice2_3405", "b315a09137c34573e256cbf74b30657b755e13034db63e07ca07c6ed15966283"),
+    ("q8_slice8_333", "689c511664c9da2ef6b00cc7a8938b5d1e93fbb4e93e475d1bc9f8a0e1cdc34d"),
+    ("q8_slice8_422", "0f8a8fed36adf90090ca4067d8243ed1e21eeef652dd814f52f4fa04ea3dd3d9"),
+    ("q8_slice8_423", "53330b05b03b2337537bab4ffc74ea532df34567c390b01187d38a279079303e"),
+    ("q8_slice8_512", "9e9424a626da3248b89b7a83c6789d886e7040a8098b84561002a651eb7ea0b1"),
+]
+
+/// The image for a slice, once its bytes have been compared with the reference.
+priv fn image_of(slice: q8.Slice, entry: str) -> Vec<u8> fails { Trouble } {
+    let image = q8.slice_image(slice) catch { q8.Unsupported { .. } => fail refused(.Check, NO_IMAGE) }
+    if !pinned(entry, image.view_of()) { fail refused(.Check, "the image is not its reference") }
+    std.bytes.Bytes.into_vec(move image)
+}
+
+priv fn pinned(entry: str, image: [u8]) -> bool {
+    let digest = hex(std.crypto.sha256(image))
+    PINS.any({ pin => pin.0 == entry && pin.1 == digest })
+}
+
+priv fn hex(bytes: [u8; 32]) -> str {
+    let digits = "0123456789abcdef"
+    let text = ""
+    for b in bytes {
+        let high = (b >> 4).to_u64()
+        let low = (b & 15).to_u64()
+        text.push(digits[high..high + 1])
+        text.push(digits[low..low + 1])
+    }
+    text
+}

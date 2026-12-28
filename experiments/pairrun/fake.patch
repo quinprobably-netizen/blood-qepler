@@ -1,0 +1,184 @@
+--- a/driver/fake/fake_cuda.c
++++ b/driver/fake/fake_cuda.c
+@@ -12,8 +12,21 @@
+ //                      late    do the work, then return CODE
+ //                      hollow  do nothing and report success. CODE is 0
+ //                      hang    never return, so that the program can be killed there. CODE is 0
++//                      slow    wait CODE milliseconds, then do the work
++//                      crash   end the program with SIGKILL, before the work. CODE is 0
+ //   FAKE_CUDA_OP     signed-mul, signed-add, unsigned-mul or unsigned-add, for an entry whose name
+ //                    is not one of the four frozen ones
++//
++// Added for experiments/pairrun, where each die has a process of its own. Every line of the log starts with
++// CLOCK_BOOTTIME in nanoseconds.
++//   FAKE_CUDA_PCI    "DOMAIN BUS DEVICE", the simulated address. Without it, bus 5 for ordinal 0 and 6 for 1
++//   FAKE_CUDA_SALT   a number up to 255 that changes every handle. Without it, each process hands out the same
++//   FAKE_CUDA_FLIP   "LANE BIT", one wrong bit in the kernel's output
++//   FAKE_CUDA_SKIP   "LANE MASK", the kernel leaves some bytes of one output lane as they were: bit 0 of MASK stands
++//                    for the lowest byte, 15 for the whole lane
++//   FAKE_CUDA_SHORT  "K FROM BYTES", call number K is a copy out that leaves out that many bytes from FROM on, and
++//                    reports success
++//   FAKE_CUDA_STALE  a file that a fresh allocation of the same size holds, as if an earlier request had left it
+ #define _GNU_SOURCE
+ #include "../cuda/cu_abi.h"
+ #include <elf.h>
+@@ -21,8 +34,10 @@
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <signal.h>
+ #include <string.h>
+ #include <sys/syscall.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ // Keep the same kernel thread identity on glibc before gettid was exported.
+@@ -33,9 +48,9 @@
+        ILLEGAL_ADDRESS = 700 };
+ 
+ // Every bit pattern would break if a caller kept only 32 bits.
+-#define CONTEXT UINT64_C(0xc0a7e87000000001)
+-#define MODULE UINT64_C(0x90d01e0000000002)
+-#define FUNCTION UINT64_C(0xf0c7104000000003)
++#define CONTEXT (UINT64_C(0xc0a7e87000000001) ^ (uint64_t)salt << 40)
++#define MODULE (UINT64_C(0x90d01e0000000002) ^ (uint64_t)salt << 40)
++#define FUNCTION (UINT64_C(0xf0c7104000000003) ^ (uint64_t)salt << 40)
+ #define FIRST_ADDRESS UINT64_C(0x0000700500000100)
+ #define STRIDE UINT64_C(0x0000000100010000)
+ #define SLOTS 8
+@@ -44,9 +59,10 @@
+ // ordinal behind a good handle, and ? with the number for any other.
+ #define FIRST_DEVICE 100
+ 
+-enum mode { REFUSE, LATE, HOLLOW, HANG, MODES };
++enum mode { REFUSE, LATE, HOLLOW, HANG, SLOW, CRASH, MODES };
+ static struct fault { int at, code; enum mode mode; } faults[32], *faulting;
+ static int log_fd = -1, calls, planned;
++static int salt, pci[3] = {0, -1, 0}, flip_lane = -1, flip_bit, skip[2] = {-1, 0}, gap[3];
+ static int ready, selected, context_owner, has_module, has_function, pending, op;
+ static struct { uint64_t base; size_t bytes; unsigned char *host; } slots[SLOTS];
+ static uint64_t next_address = FIRST_ADDRESS;
+@@ -54,9 +70,12 @@
+ 
+ static void say(const char *format, ...) {
+     char line[512];
++    struct timespec now;
++    clock_gettime(CLOCK_BOOTTIME, &now);
++    int n = snprintf(line, 32, "%lld ", now.tv_sec * 1000000000LL + now.tv_nsec);
+     va_list args;
+     va_start(args, format);
+-    int n = vsnprintf(line, sizeof line - 1, format, args);
++    n += vsnprintf(line + n, sizeof line - 1 - n, format, args);
+     va_end(args);
+     if (n > (int)sizeof line - 2) n = sizeof line - 2;
+     line[n++] = '\n';
+@@ -82,7 +101,7 @@
+ }
+ 
+ static void plan_faults(const char *text) {
+-    static const char *modes[MODES] = {"refuse ", "late ", "hollow ", "hang "};
++    static const char *modes[MODES] = {"refuse ", "late ", "hollow ", "hang ", "slow ", "crash "};
+     for (;;) {
+         if (planned == sizeof faults / sizeof *faults) malformed();
+         struct fault *next = &faults[planned];
+@@ -98,17 +117,37 @@
+         int sign = *text == '-' ? -1 : 1;
+         text += sign < 0;
+         next->code = sign * number(&text);
+-        if ((mode == REFUSE || mode == LATE) ? !next->code : next->code || sign < 0) malformed();
++        if ((mode == REFUSE || mode == LATE || mode == SLOW) ? !next->code : next->code || sign < 0) malformed();
++        if (mode == SLOW && sign < 0) malformed();
+         ++planned;
+         if (!*text) return;
+         if (*text++ != ';') malformed();
+     }
+ }
+ 
++// Reads COUNT numbers with single spaces between them from the variable, if it is set.
++static void numbers(const char *name, int count, int *to) {
++    const char *text = getenv(name);
++    if (!text) return;
++    for (int i = 0; i < count; ++i) {
++        to[i] = number(&text);
++        if (*text++ != (i + 1 < count ? ' ' : 0)) malformed();
++    }
++}
++
+ __attribute__((constructor)) static void loaded(void) {
+     const char *path = getenv("FAKE_CUDA_LOG"), *plan = getenv("FAKE_CUDA_FAULT");
+     if (path) log_fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+     if (plan) plan_faults(plan);
++    int flip[2] = {-1, 0};
++    numbers("FAKE_CUDA_PCI", 3, pci);
++    numbers("FAKE_CUDA_SALT", 1, &salt);
++    numbers("FAKE_CUDA_FLIP", 2, flip);
++    numbers("FAKE_CUDA_SKIP", 2, skip);
++    numbers("FAKE_CUDA_SHORT", 3, gap);
++    if (salt > 255 || flip[1] > 31 || skip[1] > 15) malformed();
++    flip_lane = flip[0];
++    flip_bit = flip[1];
+     say("loaded");
+ }
+ 
+@@ -126,6 +165,12 @@
+     faulting = 0;
+     for (int i = 0; i < planned; ++i) if (faults[i].at == calls) faulting = &faults[i];
+     while (faulting && faulting->mode == HANG) pause();
++    if (faulting && faulting->mode == CRASH) raise(SIGKILL);
++    if (faulting && faulting->mode == SLOW) {
++        struct timespec wait = {faulting->code / 1000, faulting->code % 1000 * 1000000L};
++        nanosleep(&wait, 0);
++        faulting = 0;
++    }
+     return faulting && faulting->mode != LATE;
+ }
+ static CUresult end(CUresult code) {
+@@ -175,7 +220,12 @@
+     CALL("cuDeviceGetAttribute attribute=%d device=%s", attribute, shown(device));
+     NEED(ready, NOT_INITIALIZED);
+     NEED(known(device), INVALID_DEVICE);
+-    NEED(value && (attribute == 1 || attribute == 2 || attribute == 75 || attribute == 76), INVALID_VALUE);
++    NEED(value, INVALID_VALUE);
++    if (attribute == 50 || attribute == 33 || attribute == 34) {  // PCI domain, bus and device.
++        *value = attribute == 50 ? pci[0] : attribute == 34 ? pci[2] : pci[1] < 0 ? 5 + selected - FIRST_DEVICE : pci[1];
++        return end(OK);
++    }
++    NEED(attribute == 1 || attribute == 2 || attribute == 75 || attribute == 76, INVALID_VALUE);
+     *value = attribute == 75 ? 3 : attribute == 76 ? 7 : 1024;
+     return end(OK);
+ }
+@@ -210,7 +260,9 @@
+             float value, scaled = (float)(op & 2 ? (int)q[i] : (int)(signed char)q[i]) * job.scale;
+             memcpy(&value, x + 4 * i, 4);
+             value = op & 1 ? scaled + value : scaled * value;
+-            memcpy(out + 4 * i, &value, 4);
++            for (int b = 0; b < 4; ++b)
++                if ((int)i != skip[0] || !(skip[1] >> b & 1)) out[4 * i + b] = ((unsigned char *)&value)[b];
++            if ((int)i == flip_lane) out[4 * i + flip_bit / 8] ^= 1 << flip_bit % 8;
+         }
+     }
+     return end(OK);
+@@ -283,6 +335,12 @@
+     slots[i].host = malloc(bytes);
+     if (!slots[i].host) _exit(97);
+     memset(slots[i].host, 0xa5, bytes);  // Fresh device memory is not zero.
++    const char *stale = getenv("FAKE_CUDA_STALE");
++    int old = stale ? open(stale, O_RDONLY | O_CLOEXEC) : -1;
++    if (old >= 0) {
++        if (lseek(old, 0, SEEK_END) == (off_t)bytes && pread(old, slots[i].host, bytes, 0) != (ssize_t)bytes) _exit(97);
++        close(old);
++    }
+     slots[i].base = next_address;
+     slots[i].bytes = bytes;
+     next_address += STRIDE;
+@@ -318,7 +376,9 @@
+     NEED_CONTEXT;
+     const unsigned char *host = resolve(from, bytes);
+     NEED(host && to, INVALID_VALUE);
+-    memcpy(to, host, bytes);
++    size_t from_here = gap[1], left_out = calls == gap[0] ? gap[2] : 0;
++    for (size_t i = 0; i < bytes; ++i)
++        if (i < from_here || i - from_here >= left_out) ((unsigned char *)to)[i] = host[i];
+     return end(OK);
+ }
+ 

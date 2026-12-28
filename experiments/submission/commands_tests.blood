@@ -1,0 +1,172 @@
+namespace submission
+
+// A second opinion on the 102 words. The numbers here are copied by hand from nve4_compute.xml.h, nv_object.xml.h
+// and, for the last six, nouveau's cl906f.h, on purpose: nothing is shared with methods.blood, so a wrong number there shows.
+
+/// Two halves of one address.
+@derive(Copy)
+priv struct Pair { high: u32, low: u32 }
+
+priv fn by_hand(stack: Pair, each: u32, code: Pair, descriptor: u32, fence: Pair, number: u32) -> Vec<u32> {
+    let w: Vec<u32> = [
+        0x20012000, 0xa1c0
+        0x200221e4, stack.high, stack.low
+        0x200320b9, 0, each, 0xff
+        0x200320bc, 0, each, 0xff
+        0x200121df, 0xff000000
+        0x20012085, 0xfe000000
+        0x20022582, code.high, code.low
+        0x200120c4, 0x400
+        0x60402092
+    ]
+    for i in 0u32..64 { w.push(0x3803f - i) }
+    for v in [
+        0x80002044u32, 0x200125a6, 0x1001, 0x200120ad, descriptor, 0x200120af, 3, 0x20012044, 0
+        0x20050004, fence.high, fence.low, number, 0x2, 0
+    ] { w.push(v) }
+    w
+}
+
+/// Every address different from the fixture's, in both halves.
+priv fn elsewhere() -> Request {
+    let r = wanted("unsigned_weight", 257)
+    for (role, at) in [
+        (Role.Code, 0x0500020000u64), (.Bank, 0x0611111100), (.Descriptor, 0x0a0b0c0d00), (.Q, 0x0722222223), (.X, 0x0833333334)
+        (.Out, 0x0944444444), (.Stack, 0x2300040000), (.Commands, 0x0c55555554), (.Fence, 0x1100002230)
+    ] { r.blocks = with_block(r.blocks, role, Block { at, ..r.blocks.of(role) }) }
+    r
+}
+
+test "commands by hand" {
+    let a = by_hand(Pair { high: 0xde, low: 0x20000 }, 0x20000, Pair { high: 0x12, low: 0x40000000 }, 0x56789abc, Pair { high: 0xe2, low: 0x40 }, 7)
+    assert a.len() == 102 && words_of(plan(FIRST, 7, wanted("dequant", 33))?) == a
+    let b = by_hand(Pair { high: 0x23, low: 0x40000 }, 0x20000, Pair { high: 0x5, low: 0x20000 }, 0x0a0b0c0d, Pair { high: 0x11, low: 0x2230 }, 0xfedcba98)
+    let r = elsewhere()
+    r.units = 1
+    assert words_of(plan(FIRST, 0xfedcba98, r)?) == b
+}
+
+/// Two lanes, whose bytes mean different numbers with and without a sign.
+priv fn told_apart() -> Request {
+    let r = wanted("dequant", 2)
+    r.q = [200, 131]
+    r
+}
+
+/// Whether these commands bring a fence and, as soon as it is there, the right output.
+priv fn passes(card: Card, words: Vec<u32>) -> bool fails { Denied } {
+    let request = told_apart()
+    let (r, t) = armed(card, request)?
+    ring_with(mut r, t, words)?
+    // The front end alone first. A fence that needs nobody else has overtaken the kernel.
+    while r.engines[0].advance(mut r.memory, r.card, r.known) {}
+    let early = try r.poll(t)
+    if early is .Ok(false) {
+        r.settle()
+        if !((try r.poll(t)) is .Ok(true)) { return false }
+    } else if early is .Err(_) { return false }
+    let out = try r.publish(t)
+    out is .Ok(o) && o.bytes == expected("dequant", request)
+}
+
+priv fn flipped(words: Vec<u32>, i: u64, bit: u32) -> Vec<u32> {
+    let w = words.clone()
+    w[i] ^= 1 << bit
+    w
+}
+
+/// Bits that change nothing at a first launch, where all caches are still empty.
+priv fn spare(i: u64, bit: u32, word: u32) -> bool {
+    // Which caches to flush. "reuse and caches" is about these.
+    if i == 89 { return bit == 0 || bit == 4 || bit == 12 }
+    // Makes a 0x310 of the wait, whose value counts only at a launch. The fence still waits.
+    if i == 94 && bit == 7 { return true }
+    // Not to wait in the fence, where SERIALIZE has just waited, and to write 4 bytes of it, where nobody reads more.
+    if i == 100 { return bit == 20 || bit == 24 }
+    // "To consecutive methods" and "all to one" mean the same for a single word.
+    bit == 30 && word >> 16 == 0x2001
+}
+
+// The model looks at every bit: turn over any one and the fence stays away, or is wrong or early, or the card
+// reports a fault, or the output is not ours. All 3,264 of them.
+test "every wrong bit" {
+    let words = words_of(plan(FIRST, 1, told_apart())?)
+    let harmless: u64 = 0
+    for i in 0..102 {
+        for bit in 0u32..32 {
+            let same = passes(Card {}, flipped(words, i, bit))?
+            assert same == spare(i, bit, words[i])
+            if same { harmless += 1 }
+        }
+    }
+    // Eight commands of one word, three caches, two fields of the fence and the wait in front of it.
+    assert harmless == 14
+}
+
+// The doorbell says how many words there are. The card takes no more than that, and never half a command.
+test "doorbell length" {
+    let starts: Vec<u64> = [0, 2, 5, 9, 13, 15, 17, 20, 22, 87, 88, 90, 92, 94, 96]
+    for n in 0u64..103 {
+        let (r, t) = armed(Card {}, wanted("dequant", 2))?
+        let bell = r.host.launch(t)?
+        r.deliver(Doorbell { words: n, ..bell })
+        r.host.rang(t, .Accepted)?
+        r.settle()
+        let e = r.engines[0]
+        assert e.at <= bell.at + 4 * n
+        if n == 102 {
+            assert e.front == .Idle && r.poll(t)?
+        } else {
+            // No words are no command either.
+            assert e.front == (if n > 0 && starts.contains(n) { Front.Idle } else { .Hung(.Truncated) }) && !r.poll(t)?
+        }
+    }
+}
+
+test "doorbell in the wrong place" {
+    let zero: u64 = 0
+    for (die, at, words) in [(1u64, zero, zero), (0, TOP, 0), (0, std.u64.MAX, 0), (0, 0, TOP), (0, 0, std.u64.MAX)] {
+        let (r, t) = armed(Card {}, wanted("dequant", 2))?
+        let bell = r.host.launch(t)?
+        r.engines[0].ring(Doorbell { owner: Owner { die, ..bell.owner }, at: if at == 0 { bell.at } else { at }, words: if words == 0 { bell.words } else { words } })
+        assert r.engines[0].front == .Hung(.Doorbell)
+        r.settle()
+        assert r.seen(t)?.word == 0
+    }
+    // A second one while the first is at work stops the card where it is. Afterwards it is a new launch.
+    let (r, t) = armed(Card {}, wanted("dequant", 2))?
+    let bell = r.host.launch(t)?
+    r.deliver(bell)
+    r.deliver(bell)
+    r.host.rang(t, .Accepted)?
+    assert r.engines[0].front == .Hung(.Doorbell)
+    r.deliver(bell)
+    r.settle()
+    assert r.engines[0].front == .Hung(.Doorbell) && !r.poll(t)?
+}
+
+test "second launch without a wait" {
+    let words = words_of(plan(FIRST, 1, wanted("dequant", 2))?)
+    let odd = without(words, 88, 90)
+    let tail = odd.view_of()[90..100].to_vec()
+    odd.truncate(92)
+    for w in tail { odd.push(w) }
+    let (r, t) = armed(Card {}, wanted("dequant", 2))?
+    ring_with(mut r, t, odd)?
+    r.settle()
+    assert r.engines[0].front == .Hung(.Command(0x2bc)) && !r.poll(t)?
+}
+
+// `command` waits only where a command begins with SERIALIZE. No longer command gets that far: the method before it is unknown.
+test "wait inside a command" {
+    let words = words_of(plan(FIRST, 1, wanted("dequant", 2))?)
+    let odd = without(words, 88, 90)
+    let tail = odd.view_of()[94..100].to_vec()
+    odd.truncate(92)
+    for w in [0x20022043u32, 0, 0] { odd.push(w) }
+    for w in tail { odd.push(w) }
+    let (r, t) = armed(Card {}, wanted("dequant", 2))?
+    ring_with(mut r, t, odd)?
+    r.settle()
+    assert r.engines[0].front == .Hung(.Command(0x10c)) && !r.poll(t)?
+}

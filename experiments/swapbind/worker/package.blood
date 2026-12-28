@@ -1,0 +1,13 @@
+Package {
+    name: "swapworker"
+    entry: "swapworker.main"
+    ffi: Ffi {
+        symbols: ["swap_listen", "swap_stopped"]
+        linux: Link { c_sources: ["stop.c"] }
+    }
+    deps: [
+        Dep { name: "swapbind", source: .Path { path: "../bind" }, allow_ffi: true }
+        Dep { name: "swap_launch", source: .Path { path: "../../swap/launch" } }
+        Dep { name: "cuda", source: .Path { path: "../../../driver/cuda" }, allow_ffi: true }
+    ]
+}

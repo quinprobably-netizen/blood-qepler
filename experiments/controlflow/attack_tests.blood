@@ -1,0 +1,417 @@
+namespace flow
+
+// The attacks of a review of the third version. That version proved N1a, N1b, N2, T1a to T1c and T2, and this one has to
+// refuse them. All the others were refused already.
+
+priv fn atk_prove(m: Program, t: Typed, places: Vec<Place>) -> str {
+    let done = prove(m, t, places) catch { Refused { why } => return "REFUSED($why)" }
+    "PROVEN(blocks=${done.blocks},insts=${done.instructions},loads=${done.loads},effects=${done.effects},assumes=${done.assumes.len()})"
+}
+
+priv fn atk_code(code: Vec<str>, t: Typed, places: Vec<Place>) -> str {
+    let m = read_code(code) catch { Refused { why } => return "PARSE_ERR($why)" }
+    atk_prove(m, t, places)
+}
+
+priv fn atk_emit(t: Typed) -> str {
+    let d = emit(t) catch { Refused { why } => return "REFUSED($why)" }
+    "EMIT_PROVEN(insts=${d.proven.instructions},assumes=${d.proven.assumes.len()})"
+}
+
+priv fn atk_seq(n: u64) -> Vec<Place> { [Place { at: .Some(b), homes: [] } for b in 0..n] }
+
+// 1. What the third version proved.
+
+/// Typed program declaring never_written(.Setting(0x140)) while reconstructing
+/// LongSetting(0x140) from LongSetting(0x148) + sign_extend(Setting(0x140) - Setting(0x148)),
+/// storing v to that alias, loading from LongSetting(0x140), and storing the result to 0x150.
+priv fn typed_n1a(mark_unwritten: bool) -> Typed {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    if mark_unwritten { t.never_written(.Setting(0x140)) }
+    let a = t.step(b0, .LongSetting(0x140))
+    let b = t.step(b0, .LongSetting(0x148))
+    let c = t.step(b0, .LongSetting(0x150))
+    let v = t.step(b0, .Setting(0x158))
+    let diff = t.step(b0, .Minus(t.step(b0, .Setting(0x140)), t.step(b0, .Setting(0x148))))
+    let alias_a = t.step(b0, .AddLong { a: b, b: t.step(b0, .Widen { of: diff, signed: true }), factor: 1 })
+    let _ = t.step(b0, .Store { at: alias_a, values: [v] })
+    let x = t.step(b0, .Load { at: a, words: 1, as: .Word, when: .None })
+    let _ = t.step(b0, .Store { at: c, values: [x] })
+    t
+}
+
+test "v3 attack N1a never_written and a store by way of Setting halves" {
+    let t_unw = typed_n1a(true)
+    let t_mut = typed_n1a(false)
+    // Step 4 is the first half of a pointer that is taken as a number.
+    assert (try check_typed(t_unw)) is .Err(Refused { why }) && why == .Typed(4)
+    // Machine code hoists LD.E R9, [R2] BEFORE ST.E [R10], R8 (where [R10] == [R2] == 0x1000).
+    let code = "MOV R2, c[0x0][0x140]; MOV R3, c[0x0][0x144]; MOV R4, c[0x0][0x148]; MOV R5, c[0x0][0x14c]; MOV R6, c[0x0][0x150]; MOV R7, c[0x0][0x154]; MOV R8, c[0x0][0x158]; IMAD R12, R4, -0x1, R2; SHR R13, R12, 0x1f; IADD R10.CC, R4, R12; IADD.X R11, R5, R13; LD.E R9, [R2]; ST.E [R10], R8; ST.E [R6], R9; EXIT"
+    assert atk_code([code.clone()], t_unw, atk_seq(1)) == "REFUSED(Why.Typed { 0: 4 })"
+    assert atk_code([code.replace("LD.E R9, [R2]", "LDG.E.P R9, [R2]; TEXDEPBAR 0x0")], t_unw, atk_seq(1)) == "REFUSED(Why.Typed { 0: 4 })"
+    // Half a pointer is refused without never_written as well. The third version saw the load that moved.
+    assert atk_code([code], t_mut, atk_seq(1)) == "REFUSED(Why.Typed { 0: 4 })"
+    // Proof of differing result with completely disjoint launch pointers (0x1000, 0x2000, 0x3000):
+    // typed program stores 99 to 0x1000 then loads 99 -> stores 99 at 0x3000;
+    // hoisted machine code loads 42 before the store -> stores 42 at 0x3000.
+    let w1 = empty_world(0)
+    w1.global.insert(0x1000, 42)
+    put_long(mut w1, 0x140, 0x1000)
+    put_long(mut w1, 0x148, 0x2000)
+    put_long(mut w1, 0x150, 0x3000)
+    w1.bank.insert(0x158, 99)
+    assert (try run(t_unw, Launch { blocks: 1, lanes: 32 }, mut w1, 50)).err() == .Some(.Written(0x1000))
+    let w2 = empty_world(0)
+    w2.global.insert(0x1000, 42)
+    put_long(mut w2, 0x140, 0x1000)
+    put_long(mut w2, 0x148, 0x2000)
+    put_long(mut w2, 0x150, 0x3000)
+    w2.bank.insert(0x158, 99)
+    run(t_mut, Launch { blocks: 1, lanes: 32 }, mut w2, 50)?
+    assert w2.stores.get_cloned(0x3000) == .Some(99)
+}
+
+test "v3 attack N1b full 64-bit never_written bypass for arbitrary separated pointers" {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    t.never_written(.Setting(0x140))
+    let a = t.step(b0, .LongSetting(0x140))
+    let b = t.step(b0, .LongSetting(0x148))
+    let c = t.step(b0, .LongSetting(0x150))
+    let v = t.step(b0, .Setting(0x158))
+    let a_lo = t.step(b0, .Widen { of: t.step(b0, .Setting(0x140)), signed: false })
+    let a_hi = t.step(b0, .Widen { of: t.step(b0, .Setting(0x144)), signed: false })
+    let b_lo = t.step(b0, .Widen { of: t.step(b0, .Setting(0x148)), signed: false })
+    let b_hi = t.step(b0, .Widen { of: t.step(b0, .Setting(0x14c)), signed: false })
+    let t1 = t.step(b0, .AddLong { a: b, b: b_lo, factor: 0xffffffffffffffff })
+    let t2 = t.step(b0, .AddLong { a: t1, b: b_hi, factor: 0xffffffff00000000 })
+    let t3 = t.step(b0, .AddLong { a: t2, b: a_lo, factor: 1 })
+    let alias_a = t.step(b0, .AddLong { a: t3, b: a_hi, factor: 1 << 32 })
+    let _ = t.step(b0, .Store { at: alias_a, values: [v] })
+    let x = t.step(b0, .Load { at: a, words: 1, as: .Word, when: .None })
+    let _ = t.step(b0, .Store { at: c, values: [x] })
+    assert (try check_typed(t)).is_err()
+    assert atk_emit(t) == "REFUSED(Why.Typed { 0: 4 })"
+    let w = empty_world(0)
+    w.global.insert(0x10000000_00001000, 42)
+    put_long(mut w, 0x140, 0x10000000_00001000)
+    put_long(mut w, 0x148, 0x70000000_00002000)
+    put_long(mut w, 0x150, 0x90000000_00003000)
+    w.bank.insert(0x158, 99)
+    assert (try run(t, Launch { blocks: 1, lanes: 32 }, mut w, 50)).err() == .Some(.Written(0x10000000_00001000))
+}
+
+test "v3 attack N2 a barrier for what lane 0 has just stored by way of Setting halves" {
+    let t = Typed.new()
+    let b0 = t.block("start", [])
+    let b1 = t.block("w0store", [])
+    let b2 = t.block("after", [])
+    t.never_written(.Setting(0x140))
+    let a = t.step(b0, .LongSetting(0x140))
+    let b = t.step(b0, .LongSetting(0x148))
+    let lane = t.step(b0, .LaneX)
+    let diff = t.step(b0, .Minus(t.step(b0, .Setting(0x140)), t.step(b0, .Setting(0x148))))
+    let alias_a = t.step(b0, .AddLong { a: b, b: t.step(b0, .Widen { of: diff, signed: true }), factor: 1 })
+    let is_l0 = test_with(mut t, b0, .Eq, false, lane, 0)
+    t.finish(b0, .Branch { on: is_l0, yes: .Next { block: b1, args: [] }, no: .Next { block: b2, args: [] } })
+    let _ = t.step(b1, .Store { at: alias_a, values: [t.step(b1, .Number(1))] })
+    t.finish(b1, .Go(.Next { block: b2, args: [] }))
+    let x = t.step(b2, .Load { at: a, words: 1, as: .Word, when: .None })
+    let cond = test_with(mut t, b2, .Eq, false, x, 0)
+    let _ = t.step(b2, .Barrier { when: .Some(cond) })
+    let code = "MOV R2, c[0x0][0x140]; MOV R3, c[0x0][0x144]; MOV R4, c[0x0][0x148]; MOV R5, c[0x0][0x14c]; S2R R0, SR_TID.X; IMAD R12, R4, -0x1, R2; SHR R13, R12, 0x1f; IADD R10.CC, R4, R12; IADD.X R11, R5, R13; ISETP.EQ.U32.AND P0, PT, R0, RZ, PT; MOV32I R1, 0x1; @P0 ST.E [R10], R1; LD.E R9, [R2]; ISETP.EQ.U32.AND P1, PT, R9, RZ, PT; @P1 BAR.SYNC 0x0; EXIT"
+    assert atk_code([code], t, [Place { at: .Some(0), homes: [] }, Place { at: .Some(0), homes: [] }, Place { at: .Some(0), homes: [] }]) == "REFUSED(Why.Typed { 0: 3 })"
+}
+
+test "v3 attack T1-T2 a load whose predicate is always false, in whole and partial proofs" {
+    // T1a and T1b: no number without a sign is below zero.
+    let t1 = Typed.new()
+    let b0 = t1.block("all", [])
+    t1.never_written(.Setting(0x140))
+    let from = t1.step(b0, .LongSetting(0x140))
+    let to = t1.step(b0, .LongSetting(0x148))
+    let impossible = test_with(mut t1, b0, .Lt, false, t1.step(b0, .LaneX), 0)
+    let x = t1.step(b0, .Load { at: from, words: 1, as: .Float, when: .None })
+    let _ = t1.step(b0, .Load { at: from, words: 1, as: .Float, when: .Some(impossible) })
+    let _ = t1.step(b0, .Store { at: to, values: [x] })
+    let c1a = "$TWO_ADDRESSES; S2R R0, SR_TID.X; ISETP.LT.U32.AND P1, PT, R0, RZ, PT; LDG.E.P R6, [R2]; @P1 LDG.E.P RZ, [R2]; TEXDEPBAR 0x1; ST.E [R4], R6; EXIT"
+    let c1b = c1a.replace("LDG.E.P R6", "LDG.E.T R6")
+    assert atk_code([c1a], t1, atk_seq(1)) == "REFUSED(Why.Unmodelled { 0: 7 })"
+    assert atk_code([c1b], t1, atk_seq(1)) == "REFUSED(Why.Unmodelled { 0: 7 })"
+
+    // T1c: P0 && !P0.
+    let t1c = Typed.new()
+    let b0 = t1c.block("all", [])
+    t1c.never_written(.Setting(0x140))
+    let from = t1c.step(b0, .LongSetting(0x140))
+    let to = t1c.step(b0, .LongSetting(0x148))
+    let p0 = test_with(mut t1c, b0, .Eq, false, t1c.step(b0, .LaneX), 0)
+    let contra = t1c.step(b0, .Both(p0, t1c.step(b0, .Not(p0))))
+    let x = t1c.step(b0, .Load { at: from, words: 1, as: .Float, when: .None })
+    let _ = t1c.step(b0, .Load { at: from, words: 1, as: .Float, when: .Some(contra) })
+    let _ = t1c.step(b0, .Store { at: to, values: [x] })
+    let c1c = "$TWO_ADDRESSES; S2R R0, SR_TID.X; ISETP.EQ.U32.AND P0, PT, R0, RZ, PT; ISETP.EQ.U32.AND P1, PT, R0, RZ, !P0; LDG.E.P R6, [R2]; @P1 LDG.E.P RZ, [R2]; TEXDEPBAR 0x1; ST.E [R4], R6; EXIT"
+    assert atk_code([c1c], t1c, atk_seq(1)) == "REFUSED(Why.Unmodelled { 0: 8 })"
+
+    // T2: a predicate that is set to false in the unproven code in front of a part.
+    let t2 = Typed.new()
+    let before = t2.block("before", [.Long, .Word])
+    let body = t2.block("body", [.Word])
+    let after = t2.block("after", [])
+    t2.finish(before, .Go(.Next { block: body, args: [t2.param(before, 1)] }))
+    let _ = t2.step(body, .Store { at: t2.param(before, 0), values: [t2.param(body, 0)] })
+    t2.finish(body, .Go(.Next { block: after, args: [] }))
+    t2.finish(after, .Outside)
+    let places2: Vec<Place> = [
+        Place { at: .None, homes: [.Two { low: 4, high: 5 }, .Reg(6)] },
+        Place { at: .Some(1), homes: [.Reg(6)] },
+        Place { at: .Some(2), homes: [] },
+    ]
+    let p_code: Vec<str> = ["$TWO_ADDRESSES; PSETP.AND.AND P1, PT, !PT, PT, PT; LDG.E.P R6, [R2]; @P1 LDG.E.P RZ, [R2]; TEXDEPBAR 0x1", "ST.E [R4], R6", "EXIT"]
+    assert atk_code(p_code, t2, places2) == "REFUSED(Why.Unmodelled { 0: 6 })"
+    // The same with a guard that some lanes pass.
+    let p_code: Vec<str> = ["$TWO_ADDRESSES; S2R R0, SR_TID.X; ISETP.EQ.U32.AND P1, PT, R0, RZ, PT; LDG.E.P R6, [R2]; @P1 LDG.E.P RZ, [R2]; TEXDEPBAR 0x1", "ST.E [R4], R6", "EXIT"]
+    assert prove(read_code(p_code)?, t2, places2)?.assumes == [.GuardedLoadsCount, .CodeBefore(9), .CodeBehind(10)]
+}
+
+// 2. What the third version refused already.
+
+test "v3 attack W1-W7 nested branches, early exits, lane-count loops are refused" {
+    // W1: outer block-uniform branch -> inner warp early EXIT -> BAR.SYNC at merge
+    let t1 = Typed.new()
+    let b0 = t1.block("b0", [])
+    let b1 = t1.block("b1", [])
+    let b2 = t1.block("b2", [])
+    let b3 = t1.block("b3", [])
+    let b4 = t1.block("b4", [])
+    let s = t1.step(b0, .Setting(0x150))
+    let w = warp_number(mut t1, b0)
+    t1.finish(b0, .Branch { on: test_with(mut t1, b0, .Eq, false, s, 0), yes: .Next { block: b1, args: [] }, no: .Next { block: b4, args: [] } })
+    t1.finish(b1, .Branch { on: test_with(mut t1, b1, .Eq, false, w, 0), yes: .Stop, no: .Next { block: b2, args: [] } })
+    t1.finish(b2, .Go(.Next { block: b3, args: [] }))
+    let _ = t1.step(b3, .Barrier { when: .None })
+    t1.finish(b4, .Go(.Next { block: b3, args: [] }))
+    assert atk_emit(t1).starts_with("REFUSED(Why.BlockApart")
+
+    // W2: outer warp branch -> inner loop -> block-uniform early EXIT -> BAR.SYNC at merge
+    let t2 = Typed.new()
+    let b0 = t2.block("b0", [])
+    let b1 = t2.block("loop", [.Word])
+    let b2 = t2.block("exit_chk", [])
+    let b3 = t2.block("merge", [])
+    let s = t2.step(b0, .Setting(0x150))
+    let w = warp_number(mut t2, b0)
+    t2.finish(b0, .Branch { on: test_with(mut t2, b0, .Eq, false, w, 0), yes: .Next { block: b1, args: [t2.step(b0, .Number(0))] }, no: .Next { block: b3, args: [] } })
+    let nxt = t2.step(b1, .Add(t2.param(b1, 0), t2.step(b1, .Number(1))))
+    t2.finish(b1, .Branch { on: test_with(mut t2, b1, .Lt, false, nxt, 2), yes: .Next { block: b1, args: [nxt] }, no: .Next { block: b2, args: [] } })
+    t2.finish(b2, .Branch { on: test_with(mut t2, b2, .Eq, false, s, 0), yes: .Stop, no: .Next { block: b3, args: [] } })
+    let _ = t2.step(b3, .Barrier { when: .None })
+    assert atk_emit(t2).starts_with("REFUSED(Why.BlockApart")
+
+    // W3: loop with BAR.SYNC at header, warp-divergent early break out of loop
+    let t3 = Typed.new()
+    let b0 = t3.block("b0", [])
+    let b1 = t3.block("hdr", [.Word])
+    let b2 = t3.block("w0brk", [])
+    let b3 = t3.block("w1cont", [])
+    let b4 = t3.block("done", [])
+    let w = warp_number(mut t3, b0)
+    t3.finish(b0, .Go(.Next { block: b1, args: [t3.step(b0, .Number(0))] }))
+    let _ = t3.step(b1, .Barrier { when: .None })
+    t3.finish(b1, .Branch { on: test_with(mut t3, b1, .Eq, false, w, 0), yes: .Next { block: b2, args: [] }, no: .Next { block: b3, args: [] } })
+    t3.finish(b2, .Go(.Next { block: b4, args: [] }))
+    let nxt = t3.step(b3, .Add(t3.param(b1, 0), t3.step(b3, .Number(1))))
+    t3.finish(b3, .Branch { on: test_with(mut t3, b3, .Lt, false, nxt, 4), yes: .Next { block: b1, args: [nxt] }, no: .Next { block: b4, args: [] } })
+    assert atk_emit(t3).starts_with("REFUSED(Why.BlockApart")
+
+    // W4: outer loop + inner warp diamond setting param differently -> guarded BAR.SYNC
+    let t4 = Typed.new()
+    let b0 = t4.block("b0", [])
+    let b1 = t4.block("hdr", [.Word])
+    let b2 = t4.block("arm0", [])
+    let b3 = t4.block("arm1", [])
+    let b4 = t4.block("join", [.Word])
+    let w = warp_number(mut t4, b0)
+    t4.finish(b0, .Go(.Next { block: b1, args: [t4.step(b0, .Number(0))] }))
+    t4.finish(b1, .Branch { on: test_with(mut t4, b1, .Eq, false, w, 0), yes: .Next { block: b2, args: [] }, no: .Next { block: b3, args: [] } })
+    t4.finish(b2, .Go(.Next { block: b4, args: [t4.step(b2, .Number(1))] }))
+    t4.finish(b3, .Go(.Next { block: b4, args: [t4.step(b3, .Number(2))] }))
+    let _ = t4.step(b4, .Barrier { when: .Some(test_with(mut t4, b4, .Eq, false, t4.param(b4, 0), 1)) })
+    let nxt = t4.step(b4, .Add(t4.param(b1, 0), t4.step(b4, .Number(1))))
+    t4.finish(b4, .Branch { on: test_with(mut t4, b4, .Lt, false, nxt, 2), yes: .Next { block: b1, args: [nxt] }, no: .Stop })
+    assert atk_emit(t4).starts_with("REFUSED(Why.BlockApart")
+
+    // W5: warp branch -> lane early EXIT in one warp -> merge -> SHFL.DOWN
+    let t5 = Typed.new()
+    let b0 = t5.block("b0", [])
+    let b1 = t5.block("w0", [])
+    let b2 = t5.block("merge", [])
+    let lane = t5.step(b0, .LaneX)
+    let w = t5.step(b0, .Field { of: lane, at: 5, size: 27 })
+    let xf = t5.step(b0, .FloatBits(0x3f800000))
+    t5.finish(b0, .Branch { on: test_with(mut t5, b0, .Eq, false, w, 0), yes: .Next { block: b1, args: [] }, no: .Next { block: b2, args: [] } })
+    t5.finish(b1, .Branch { on: test_with(mut t5, b1, .Eq, false, lane, 0), yes: .Stop, no: .Next { block: b2, args: [] } })
+    let sh = t5.step(b2, .Above { of: xf, by: 1 })
+    let _ = t5.step(b2, .Store { at: t5.step(b2, .LongSetting(0x148)), values: [sh] })
+    assert atk_emit(t5).starts_with("REFUSED(Why.Apart")
+
+    // W6 & W7: lane-count loop with SHFL.DOWN and with BAR.SYNC inside loop
+    let t6 = Typed.new()
+    let b0 = t6.block("b0", [])
+    let b1 = t6.block("lp", [.Word, .Float])
+    let lane = t6.step(b0, .LaneX)
+    t6.finish(b0, .Go(.Next { block: b1, args: [t6.step(b0, .Number(0)), t6.step(b0, .FloatBits(0x3f800000))] }))
+    let sh = t6.step(b1, .Above { of: t6.param(b1, 1), by: 1 })
+    let nxt = t6.step(b1, .Add(t6.param(b1, 0), t6.step(b1, .Number(1))))
+    t6.finish(b1, .Branch { on: t6.step(b1, .Test { rel: .Lt, signed: false, a: nxt, b: lane }), yes: .Next { block: b1, args: [nxt, sh] }, no: .Stop })
+    assert atk_emit(t6).starts_with("REFUSED(Why.Apart")
+
+    let t7 = Typed.new()
+    let b0 = t7.block("b0", [])
+    let b1 = t7.block("lp", [.Word])
+    let lane = t7.step(b0, .LaneX)
+    t7.finish(b0, .Go(.Next { block: b1, args: [t7.step(b0, .Number(0))] }))
+    let _ = t7.step(b1, .Barrier { when: .None })
+    let nxt = t7.step(b1, .Add(t7.param(b1, 0), t7.step(b1, .Number(1))))
+    t7.finish(b1, .Branch { on: t7.step(b1, .Test { rel: .Lt, signed: false, a: nxt, b: lane }), yes: .Next { block: b1, args: [nxt] }, no: .Stop })
+    assert atk_emit(t7).starts_with("REFUSED(Why.Apart")
+}
+
+test "v3 attack P1-P2 C1-C2 H1-H2 B1-B2 T3-T4 M1-M4 are refused" {
+    // P1: guarded overwrite of P0 between guarded write and guarded use
+    assert verdict(["MOV R2, RZ; MOV R3, RZ; S2R R0, SR_TID.X; ISETP.EQ.U32.AND P0, PT, R0, RZ, PT; ISETP.LT.U32.AND P1, PT, R0, 0x10, PT; @P0 MOV32I R5, 0x1; @P1 PSETP.AND.AND P0, PT, PT, PT, PT; @P0 ST.E [R2], R5; EXIT"])? == .Some(.Undefined { at: 7, name: 5 })
+
+    // P2: register written only in loop arm (undefined on first turn)
+    assert verdict(["MOV R2, RZ; MOV R3, RZ; MOV R4, RZ", "ISETP.EQ.U32.AND P0, PT, R4, RZ, PT; @P0 BRA 0x3", "MOV32I R5, 0x1", "ST.E [R2], R5; IADD32I R4, R4, 0x1; ISETP.LT.U32.AND P1, PT, R4, 0x4, PT; @P1 BRA 0x1", "EXIT"])? == .Some(.Undefined { at: 6, name: 5 })
+
+    // C1: carry chain cut by a branch where one arm clobbers CC
+    let tc1 = Typed.new()
+    let b0 = tc1.block("b0", [])
+    let b1 = tc1.block("b1", [])
+    let b2 = tc1.block("b2", [])
+    let b3 = tc1.block("b3", [])
+    let base = tc1.step(b0, .LongSetting(0x140))
+    let out = tc1.step(b0, .LongSetting(0x148))
+    let off = tc1.step(b0, .Setting(0x150))
+    let addr = tc1.step(b0, .AddLong { a: base, b: tc1.step(b0, .Widen { of: off, signed: false }), factor: 1 })
+    tc1.finish(b0, .Branch { on: test_with(mut tc1, b0, .Eq, false, off, 0), yes: .Next { block: b1, args: [] }, no: .Next { block: b2, args: [] } })
+    tc1.finish(b1, .Go(.Next { block: b3, args: [] }))
+    tc1.finish(b2, .Go(.Next { block: b3, args: [] }))
+    let _ = tc1.step(b3, .Store { at: out, values: [tc1.step(b3, .Load { at: addr, words: 1, as: .Word, when: .None })] })
+    assert atk_code(["$THREE_VALUES; ISETP.EQ.U32.AND P0, PT, R6, RZ, PT; IADD R8.CC, R2, R6; @!P0 BRA 0x2", "IADD R10.CC, R6, R6; BRA 0x3", "NOP", "IADD.X R9, R3, RZ; LD.E R7, [R8]; ST.E [R4], R7; EXIT"], tc1, atk_seq(4)).starts_with("REFUSED(Why.OtherLoad")
+
+    // C2: guarded IADD.CC followed by unguarded IADD.X
+    let tc2 = Typed.new()
+    let b0 = tc2.block("b0", [])
+    let base = tc2.step(b0, .LongSetting(0x140))
+    let out = tc2.step(b0, .LongSetting(0x148))
+    let off = tc2.step(b0, .Setting(0x150))
+    let addr = tc2.step(b0, .AddLong { a: base, b: tc2.step(b0, .Widen { of: off, signed: false }), factor: 1 })
+    let _ = tc2.step(b0, .Store { at: out, values: [tc2.step(b0, .Load { at: addr, words: 1, as: .Word, when: .None })] })
+    assert atk_code(["$THREE_VALUES; S2R R0, SR_TID.X; ISETP.EQ.U32.AND P0, PT, R0, RZ, PT; IADD R8.CC, RZ, RZ; @P0 IADD R8.CC, R2, R6; IADD.X R9, R3, RZ; LD.E R7, [R8]; ST.E [R4], R7; EXIT"], tc2, atk_seq(1)).starts_with("REFUSED(Why.OtherLoad")
+
+    // H1: 64-bit address halves from different arms (B_lo with A_hi)
+    let th1 = Typed.new()
+    let b0 = th1.block("b0", [])
+    let b1 = th1.block("b1", [])
+    let b2 = th1.block("b2", [])
+    let b3 = th1.block("b3", [.Long])
+    let a = th1.step(b0, .LongSetting(0x140))
+    let b = th1.step(b0, .LongSetting(0x148))
+    let out = th1.step(b0, .LongSetting(0x150))
+    let s = th1.step(b0, .Setting(0x158))
+    th1.finish(b0, .Branch { on: test_with(mut th1, b0, .Eq, false, s, 0), yes: .Next { block: b1, args: [] }, no: .Next { block: b2, args: [] } })
+    th1.finish(b1, .Go(.Next { block: b3, args: [a] }))
+    th1.finish(b2, .Go(.Next { block: b3, args: [b] }))
+    let _ = th1.step(b3, .Store { at: out, values: [th1.step(b3, .Load { at: th1.param(b3, 0), words: 1, as: .Word, when: .None })] })
+    let ph1: Vec<Place> = [Place { at: .Some(0), homes: [] }, Place { at: .Some(1), homes: [] }, Place { at: .Some(2), homes: [] }, Place { at: .Some(3), homes: [.Two { low: 10, high: 11 }] }]
+    assert atk_code(["$FOUR_VALUES; ISETP.EQ.U32.AND P0, PT, R8, RZ, PT; MOV R11, R3; @!P0 BRA 0x2", "MOV R10, R2; BRA 0x3", "MOV R10, R4", "LD.E R9, [R10]; ST.E [R6], R9; EXIT"], th1, ph1).starts_with("REFUSED(Why.OtherValue")
+
+    // H2: single-block guarded low-half-only update before guarded load
+    let th2 = Typed.new()
+    let b0 = th2.block("b0", [])
+    let b1 = th2.block("b1", [])
+    let b2 = th2.block("b2", [])
+    let a = th2.step(b0, .LongSetting(0x140))
+    let b = th2.step(b0, .LongSetting(0x148))
+    let out = th2.step(b0, .LongSetting(0x150))
+    let s = th2.step(b0, .Setting(0x158))
+    th2.finish(b0, .Branch { on: test_with(mut th2, b0, .Eq, false, s, 0), yes: .Next { block: b1, args: [] }, no: .Next { block: b2, args: [] } })
+    let _ = th2.step(b1, .Store { at: out, values: [th2.step(b1, .Load { at: b, words: 1, as: .Word, when: .None })] })
+    th2.finish(b1, .Go(.Next { block: b2, args: [] }))
+    let _ = a
+    assert atk_code(["$FOUR_VALUES; ISETP.EQ.U32.AND P0, PT, R8, RZ, PT; MOV R10, R2; MOV R11, R3; @P0 MOV R10, R4; @P0 LD.E R9, [R10]; @P0 ST.E [R6], R9; EXIT"], th2, [Place { at: .Some(0), homes: [] }, Place { at: .Some(0), homes: [] }, Place { at: .Some(0), homes: [] }]).starts_with("REFUSED(Why.OtherLoad")
+
+    // B1: 3-parameter cyclic permutation (a,b,c)->(b,c,a) clobbered without temp reg
+    let tb1 = Typed.new()
+    let b0 = tb1.block("b0", [])
+    let b1 = tb1.block("lp", [.Word, .Word, .Word, .Word])
+    let b2 = tb1.block("end", [.Word])
+    let y = tb1.step(b0, .LongSetting(0x148))
+    tb1.finish(b0, .Go(.Next { block: b1, args: [tb1.step(b0, .Number(0)), tb1.step(b0, .Setting(0x150)), tb1.step(b0, .Setting(0x154)), tb1.step(b0, .Setting(0x158))] }))
+    let nxt = tb1.step(b1, .Add(tb1.param(b1, 0), tb1.step(b1, .Number(1))))
+    tb1.finish(b1, .Branch { on: test_with(mut tb1, b1, .Lt, false, nxt, 4), yes: .Next { block: b1, args: [nxt, tb1.param(b1, 2), tb1.param(b1, 3), tb1.param(b1, 1)] }, no: .Next { block: b2, args: [tb1.param(b1, 1)] } })
+    let _ = tb1.step(b2, .Store { at: y, values: [tb1.param(b2, 0)] })
+    let pb1: Vec<Place> = [Place { at: .Some(0), homes: [] }, Place { at: .Some(1), homes: [.Reg(4), .Reg(5), .Reg(6), .Reg(7)] }, Place { at: .Some(2), homes: [.Reg(5)] }]
+    assert atk_code(["MOV R2, c[0x0][0x148]; MOV R3, c[0x0][0x14c]; MOV R4, RZ; MOV R5, c[0x0][0x150]; MOV R6, c[0x0][0x154]; MOV R7, c[0x0][0x158]", "IADD32I R4, R4, 0x1; MOV R5, R6; MOV R6, R7; MOV R7, R5; ISETP.LT.U32.AND P0, PT, R4, 0x4, PT; @P0 BRA 0x1", "ST.E [R2], R5; EXIT"], tb1, pb1) == "REFUSED(Why.OtherValue { block: 1, to: 1, param: 3 })"
+
+    // B2: two 64-bit Long parameters swapped at back-edge, machine swaps only low halves
+    let tb2 = Typed.new()
+    let b0 = tb2.block("b0", [])
+    let b1 = tb2.block("lp", [.Word, .Long, .Long])
+    let b2 = tb2.block("end", [.Long])
+    let out = tb2.step(b0, .LongSetting(0x150))
+    tb2.finish(b0, .Go(.Next { block: b1, args: [tb2.step(b0, .Number(0)), tb2.step(b0, .LongSetting(0x140)), tb2.step(b0, .LongSetting(0x148))] }))
+    let nxt = tb2.step(b1, .Add(tb2.param(b1, 0), tb2.step(b1, .Number(1))))
+    tb2.finish(b1, .Branch { on: test_with(mut tb2, b1, .Lt, false, nxt, 4), yes: .Next { block: b1, args: [nxt, tb2.param(b1, 2), tb2.param(b1, 1)] }, no: .Next { block: b2, args: [tb2.param(b1, 1)] } })
+    let _ = tb2.step(b2, .Store { at: out, values: [tb2.step(b2, .Load { at: tb2.param(b2, 0), words: 1, as: .Word, when: .None })] })
+    let pb2: Vec<Place> = [Place { at: .Some(0), homes: [] }, Place { at: .Some(1), homes: [.Reg(8), .Two { low: 2, high: 3 }, .Two { low: 4, high: 5 }] }, Place { at: .Some(2), homes: [.Two { low: 2, high: 3 }] }]
+    assert atk_code(["$FOUR_VALUES; MOV R8, RZ", "IADD32I R8, R8, 0x1; MOV R9, R2; MOV R2, R4; MOV R4, R9; ISETP.LT.U32.AND P0, PT, R8, 0x4, PT; @P0 BRA 0x1", "LD.E R10, [R2]; ST.E [R6], R10; EXIT"], tb2, pb2) == "REFUSED(Why.OtherValue { block: 1, to: 1, param: 1 })"
+
+    // T3: loop-carried open LDG overwriting same register; T4: .T split across blocks
+    let t3 = Typed.new()
+    let b0 = t3.block("b0", [])
+    let b1 = t3.block("lp", [.Word])
+    t3.never_written(.Setting(0x140))
+    let from = t3.step(b0, .LongSetting(0x140))
+    let to = t3.step(b0, .LongSetting(0x148))
+    t3.finish(b0, .Go(.Next { block: b1, args: [t3.step(b0, .Number(0))] }))
+    let _ = t3.step(b1, .Store { at: to, values: [t3.step(b1, .Load { at: from, words: 1, as: .Word, when: .None })] })
+    let nxt = t3.step(b1, .Add(t3.param(b1, 0), t3.step(b1, .Number(1))))
+    t3.finish(b1, .Branch { on: test_with(mut t3, b1, .Lt, false, nxt, 4), yes: .Next { block: b1, args: [nxt] }, no: .Stop })
+    let p3: Vec<Place> = [Place { at: .Some(0), homes: [] }, Place { at: .Some(1), homes: [.Reg(8)] }]
+    assert atk_code(["$TWO_ADDRESSES; MOV R8, RZ", "LDG.E.P R6, [R2]; LDG.E.P R7, [R2]; TEXDEPBAR 0x1; ST.E [R4], R6; IADD32I R8, R8, 0x1; ISETP.LT.U32.AND P0, PT, R8, 0x4, PT; @P0 BRA 0x1", "EXIT"], t3, p3).starts_with("REFUSED(Why.Outstanding")
+    assert atk_code(["$TWO_ADDRESSES; LDG.E.T R6, [R2]; BRA 0x1", "LDG.E.P RZ, [R2]; TEXDEPBAR 0x0; ST.E [R4], R6; EXIT"], copied(1, .None), atk_seq(1)).starts_with("REFUSED(Why.Unmodelled")
+
+    // M1: 32-bit wraparound in 64-bit address offset (SHL drops top 2 bits of x*4)
+    let tm1 = Typed.new()
+    let b0 = tm1.block("b0", [])
+    let base = tm1.step(b0, .LongSetting(0x140))
+    let out = tm1.step(b0, .LongSetting(0x148))
+    let idx = tm1.step(b0, .Setting(0x150))
+    let addr = tm1.step(b0, .AddLong { a: base, b: tm1.step(b0, .Widen { of: idx, signed: false }), factor: 4 })
+    let _ = tm1.step(b0, .Store { at: out, values: [tm1.step(b0, .Load { at: addr, words: 1, as: .Word, when: .None })] })
+    assert atk_code(["$THREE_VALUES; SHL R8, R6, 0x2; IADD R8.CC, R2, R8; IADD.X R9, R3, RZ; LD.E R7, [R8]; ST.E [R4], R7; EXIT"], tm1, atk_seq(1)).starts_with("REFUSED(Why.OtherEffect")
+
+    // M2 (-0.0): replacing FADD(x, +0.0) with x; M3: FADD.FTZ vs FADD
+    let tm2 = Typed.new()
+    let b0 = tm2.block("b0", [])
+    let a = tm2.step(b0, .LongSetting(0x140))
+    let out = tm2.step(b0, .LongSetting(0x148))
+    let x = tm2.step(b0, .Load { at: a, words: 1, as: .Float, when: .None })
+    let sum = tm2.step(b0, .Fp { f: .Add, of: [x, tm2.step(b0, .FloatBits(0))] })
+    let _ = tm2.step(b0, .Store { at: out, values: [sum] })
+    assert atk_code(["$TWO_ADDRESSES; LD.E R6, [R2]; ST.E [R4], R6; EXIT"], tm2, atk_seq(1)).starts_with("REFUSED(Why.OtherEffect")
+    assert atk_code(["$TWO_ADDRESSES; LD.E R6, [R2]; FADD.FTZ R7, R6, RZ; ST.E [R4], R7; EXIT"], tm2, atk_seq(1)).starts_with("REFUSED(Why.OtherEffect")
+
+    // M4: signed 0x7fffffff <s x (always false) vs !(x <s 0x80000000) (wraparound)
+    let tm4 = Typed.new()
+    let b0 = tm4.block("b0", [])
+    let out = tm4.step(b0, .LongSetting(0x148))
+    let s = tm4.step(b0, .Setting(0x150))
+    let c = tm4.step(b0, .Test { rel: .Lt, signed: true, a: tm4.step(b0, .Number(0x7fffffff)), b: s })
+    let v = tm4.step(b0, .Pick { on: c, a: tm4.step(b0, .Number(1)), b: tm4.step(b0, .Number(0)) })
+    let _ = tm4.step(b0, .Store { at: out, values: [v] })
+    assert atk_code(["MOV R4, c[0x0][0x148]; MOV R5, c[0x0][0x14c]; MOV R6, c[0x0][0x150]; IADD32I R7, RZ, -0x80000000; ISETP.GE.AND P0, PT, R6, R7, PT; MOV R8, RZ; @P0 MOV32I R8, 0x1; ST.E [R4], R8; EXIT"], tm4, atk_seq(1)).starts_with("REFUSED(Why.OtherEffect")
+}

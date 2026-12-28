@@ -1,0 +1,8 @@
+Package {
+    name: "q8link"
+    entry: "q8link.main"
+    deps: [
+        Dep { name: "q8bind", source: .Path { path: "../bind" }, allow_ffi: true }
+        Dep { name: "cuda", source: .Path { path: "../../../driver/cuda" }, allow_ffi: true }
+    ]
+}

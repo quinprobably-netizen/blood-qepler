@@ -1,0 +1,23 @@
+# What cuobjdump and nvdisasm 11.4.3 say about the two types. Image docker.io/nvidia/cuda:11.4.3-devel-ubuntu20.04, offline.
+
+$ cuobjdump -elf global.cubin
+.section .rel.text.global	REL
+0x38    table    R_CUDA_ABS32_HI_23
+0x18    table    R_CUDA_ABS32_LO_23
+
+$ nvdisasm global.cubin
+        /*0018*/                   MOV32I R3, 32@lo(table);
+        /*0028*/                   MOV32I R5, 0x4;
+        /*0038*/                   MOV32I R3, 32@hi(table);
+
+# A kernel that stores the address table+8. The offset is a separate addition and the records name the table alone.
+ mov.u64 %rd3, table+8;
+$ cuobjdump -elf addr8.cubin
+.section .rel.text.global	REL
+0x20    table    R_CUDA_ABS32_HI_23
+0x10    table    R_CUDA_ABS32_LO_23
+$ nvdisasm addr8.cubin
+        /*0010*/                   MOV32I R4, 32@lo(table);
+        /*0020*/                   MOV32I R0, 32@hi(table);
+        /*0030*/                   IADD32I R4.CC, R4, 0x8;
+        /*0038*/                   IADD.X R5, RZ, R0;

@@ -1,0 +1,228 @@
+namespace submission
+
+priv const FIRST: Owner = Owner { die: 0, context: 1, generation: 1 }
+
+/// A launch that surely exists.
+priv fn wanted(kernel: str, lanes: u64) -> Request {
+    match move fixture(kernel, lanes) {
+        .Some(r) => r,
+        .None => {
+            assert false
+            wanted("dequant", 1)
+        }
+    }
+}
+
+priv fn bytes_of(p: Plan, role: Role) -> Vec<u8> {
+    for w in p.writes { if w.role == role { return w.bytes.clone() } }
+    []
+}
+
+priv fn words_of(p: Plan) -> Vec<u32> {
+    let b = bytes_of(p, .Commands)
+    [std.bytes.load_u32_le(b, 4 * i) for i in 0..b.len() / 4]
+}
+
+// What dispatch/ writes is what the card will find, byte for byte, with the launch words in one piece.
+test "plan keeps dispatch bytes" {
+    for kernel in NAMES {
+        for lanes in [1u64, 33, 257, 1024] {
+            let r = wanted(kernel, lanes)
+            let b: view Blocks = r.blocks
+            let made = dispatch.dispatch(dispatch.Request {
+                lanes, scale: r.scale, q: span(b.q), x: span(b.x), out: span(b.out)
+                code: span(b.code), entry: r.entry, bank: span(b.bank), descriptor: span(b.descriptor)
+            })?
+            let p = plan(FIRST, 7, r)?
+            assert bytes_of(p, .Descriptor) == made.descriptor.view_of().to_vec()
+            assert bytes_of(p, .Bank) == made.bank.view_of().to_vec()
+            let commands = bytes_of(p, .Commands)
+            assert commands.len() == 408 && commands.view_of()[360..384].to_vec() == made.methods.view_of().to_vec()
+            // The launch points at the descriptor block, the descriptor at the bank block and the entry.
+            assert dispatch.read_words(commands.view_of()[360..384])? == b.descriptor.at
+            let seen = dispatch.read(bytes_of(p, .Descriptor))?
+            assert seen.bank == b.bank.at && seen.entry == r.entry && seen.lanes == lanes
+            assert bytes_of(p, .Code).view_of()[r.entry..r.entry + 192].to_vec() != [0 for _ in 0..192]
+            // The number in the fence is the submission, at the fence, written last.
+            let words = words_of(p)
+            assert words.view_of()[96..102].to_vec() == [0x20050004, 0xe2, 0x40, 7, 2, 0]
+            assert p.writes[6].role == .Fence && p.writes[6].bytes == [0, 0, 0, 0]
+        }
+    }
+}
+
+priv fn verdict(r: Request) -> Option<BadPlan> {
+    let _ = try { plan(FIRST, 1, r)? } catch { e => return .Some(e) }
+    .None
+}
+
+test "plan refusals" {
+    assert (try plan(FIRST, 0, wanted("dequant", 257))) is .Err(BadPlan.Zero)
+    let good = wanted("dequant", 257)
+    assert verdict(good) == .None
+
+    let r = good.clone()
+    r.code.push(0)
+    assert verdict(r) == .Some(.WrongLength(.Code))
+    r = good.clone()
+    r.q.push(0)
+    assert verdict(r) == .Some(.WrongLength(.Q))
+    r = good.clone()
+    r.x.clear()
+    assert verdict(r) == .Some(.WrongLength(.X))
+    r = good.clone()
+    r.lanes = 1025
+    assert verdict(r) == .Some(.Launch(.Unsupported))
+    for units in [0u64, 17] {
+        r = good.clone()
+        r.units = units
+        assert verdict(r) == .Some(.Units)
+    }
+    // One unit more than the stack was made for.
+    r = good.clone()
+    r.units = 14
+    assert verdict(r) == .Some(.TooSmall(.Stack))
+    r.units = 16
+    r.blocks.stack = Block { bytes: 16 * 0x20000, ..r.blocks.stack }
+    assert verdict(r) == .None
+}
+
+// `dispatch` first asks what fits a field, then for Mesa's rules, then for ours.
+test "plan refusals of the launcher" {
+    for (entry, why) in [(0x100000000u64, dispatch.Refused.TooWide), (0xffffff81, .Misaligned), (0xffffff80, .OutOfRange)] {
+        let r = wanted("dequant", 2)
+        // The code block is only looked at after the launch, so nobody has to fill 4 GB.
+        r.blocks.code = Block { at: 0x1000000000, bytes: 0x100001000, ..r.blocks.code }
+        r.entry = entry
+        assert verdict(r) == .Some(.Launch(why))
+    }
+}
+
+/// The bytes of a descriptor that says nothing but its three stack sizes, with something in the bits next to them.
+priv fn stacks(low: u32, high: u32, calls: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(256)
+    b.put_u32_le(180, low | 0x08000000)
+    b.put_u32_le(184, high | 0x09000000)
+    b.put_u32_le(188, calls | 0x30000000)
+    b.into_vec()
+}
+
+// Our kernels have no local memory, so nothing else would notice a mistake in it.
+// The numbers come from Mesa's own lines, run by reference/stack.sh.
+test "stack sizes" {
+    for (low, high, calls, units, each, total) in [
+        (0x0u32, 0x0u32, 0x800u32, 13u64, 0x20000u64, 0x1a0000u64),
+        (0x0, 0x0, 0x800, 1, 0x20000, 0x20000),
+        (0x10, 0x0, 0x800, 13, 0x28000, 0x220000),
+        (0x0, 0x10, 0x800, 13, 0x28000, 0x220000),
+        (0x7fb0, 0x0, 0x800, 13, 0x3ff8000, 0x33fa0000),
+        (0x20, 0x30, 0x0, 3, 0x28000, 0x80000),
+        (0x0, 0x0, 0x200, 1, 0x8000, 0x20000),
+        (0x0, 0x0, 0x201, 5, 0x10000, 0x60000),
+        (0x100, 0x200, 0x1000, 16, 0x1c0000, 0x1c00000),
+    ] {
+        assert (try stack_per_unit(stacks(low, high, calls))).ok() == .Some(each)
+        assert stack_total(units, each) == total
+    }
+}
+
+// What Mesa tells one unit, for a call stack of 0x200, 0x400, 0x600 and 0x800, so 0x8000 to 0x20000 for each unit.
+// One row for each number of units, run by reference/stack.sh.
+test "stack share" {
+    let rows = [
+        [0x20000u32, 0x20000, 0x20000, 0x20000],
+        [0x10000, 0x10000, 0x20000, 0x20000],
+        [0x8000, 0x10000, 0x20000, 0x20000],
+        [0x8000, 0x10000, 0x18000, 0x20000],
+        [0x8000, 0x10000, 0x18000, 0x20000],
+        [0x8000, 0x10000, 0x18000, 0x20000],
+        [0x8000, 0x10000, 0x18000, 0x20000],
+        [0x8000, 0x10000, 0x18000, 0x20000],
+        [0x8000, 0x10000, 0x18000, 0x20000],
+        [0x8000, 0x10000, 0x18000, 0x20000],
+        [0x8000, 0x10000, 0x18000, 0x20000],
+        [0x8000, 0x10000, 0x18000, 0x20000],
+        [0x8000, 0x10000, 0x18000, 0x20000],
+        [0x8000, 0x10000, 0x18000, 0x20000],
+        [0x8000, 0x10000, 0x18000, 0x20000],
+        [0x8000, 0x10000, 0x18000, 0x20000],
+    ]
+    let b = wanted("dequant", 1).blocks
+    for i in 0..rows.len() {
+        for j in 0u64..4 {
+            let words = setup(b, i + 1, 0x8000 * (j + 1))
+            assert words[7] == rows[i][j]
+            assert words[6] == 0 && words[10] == 0 && words[11] == words[7]
+            // That is every size: 0x20000 more for each unit is 0x20000 more in the share, up to the largest there is.
+            for k in 1u64..512 { assert stack_share(i + 1, 0x8000 * (j + 1) + 0x20000 * k) == rows[i][j].to_u64() + 0x20000 * k }
+        }
+    }
+    assert rows.len() == MOST_UNITS
+}
+
+// Up to 1 MiB for 32 threads and their call stack, as Mesa has it. Also run by reference/stack.sh.
+test "stack limit" {
+    for (low, high, calls, fits) in [
+        (0x0u32, 0x0u32, 0xfffffu32, true),
+        (0x0, 0x0, 0x100000, false),
+        (0x7fb0, 0x0, 0x9ff, true),
+        (0x7fb0, 0x0, 0xa00, false),
+        (0x7ff0, 0x0, 0x1ff, true),
+        (0x4000, 0x4000, 0x0, false),
+        (0xffffff, 0xffffff, 0xffffff, false),
+    ] {
+        let each = try stack_per_unit(stacks(low, high, calls))
+        assert if fits { each is .Ok(0x4000000) } else { each is .Err(BadPlan.StackTooLarge) }
+    }
+}
+
+/// The same launch with one block changed.
+priv fn moved(role: Role, at: u64, bytes: u64) -> Option<BadPlan> {
+    let r = wanted("dequant", 257)
+    let b = r.blocks.of(role)
+    r.blocks = with_block(r.blocks, role, Block { at, bytes, ..b })
+    verdict(r)
+}
+
+priv fn with_block(b: Blocks, role: Role, to: Block) -> Blocks {
+    let c = b.clone()
+    match role {
+        .Code => c.code = to, .Bank => c.bank = to, .Descriptor => c.descriptor = to, .Q => c.q = to, .X => c.x = to
+        .Out => c.out = to, .Stack => c.stack = to, .Commands => c.commands = to, .Fence => c.fence = to
+    }
+    c
+}
+
+test "plan ranges" {
+    let size: u64 = 13 * 0x20000
+    for (role, at, bytes, why) in [
+        (Role.Stack, 0xde00000000u64, size, Option<BadPlan>.None), (.Stack, 0xde00010000, size, .Some(.Misaligned(.Stack))),
+        (.Stack, 0xe0000000, size, .Some(.OutOfRange(.Stack))), (.Stack, 0xfffff00000, size, .Some(.OutOfRange(.Stack))),
+        (.Stack, 0xde00000000, size - 1, .Some(.TooSmall(.Stack))), (.Stack, 0xde00000000, std.u64.MAX, .Some(.OutOfRange(.Stack))),
+        (.Commands, 0xe100000002, 408, .Some(.Misaligned(.Commands))), (.Commands, 0xe100000000, 407, .Some(.TooSmall(.Commands))),
+        (.Commands, 0x1000, 408, .Some(.OutOfRange(.Commands))), (.Commands, 0x10000000000, 408, .Some(.OutOfRange(.Commands))),
+        (.Fence, 0xe200000048, 16, .Some(.Misaligned(.Fence))), (.Fence, 0xe200000040, 15, .Some(.TooSmall(.Fence))),
+        (.Fence, 0xfffffffff0, 16, .None), (.Fence, 0xfffffffff0, 17, .Some(.OutOfRange(.Fence))),
+        // Not a byte in common with the block next to it, but a page.
+        (.Fence, 0x56789abd00, 16, .Some(.Shared(.Descriptor, .Fence))), (.Fence, 0xe100000ff0, 16, .Some(.Shared(.Commands, .Fence))),
+        (.Fence, 0xe100001000, 16, .None), (.Fence, 0xbd00000300, 16, .Some(.Shared(.Out, .Fence))),
+        // Bytes in common are dispatch's to refuse, if both blocks are its own.
+        (.Out, 0x9a00001004, 1028, .Some(.Launch(.Overlap))), (.Out, 0x9a00001800, 1028, .Some(.Shared(.X, .Out))),
+    ] { assert moved(role, at, bytes) == why }
+}
+
+test "plan memory" {
+    let good = wanted("offset", 33)
+    for (role, block) in good.blocks.all() {
+        // Other addresses, same allocation. Only the output's own block may have its allocation.
+        for (other, earlier) in good.blocks.all() {
+            if role == other { continue }
+            let r = good.clone()
+            r.blocks = with_block(good.blocks, role, Block { backing: earlier.backing, ..block })
+            assert verdict(r) is .Some(BadPlan.Shared(_, _))
+        }
+        let r = good.clone()
+        r.blocks = with_block(good.blocks, role, Block { place: if block.place is .Video { .System } else { .Video }, ..block })
+        assert verdict(r) == .Some(.WrongPlace(role))
+    }
+}

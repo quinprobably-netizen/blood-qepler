@@ -1,0 +1,242 @@
+namespace flow
+
+// Random typed programs with loops and two-way branches, to try the code generator on shapes nobody
+// thought of. Every program ends, and stores everything it still knows.
+
+@overflow(wrap)
+priv fn stir(x: u64) -> u64 {
+    let y = x + 0x9e3779b97f4a7c15
+    y = (y ^ (y >> 30)) * 0xbf58476d1ce4e5b9
+    y = (y ^ (y >> 27)) * 0x94d049bb133111eb
+    y ^ (y >> 31)
+}
+
+pub fn next_random(mut state: u64) -> u64 {
+    state = stir(state)
+    state
+}
+
+/// Values that are there at some point, by type.
+priv struct Shelf { words: Vec<u64>, floats: Vec<u64>, longs: Vec<u64>, flags: Vec<u64> }
+
+priv struct Maker { t: Typed, state: u64, pool: Shelf, together: bool, lane: u64 }
+
+priv fn roll(mut m: Maker, n: u64) -> u64 { next_random(mut m.state) % n }
+
+priv fn one_of(mut m: Maker, xs: Vec<u64>) -> u64 { xs[roll(mut m, xs.len())] }
+
+/// The input is this many words, at an address that depends on the program.
+pub const INPUT_WORDS: u64 = 256
+/// Each lane may store this many words.
+pub const OUTPUT_WORDS: u64 = 64
+
+/// A program of `parts` straight, branching and looping parts. Launch values: input 0x140, output
+/// 0x148, two words 0x150 and 0x154.
+pub fn sample(seed: u64, parts: u64) -> Typed {
+    let m = Maker { t: Typed.new(), state: seed, pool: Shelf { words: [], floats: [], longs: [], flags: [] }, together: true, lane: 0 }
+    m.t.never_written(.Setting(0x140))
+    let start = m.t.block("start", [])
+    let lane = m.t.step(start, .LaneX)
+    m.lane = lane
+    let input = m.t.step(start, .LongSetting(0x140))
+    let output = m.t.step(start, .LongSetting(0x148))
+    for x in [lane, m.t.step(start, .Setting(0x150)), m.t.step(start, .Setting(0x154)), m.t.step(start, .Number(0)), m.t.step(start, .Number(3))] { m.pool.words.push(x) }
+    m.pool.flags.push(m.t.step(start, .Known(roll(mut m, 2) == 0)))
+    load_some(mut m, start, input)
+    let b = start
+    for _ in 0..parts {
+        for _ in 0..roll(mut m, 6) { grow(mut m, b, input) }
+        match roll(mut m, 3) {
+            0 => {}
+            1 => b = two_sides(mut m, b, input),
+            _ => b = turns(mut m, b, input),
+        }
+    }
+    // A lane's own part of the output.
+    let wide = m.t.step(b, .Widen { of: lane, signed: false })
+    let own = m.t.step(b, .AddLong { a: output, b: wide, factor: 4 * OUTPUT_WORDS })
+    let kept: Vec<u64> = []
+    for x in m.pool.words { kept.push(x) }
+    for x in m.pool.floats { kept.push(x) }
+    for f in m.pool.flags {
+        let one = m.t.step(b, .Number(1))
+        kept.push(m.t.step(b, .Pick { on: f, a: one, b: lane }))
+    }
+    // The newest are the ones that the most depends on.
+    let from = if kept.len() > OUTPUT_WORDS - 4 { kept.len() - (OUTPUT_WORDS - 4) } else { 0 }
+    let four = m.pool.floats.slice(m.pool.floats.len() - 4, m.pool.floats.len())
+    let _ = m.t.step(b, .Store { at: own, values: four })
+    for k in from..kept.len() {
+        let at = move_by(mut m.t, b, own, 4 * (k - from) + 16)
+        let _ = m.t.step(b, .Store { at, values: [kept[k]] })
+    }
+    m.t
+}
+
+priv fn load_some(mut m: Maker, b: u64, input: u64) {
+    let index = one_of(mut m, m.pool.words)
+    let words: u64 = [1u64, 2, 4][roll(mut m, 3)]
+    let low = m.t.step(b, .Field { of: index, at: 0, size: 5 })
+    let wide = m.t.step(b, .Widen { of: low, signed: roll(mut m, 2) == 0 })
+    let at = m.t.step(b, .AddLong { a: input, b: wide, factor: 4 * words })
+    let floats = m.t.step(b, .Load { at, words, as: .Float, when: .None })
+    for k in 0..words { m.pool.floats.push(floats + k) }
+    for _ in m.pool.floats.len()..4 { m.pool.floats.push(floats) }
+    m.pool.words.push(m.t.step(b, .Load { at, words: 1, as: .Word, when: .None }))
+}
+
+/// One more value from those that are there.
+priv fn grow(mut m: Maker, b: u64, input: u64) {
+    let x = one_of(mut m, m.pool.words)
+    let y = one_of(mut m, m.pool.words)
+    let f = one_of(mut m, m.pool.floats)
+    let g = one_of(mut m, m.pool.floats)
+    let p = one_of(mut m, m.pool.flags)
+    let q = one_of(mut m, m.pool.flags)
+    let n = roll(mut m, 1 << 32)
+    match roll(mut m, 18) {
+        0 => m.pool.words.push(m.t.step(b, .Add(x, y))),
+        1 => m.pool.words.push(m.t.step(b, .Minus(x, y))),
+        2 => m.pool.words.push(m.t.step(b, .Scaled { of: x, factor: n % 0x80000, plus: y })),
+        3 => {
+            let at = n % 32
+            m.pool.words.push(m.t.step(b, .Field { of: x, at, size: 1 + (n >> 8) % (32 - at) }))
+        }
+        4 => {
+            let at = n % 16
+            m.pool.words.push(m.t.step(b, .Insert { from: x, at, size: 1 + (n >> 8) % 16, over: y }))
+        }
+        5 => {
+            let by = m.t.step(b, .Field { of: y, at: 0, size: 5 })
+            m.pool.words.push(m.t.step(b, .ShiftBy(x, by)))
+        }
+        6 => m.pool.words.push(m.t.step(b, .Number(n))),
+        7 => {
+            let blocks = m.t.step(b, .Setting(0x150))
+            m.pool.words.push(m.t.step(b, .Product(x, blocks)))
+        }
+        8 | 9 => m.pool.flags.push(m.t.step(b, .Test { rel: RELATIONS[n % 6], signed: n >> 8 & 1 == 1, a: x, b: y })),
+        10 => m.pool.flags.push(m.t.step(b, .Both(p, q))),
+        11 => m.pool.flags.push(m.t.step(b, .Either(p, q))),
+        12 => m.pool.flags.push(m.t.step(b, .Not(p))),
+        13 => m.pool.words.push(m.t.step(b, .Pick { on: p, a: x, b: y })),
+        14 => m.pool.floats.push(m.t.step(b, .Pick { on: p, a: f, b: g })),
+        15 => {
+            // Only the lanes that need it load.
+            let low = m.t.step(b, .Field { of: x, at: 0, size: 6 })
+            let wide = m.t.step(b, .Widen { of: low, signed: false })
+            let at = m.t.step(b, .AddLong { a: input, b: wide, factor: 4 })
+            let loaded = m.t.step(b, .Load { at, words: 1, as: .Float, when: .Some(p) })
+            let half = m.t.step(b, .FloatBits(0x3f000000))
+            let less = m.t.step(b, .Fp { f: .MulFlush, of: [loaded, half] })
+            m.pool.floats.push(m.t.step(b, .Pick { on: p, a: less, b: g }))
+        }
+        16 if m.together => m.pool.floats.push(m.t.step(b, .Lookup { of: f, index: x })),
+        _ => {
+            // Halved each time, so that no chain of sums can leave the range.
+            let half = m.t.step(b, .FloatBits(0x3f000000))
+            let sum = m.t.step(b, .Fp { f: if n % 2 == 0 { .Add } else { .AddFlush }, of: [f, g] })
+            m.pool.floats.push(m.t.step(b, .Fp { f: .MulFlush, of: [half, sum] }))
+        }
+    }
+}
+
+/// A few values of each kind to hand over an edge, with their types.
+priv fn handed(mut m: Maker) -> (Vec<u64>, Vec<Type>) {
+    let values: Vec<u64> = []
+    let types: Vec<Type> = []
+    for _ in 0..roll(mut m, 4) {
+        values.push(one_of(mut m, m.pool.words))
+        types.push(.Word)
+    }
+    for _ in 0..roll(mut m, 4) {
+        values.push(one_of(mut m, m.pool.floats))
+        types.push(.Float)
+    }
+    if roll(mut m, 2) == 0 {
+        values.push(one_of(mut m, m.pool.flags))
+        types.push(.Flag)
+    }
+    (values, types)
+}
+
+/// The parameters of a block become known in it.
+priv fn take_params(mut m: Maker, b: u64) { for v in m.t.regions[b].params.clone() { match m.t.types[v] {
+    .Word => m.pool.words.push(v),
+    .Float => m.pool.floats.push(v),
+    .Flag => m.pool.flags.push(v),
+    .Long => m.pool.longs.push(v),
+} } }
+
+/// Values of the same types as those, chosen again.
+priv fn alike(mut m: Maker, types: Vec<Type>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in types { out.push(one_of(mut m, match x { .Word => m.pool.words.clone(), .Float => m.pool.floats.clone(), _ => m.pool.flags.clone() })) }
+    out
+}
+
+/// if and else, or only if, and the block where both ways meet.
+priv fn two_sides(mut m: Maker, from: u64, input: u64) -> u64 {
+    // Half of the time each lane decides by a bit of its number.
+    let on = one_of(mut m, m.pool.flags)
+    if roll(mut m, 2) == 0 {
+        let bit = m.t.step(from, .Field { of: m.lane, at: roll(mut m, 5), size: 1 })
+        let zero = m.t.step(from, .Number(0))
+        on = m.t.step(from, .Test { rel: .Eq, signed: false, a: bit, b: zero })
+    }
+    let (_, types) = handed(mut m)
+    let empty_side = roll(mut m, 2) == 0
+    let direct = alike(mut m, types)
+    let before = m.pool.clone()
+    // Lanes may part here, and nothing brings them together again.
+    m.together = false
+    let left = m.t.block("one side", [])
+    for _ in 0..1 + roll(mut m, 5) { grow(mut m, left, input) }
+    let from_left = alike(mut m, types)
+    m.pool = before.clone()
+    let right = left
+    if !empty_side {
+        right = m.t.block("other side", [])
+        for _ in 0..roll(mut m, 5) { grow(mut m, right, input) }
+    }
+    let from_right = if empty_side { direct } else { alike(mut m, types) }
+    m.pool = before
+    let meet = m.t.block("meet", types)
+    m.t.finish(left, .Go(.Next { block: meet, args: from_left }))
+    let to_left: To = .Next { block: left, args: [] }
+    let to_right: To = if empty_side { .Next { block: meet, args: from_right.clone() } } else { .Next { block: right, args: [] } }
+    if !empty_side { m.t.finish(right, .Go(.Next { block: meet, args: from_right })) }
+    m.t.finish(from, if roll(mut m, 2) == 0 { .Branch { on, yes: to_left, no: to_right } } else { .Branch { on, yes: to_right, no: to_left } })
+    take_params(mut m, meet)
+    meet
+}
+
+/// A loop of at most eight turns. Sometimes every lane has its own number of turns, sometimes values
+/// change places from one turn to the next.
+priv fn turns(mut m: Maker, from: u64, input: u64) -> u64 {
+    let (values, types) = handed(mut m)
+    let own = roll(mut m, 2) == 0
+    let limit = if own { m.t.step(from, .Field { of: m.lane, at: roll(mut m, 3), size: 3 }) } else { m.t.step(from, .Number(1 + roll(mut m, 7))) }
+    if own { m.together = false }
+    let zero = m.t.step(from, .Number(0))
+    let inside_types: Vec<Type> = [.Word]
+    let enter: Vec<u64> = [zero]
+    for x in types { inside_types.push(x) }
+    for x in values { enter.push(x) }
+    let body = m.t.block("a turn", inside_types)
+    m.t.finish(from, .Go(.Next { block: body, args: enter }))
+    let before = m.pool.clone()
+    take_params(mut m, body)
+    for _ in 0..1 + roll(mut m, 6) { grow(mut m, body, input) }
+    let one = m.t.step(body, .Number(1))
+    let next = m.t.step(body, .Add(m.t.param(body, 0), one))
+    let again: Vec<u64> = [next]
+    for x in alike(mut m, types) { again.push(x) }
+    let out = alike(mut m, types)
+    let on = m.t.step(body, .Test { rel: .Lt, signed: false, a: next, b: limit })
+    m.pool = before
+    let after = m.t.block("after the turns", types)
+    m.t.finish(body, .Branch { on, yes: .Next { block: body, args: again }, no: .Next { block: after, args: out } })
+    take_params(mut m, after)
+    after
+}

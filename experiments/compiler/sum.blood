@@ -1,0 +1,43 @@
+namespace gpuc
+
+// Ordered sums of FP32 panels, out[i] = ((p0[i] + p1[i]) + p2[i]) + ..., rounded after each step.
+// This is the way to code for one. The sum decides its launch, so nobody gets code for a launch
+// that leaves vectors out or passes the end of a buffer, and numbers out of range are refused
+// before there is a kernel.
+
+/// Panels lie closed up in buffer 0. Panel k starts at vector k × fours. The sum goes to buffer 1.
+@derive(Copy, Eq, std.Show)
+pub struct PanelSum {
+    /// 2 to 8.
+    pub count: u64
+    /// Vectors of four floats in a panel, less than 2^24.
+    pub fours: u64
+    /// Lanes from `fours` on end before they touch memory. Without that, only whole blocks work.
+    pub guarded: bool
+}
+
+const PANEL_LANES: u64 = 256
+const MOST_PANELS: u64 = 8
+/// So every byte offset stays inside 31 bits.
+const MOST_FOURS: u64 = 0xffffff
+
+/// The one launch for a sum. A block fewer leaves vectors out. A block more has nothing to add, and
+/// without the guard it leaves the buffers.
+pub fn panel_launch(p: PanelSum) -> Launch fails { Refused } {
+    if p.count < 2 || p.count > MOST_PANELS || p.fours == 0 || p.fours > MOST_FOURS { fail Refused { why: .WrongSize } }
+    if !p.guarded && p.fours % PANEL_LANES != 0 { fail Refused { why: .WrongSize } }
+    Launch { blocks: (p.fours + PANEL_LANES - 1) / PANEL_LANES, lanes: PANEL_LANES, extents: [p.count * p.fours, p.fours] }
+}
+
+/// The typed kernel for a sum that has a launch.
+pub fn PanelSum.kernel(p: PanelSum) -> Kernel fails { Refused } {
+    let _ = panel_launch(p)?
+    panel_sum(p.count, p.fours, p.guarded)
+}
+
+/// The code for a sum and the launch the caller is about to make. WrongSize for any other launch,
+/// TimingUnproven if the sum is right and no listing has been seen for it.
+pub fn compile_panel_sum(p: PanelSum, l: Launch) -> Built fails { Refused } {
+    if l != panel_launch(p)? { fail Refused { why: .WrongSize } }
+    compile_for(p.kernel()?, l)?
+}

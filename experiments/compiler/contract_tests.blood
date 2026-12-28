@@ -1,0 +1,576 @@
+namespace gpuc
+
+// What each stage promises the next one. Every case here was accepted, miscounted or trapped
+// once.
+
+test "contract recognise returns the slots it was given" {
+    // Two equal reads of the lane. Only the first is used, so the matcher tries the wrong one
+    // first, and the other write sits where nothing needs its register.
+    let code = lower(Kernel { params: [.Buffer(.U32)], lanes: 64, nodes: [.LaneX, .LaneX, .Store { buffer: 0, index: 1, value: 1 }] })?
+    let good: Vec<Slot> = [
+        Slot { op: .StackTop, d: .Reg(1), b: .Bank(0x44) },
+        Slot { op: .LaneX, d: .Reg(2) },
+        Slot { op: .MovImm, d: .Reg(3), b: .Imm(4) },
+        Slot { op: .ScaleAddLow, d: .Reg(4), a: .Reg(2), b: .Bank(0x140) },
+        Slot { op: .MulHighU32, d: .Reg(5), a: .Reg(2), b: .Bank(0x144), c: .Reg(3) },
+        Slot { op: .Store32, d: .Reg(2), a: .Reg(4) },
+        Slot { op: .LaneX, d: .Reg(6) },
+        Slot { op: .Exit },
+    ]
+    let found = recognise(code, good)?
+    assert place(found.code, found.regs)? == good
+    for r in [ZERO_REG, CARRY, 999, std.u64.MAX] {
+        let bad = good.clone()
+        bad[6].d = .Reg(r)
+        assert refusal(try { recognise(code, bad)?.regs.len() }) is .Some(.Unmatched(_))
+        // An address that far out is refused too, and does not overflow on its second half.
+        let far = good.clone()
+        far[5].a = .Reg(r)
+        assert refusal(try { recognise(code, far)?.regs.len() }) is .Some(.Unmatched(_))
+    }
+}
+
+test "contract compile binds the section to its launch shape" {
+    // The words of the swap are only known together with these arguments, lanes and shared bytes.
+    assert compile(swap())?.section == listings()[4].section
+    let spare: Vec<Param> = [.Buffer(.U32), .Buffer(.U32), .Buffer(.F32)]
+    assert refusal(try { compile(Kernel { params: spare, ..swap() })?.registers }) == .Some(.TimingUnproven)
+    // With fewer lanes nobody stores some of the words that are loaded.
+    for lanes in [2u64, 32, 62] { assert refusal(try { compile(Kernel { lanes, ..swap() })?.registers }) == .Some(.Unwritten(8)) }
+    // So `check` answers before the listing does. The listing has to know its lanes by itself all the same.
+    let o = observed_swap()
+    assert same_launch(o, swap()) && !same_launch(o, Kernel { lanes: 62, ..swap() }) && !same_launch(o, Kernel { shared_words: 65, ..swap() })
+    for words in [65u64, 12288] { assert refusal(try { compile(Kernel { shared_words: words, ..swap() })?.registers }) == .Some(.TimingUnproven) }
+    // A second float fits the padding after the first. No address and no size changes.
+    let k = pointwise(.S8, false)
+    let padded = Kernel {
+        params: [.Buffer(.S8), .Scalar, .Scalar, .Buffer(.F32), .Buffer(.F32)],
+        nodes: [
+            .LaneX, .Load { buffer: 0, index: 0 }, .ToF32(1), .Scalar(1), .Mul(2, 3), .Load { buffer: 3, index: 0 },
+            .Mul(4, 5), .Store { buffer: 4, index: 0, value: 6 },
+        ],
+    }
+    assert argument_bytes(padded.params) == argument_bytes(k.params) && lower(padded)?.insts == lower(k)?.insts
+    assert refusal(try { compile(padded)?.registers }) == .Some(.TimingUnproven)
+    // Shared words that nothing reads are not in the pointwise container.
+    assert refusal(try { compile(Kernel { shared_words: 1, ..pointwise(.S8, false) })?.registers }) == .Some(.TimingUnproven)
+    // The pointwise contract allows any block up to 1,024 lanes.
+    for lanes in [1u64, 40, 1024] { assert compile(Kernel { lanes, ..pointwise(.S8, false) })?.lanes == lanes }
+}
+
+test "contract shared memory has a size" {
+    // 48 KiB, far below where 4 × index leaves 32 bits.
+    let last = Kernel { params: [], lanes: 1, shared_words: 12288, nodes: [.LaneX, .SharedStore { index: 0, value: 0 }, .SharedLoad(0)] }
+    let _ = check(last)?
+    for words in [12289u64, 1000000, 0x40000000, 0x80000000, 0x4000000000000000, std.u64.MAX] {
+        assert refusal(try { check(Kernel { shared_words: words, ..swap() })?.len() }) == .Some(.WrongSize)
+        assert refusal(try { compile(Kernel { shared_words: words, ..swap() })?.registers }) == .Some(.WrongSize)
+    }
+    let wrapped: Vec<Node> = [.LaneX, .XorImm { of: 0, imm: 0x40000000 }, .SharedLoad(1)]
+    assert refusal(try { check(Kernel { params: [], lanes: 64, shared_words: 0x80000000, nodes: wrapped })?.len() }) == .Some(.WrongSize)
+}
+
+test "contract every shuffle has a partner" {
+    // The last lane of an odd block would read a lane that is not there.
+    let nodes: Vec<Node> = [.LaneX, .ShuffleXor1(0)]
+    for lanes in [1u64, 33, 63, 1023] { assert refusal(try { check(Kernel { params: [], lanes, nodes: nodes.clone() })?.len() }) == .Some(.OutOfBounds(1)) }
+    for lanes in [2u64, 34, 64, 1024] { let _ = check(Kernel { params: [], lanes, nodes: nodes.clone() })? }
+    assert refusal(try { compile(Kernel { lanes: 1, ..swap() })?.registers }) == .Some(.OutOfBounds(9))
+}
+
+priv fn one_store(params: Vec<Param>, n: Node) -> Kernel {
+    Kernel { params: params.clone(), lanes: 64, nodes: [.LaneX, .LaneX, n, .Store { buffer: 0, index: 0, value: 2 }] }
+}
+
+test "contract drafts can be encoded" {
+    let one: Vec<Param> = [.Buffer(.U32)]
+    for which in 0..5 { for n in 7..13 { let _ = words_of(draft(kernel(which), n)?)? } }
+    // Only 32 and 64 have been seen in these two forms.
+    let _ = words_of(draft(one_store(one, .XorImm { of: 0, imm: 32 }), 8)?)?
+    let _ = words_of(draft(one_store(one, .MulAdd { of: 0, by: 64, plus: 1 }), 8)?)?
+    for imm in [0u64, 17, 33, 0xffffffff] {
+        assert refusal(try { draft(one_store(one, .XorImm { of: 0, imm }), 8)?.len() }) == .Some(.Unsupported(2))
+        assert refusal(try { lower(one_store(one, .XorImm { of: 0, imm }))?.insts.len() }) == .Some(.Unsupported(2))
+    }
+    for by in [0u64, 3, 128, 0xffffffff] {
+        assert refusal(try { draft(one_store(one, .MulAdd { of: 0, by, plus: 1 }), 8)?.len() }) == .Some(.Unsupported(2))
+    }
+}
+
+test "contract arguments stay inside the bank field" {
+    // The arguments end after 4 KiB, long before the field does.
+    for (size, last) in [(8u64, 512u64), (4, 1024)] {
+        let one: Param = if size == 8 { .Buffer(.U32) } else { .Scalar }
+        // One pointer more for the store, so two floats less.
+        let params: Vec<Param> = [.Buffer(.U32)]
+        params.append_copy(Vec.filled(last - 8 / size, one))
+        assert argument_bytes(params) == 4096 && bank_offsets(params)[params.len() - 1] == 0x1140 - size
+        let node: Node = if size == 8 { .Load { buffer: params.len() - 1, index: 0 } } else { .LaneX }
+        let _ = words_of(draft(one_store(params, node), 8)?)?
+        params.push(one)
+        assert refusal(try { draft(one_store(params, .LaneX), 8)?.len() }) == .Some(.WrongSize) && refusal(try { check(one_store(params, .LaneX))?.len() }) == .Some(.WrongSize)
+    }
+    // cuobjdump prints the next bit up as a minus sign, so 0x8000 would read c[0x0][-0x8000].
+    let top = Slot { op: .StackTop, d: .Reg(1), b: .Bank(0x7ffc) }
+    assert decode(encode(top)?)? == top
+    for offset in [0x8000u64, 0xfffc, 0x10000] {
+        assert refusal(try { encode(Slot { b: .Bank(offset), ..top })? }) == .Some(.NoEncoding(.StackTop))
+    }
+    let minus = encode(top)? ^ (1u64 << 36)
+    assert refusal(try { decode(minus)?; 0u64 }) == .Some(.UnknownWord(minus))
+}
+
+test "contract operands never name the carry flag" {
+    let low = Inst { op: .AddLow, d: .Val(1), a: .Val(0), b: .Bank(0x140), carry: .Some(2) }
+    let high = Inst { op: .MulHighU32, d: .Val(3), a: .Val(0), b: .Bank(0x144), c: .Val(0), carry: .Some(2) }
+    let code = Code {
+        insts: [Inst { op: .LaneX, d: .Val(0) }, low, high, Inst { op: .Exit }],
+        classes: [.Word, .Word, .Carry, .Word],
+        pairs: [],
+        pins: [],
+        live_out: [],
+    }
+    let _ = allocate(code, Limits { registers: 8, reserved: [] }, 1000)?
+    for bad in [Inst { a: .Val(2), ..high }, Inst { c: .Val(2), ..high }, Inst { a: .Val(2), c: .Val(2), ..high }] {
+        let leak = code.clone()
+        leak.insts[2] = bad
+        assert refusal(try { check_code(leak)?; 0u64 }) == .Some(.Malformed(2))
+        assert refusal(try { allocate(leak, Limits { registers: 8, reserved: [] }, 1000)?.len() }) == .Some(.Malformed(2))
+    }
+    // A word where the flag belongs is refused as before.
+    let word = code.clone()
+    word.insts[2].carry = .Some(1)
+    assert refusal(try { check_code(word)?; 0u64 }) == .Some(.Malformed(2))
+}
+
+/// Values 0 and 1 form an address, and value 2 is loaded from it.
+priv fn one_pair(pins: Vec<(u64, u64)>) -> Code {
+    Code {
+        insts: [from_lane(0), from_lane(1), Inst { op: .Load32, d: .Val(2), a: .Pair(0, 1) }, Inst { op: .Exit }],
+        classes: [.Word, .Word, .Word],
+        pairs: [(0, 1)],
+        pins: pins.clone(),
+        live_out: [],
+    }
+}
+
+test "contract pins may hold reserved registers" {
+    let file = Limits { registers: 4, reserved: [1] }
+    // Both halves are pinned, so R1 is allowed, whichever half comes first.
+    let both: Vec<Vec<(u64, u64)>> = [[(0, 0), (1, 1)], [(1, 1), (0, 0)]]
+    for pins in both {
+        let code = one_pair(pins)
+        let regs = allocate(code, file, 1000)?
+        assert regs[0] == 0 && regs[1] == 1
+        replay_allocation(code, regs, file)?
+    }
+    // One pinned half does not carry the other into R1.
+    assert refusal(try { allocate(one_pair([(0, 0)]), file, 1000)?.len() }) == .Some(.Reserved { value: 1, reg: 1 })
+}
+
+test "contract register files end at R254" {
+    let alone = Code { insts: [from_lane(0), Inst { op: .Exit }], classes: [.Word], pairs: [], pins: [(0, 254)], live_out: [] }
+    assert allocate(alone, Limits { registers: 255, reserved: [] }, 1000)? == [254]
+    assert fewest(alone, [], 1000)? == 255
+    // RZ is no register, however many are asked for. The top pair is R252 and R253.
+    for registers in [255u64, 256, 1000, std.u64.MAX] {
+        let file = Limits { registers, reserved: [] }
+        assert refusal(try { allocate(one_pair([(0, 254)]), file, 1000)?.len() }) == .Some(.NoCapacity { registers: 255, live: 2 })
+        assert refusal(try { allocate(one_pair([(1, 255)]), file, 1000)?.len() }) == .Some(.NoCapacity { registers: 255, live: 2 })
+        assert allocate(one_pair([(0, 252)]), file, 1000)?[1] == 253
+    }
+}
+
+/// Two carry chains that share nothing but the flag, then a setter whose flag nobody reads.
+priv fn three_setters() -> Code {
+    let low = Inst { op: .AddLow, a: .Val(0), b: .Bank(0x140) }
+    let high = Inst { op: .AddHigh, a: .Zero, b: .Bank(0x144) }
+    Code {
+        insts: [
+            from_lane(0),
+            Inst { d: .Val(1), carry: .Some(2), ..low }, Inst { d: .Val(3), carry: .Some(2), ..high },
+            Inst { d: .Val(4), carry: .Some(5), ..low }, Inst { d: .Val(6), carry: .Some(5), ..high },
+            Inst { d: .Val(7), carry: .Some(8), ..low },
+            Inst { op: .Exit },
+        ],
+        classes: [.Word, .Word, .Carry, .Word, .Word, .Carry, .Word, .Word, .Carry],
+        pairs: [],
+        pins: [],
+        live_out: [],
+    }
+}
+
+/// Count the orders in which every read still finds its value, by trying all of them. The first
+/// and the last instruction stay.
+priv fn sound_orders(code: Code, regs: Vec<u64>, mut order: Vec<u64>) -> u64 {
+    let n = code.insts.len()
+    if order.len() == n {
+        let sound = passes(try { check_allocation(reorder(code, order)?, regs, Limits { registers: 20, reserved: [] })?; 0u64 })
+        return if sound { 1 } else { 0 }
+    }
+    let count: u64 = 0
+    for i in 0..n {
+        if order.contains(i) || (i == n - 1 && order.len() < n - 1) { continue }
+        order.push(i)
+        count += sound_orders(code, regs, mut order)
+        order.truncate(order.len() - 1)
+    }
+    count
+}
+
+test "contract order counts include every carry chain" {
+    // Three blocks that may stand in any order, and none may stand inside another.
+    let code = three_setters()
+    let apart: Vec<u64> = [0, 2, CARRY, 3, 4, CARRY, 5, 6, CARRY]
+    assert sound_orders(code, apart, mut [0]) == 6
+    assert legal_orders(edges_before(code), carry_chains(code), 7) == .Some(6)
+    assert legal_orders(placed_edges(code, apart), carry_chains(code), 7) == .Some(6)
+    // Two chains in the same registers keep their order in the count. It is a lower limit then.
+    let reused: Vec<u64> = [0, 2, CARRY, 3, 2, CARRY, 3, 6, CARRY]
+    assert sound_orders(code, reused, mut [0]) == 6
+    assert legal_orders(placed_edges(code, reused), carry_chains(code), 7) == .Some(3)
+}
+
+test "contract counts for NVIDIA registers" {
+    // Both were also counted with a separate program that shares no code with this one.
+    for (which, strict, all) in [(0u64, 23580u64, 28710u64), (4u64, 848736u64, 856080u64)] {
+        let p = as_observed(which)?
+        let n = p.code.insts.len()
+        let none: Vec<(u64, u64)> = []
+        assert legal_orders(depends(place(p.code, p.regs)?), none, n) == .Some(strict)
+        assert legal_orders(placed_edges(p.code, p.regs), carry_chains(p.code), n) == .Some(all)
+    }
+}
+
+/// Like `random_legal`, but with registers already chosen an open chain can wait for a register
+/// that only a second chain would free. Such a start leads nowhere and is dropped.
+priv fn drawn_order(edges: Vec<Edge>, chains: Vec<(u64, u64)>, n: u64, mut state: u64) -> Option<Vec<u64>> {
+    let done = Vec.filled(n, false)
+    let order: Vec<u64> = []
+    while order.len() < n {
+        let open = chains.find_index({ c => done[c.0] && !done[c.1] }) is .Some(_)
+        let ready: Vec<u64> = []
+        for i in 0..n {
+            if done[i] || edges.find_index({ e => e.to == i && !done[e.from] }) is .Some(_) { continue }
+            if open && chains.find_index({ c => c.0 == i }) is .Some(_) { continue }
+            ready.push(i)
+        }
+        if ready.is_empty() { return .None }
+        let pick = ready[next_random(mut state) % ready.len()]
+        done[pick] = true
+        order.push(pick)
+    }
+    .Some(order)
+}
+
+test "contract counted orders are safe" {
+    // Orders drawn from the larger set, run by the judge. Some are outside the set `depends` allows.
+    let state: u64 = 41
+    for which in [0u64, 4] {
+        let p = as_observed(which)?
+        let slots = place(p.code, p.regs)?
+        let words = words_of(slots)?
+        let edges = placed_edges(p.code, p.regs)
+        let chains = carry_chains(p.code)
+        let drawn: u64 = 0
+        let wider: u64 = 0
+        while drawn < 200 {
+            let .Some(order) = drawn_order(edges, chains, words.len(), mut state) else { continue }
+            drawn += 1
+            assert computes([words[k] for k in order], which)
+            // The compiler finds the same code in it again.
+            let again = recognise(lower(kernel(which))?, [slots[k] for k in order])?
+            assert place(again.code, again.regs)? == [slots[k] for k in order]
+            if !passes(try { check_order(depends(slots), words.len(), order)?; 0u64 }) { wider += 1 }
+        }
+        assert wider > 0 && wider < drawn
+    }
+}
+
+priv fn shared_kernel(rest: Vec<Node>) -> Kernel {
+    let nodes: Vec<Node> = [.LaneX, .XorImm { of: 0, imm: 32 }]
+    nodes.append_copy(rest)
+    Kernel { params: [], lanes: 64, shared_words: 128, nodes }
+}
+
+test "contract lanes meet only at a barrier" {
+    let store: Node = .SharedStore { index: 0, value: 0 }
+    let store_far: Node = .SharedStore { index: 1, value: 0 }
+    let load: Node = .SharedLoad(0)
+    let load_far: Node = .SharedLoad(1)
+    let race: Vec<(u64, Vec<Node>)> = [
+        (3, [store, load_far]),
+        (3, [load_far, store]),
+        (3, [store, store_far]),
+        (4, [store, load, load_far]),
+        (5, [store, .Barrier, load_far, store]),
+        // lane + (lane XOR 32) is the same number for two lanes, so one store races with itself.
+        (3, [.MulAdd { of: 0, by: 1, plus: 1 }, .SharedStore { index: 2, value: 0 }]),
+        (4, [.MulAdd { of: 0, by: 1, plus: 1 }, .XorImm { of: 2, imm: 32 }, .SharedStore { index: 3, value: 0 }]),
+        (4, [.MulAdd { of: 0, by: 1, plus: 1 }, .ShuffleXor1(2), .SharedStore { index: 3, value: 0 }]),
+    ]
+    for (at, rest) in race { assert refusal(try { check(shared_kernel(rest.clone()))?.len() }) == .Some(.Race(at)) }
+    let sound: Vec<Vec<Node>> = [
+        [store, .Barrier, load_far],
+        [store, .Barrier, load, load_far, load],
+        [store, load, store], // a lane may use its own word again
+        [store, .Barrier, load_far, .Barrier, store_far],
+        [.ShuffleXor1(1), .SharedStore { index: 2, value: 0 }],
+    ]
+    for rest in sound { let _ = check(shared_kernel(rest.clone()))? }
+    // The swap without its barrier.
+    let k = swap()
+    let _ = k.nodes.remove(6)?
+    k.nodes[6] = .XorImm { of: 0, imm: 32 }
+    k.nodes[7] = .SharedLoad(6)
+    k.nodes[8] = .ShuffleXor1(7)
+    k.nodes[9] = .Store { buffer: 1, index: 3, value: 8 }
+    assert refusal(try { draft(k, 8)?.len() }) == .Some(.Race(7))
+}
+
+test "contract shared words are stored before they are loaded" {
+    let store: Node = .SharedStore { index: 0, value: 0 }
+    let store_far: Node = .SharedStore { index: 1, value: 0 }
+    let load: Node = .SharedLoad(0)
+    let load_far: Node = .SharedLoad(1)
+    let above: Node = .XorImm { of: 0, imm: 64 }
+    let cases: Vec<(Vec<Node>, Option<u64>)> = [
+        ([load], .Some(2)),
+        ([load_far, load], .Some(2)),
+        // A lane sees its own store at once and that of another lane after a barrier.
+        ([store, load], .None),
+        ([load, store], .Some(2)),
+        ([store, .Barrier, load_far], .None),
+        ([store, .Barrier, .Barrier, load_far, load], .None),
+        ([.Barrier, load], .Some(3)),
+        // Nobody stores from word 64 on.
+        ([store, .Barrier, above, load_far, .SharedLoad(4)], .Some(6)),
+        ([above, .SharedStore { index: 2, value: 0 }, .Barrier, .SharedLoad(2), load], .Some(6)),
+        ([above, .SharedStore { index: 2, value: 0 }, .Barrier, store, .SharedLoad(0), .Barrier, .SharedLoad(2), load_far], .None),
+        // Every second word, and then all.
+        ([.MulAdd { of: 0, by: 1, plus: 0 }, store, .Barrier, .SharedLoad(2)], .Some(5)),
+        ([.ShuffleXor1(1), store_far, .Barrier, .SharedLoad(2)], .None),
+        // Lanes that have ended load nothing.
+        ([above, store, .Barrier, .LeaveFrom { index: 0, limit: 0 }, .SharedLoad(2)], .None),
+        ([above, store, .Barrier, .LeaveFrom { index: 0, limit: 1 }, .SharedLoad(2)], .Some(6)),
+        ([above, .BlockX, store, .Barrier, .LeaveFrom { index: 3, limit: 0 }, .SharedLoad(2)], .Some(7)),
+    ]
+    for (rest, at) in cases {
+        let want: Option<Why> = if at is .Some(n) { .Some(.Unwritten(n)) } else { .None }
+        let k = shared_kernel(rest)
+        assert refusal(try { check(k)?.len() }) == want && safe_with(k, Launch { blocks: 1, lanes: 64, extents: [] }) == want
+    }
+    // Lane 1 alone stays, and three times the number of lane 0 is 0. Its own would be 3.
+    for (index, want) in [(2u64, Option<Why>.None), (1, .Some(.Unwritten(7)))] {
+        let nodes: Vec<Node> = [.LaneX, .MulAdd { of: 0, by: 2, plus: 0 }, .ShuffleXor1(1), .SharedStore { index: 0, value: 0 }, .Barrier, .XorImm { of: 0, imm: 1 }, .LeaveFrom { index: 5, limit: 1 }, .SharedLoad(index)]
+        assert refusal(try { check(Kernel { params: [], lanes: 2, shared_words: 4, nodes })?.len() }) == want
+    }
+    // 32 lanes store 32 of 64 words and load the others. `check_launch` sees it as well if
+    // only the launch is that small.
+    let nodes: Vec<Node> = [.LaneX, .Load { buffer: 0, index: 0 }, .SharedStore { index: 0, value: 1 }, .Barrier, .XorImm { of: 0, imm: 32 }, .SharedLoad(4), .Store { buffer: 1, index: 0, value: 5 }]
+    let k = Kernel { params: [.Buffer(.U32), .Buffer(.U32)], lanes: 32, shared_words: 64, nodes }
+    assert refusal(try { check(k)?.len() }) == .Some(.Unwritten(5)) && refusal(try { draft(k, 16)?.len() }) == .Some(.Unwritten(5))
+    let wide = Kernel { lanes: 64, ..k.clone() }
+    let _ = check(wide)?
+    for (lanes, want) in [(64u64, Option<Why>.None), (32, .Some(.Unwritten(5))), (63, .Some(.Unwritten(5)))] {
+        assert safe_with(wide, Launch { blocks: 1, lanes, extents: [64, 64] }) == want
+    }
+    // Both ways to say a launch of the swap.
+    assert safe_with(swap(), Launch { blocks: 9, lanes: 64, extents: [576, 576] }) == .None
+    assert safe_with(swap(), Launch { blocks: 9, lanes: 32, extents: [576, 576] }) == .Some(.Unwritten(8))
+}
+
+/// Whether some lane loads a shared word that holds nothing yet, by running all lanes of one block. A store
+/// shows to the lane itself at once and to the others after a barrier.
+priv fn loads_nothing(k: Kernel) -> bool {
+    let shared: Set<u64> = Set.new()
+    let own: Set<(u64, u64)> = Set.new()
+    let v: Vec<Vec<u64>> = Vec.filled(k.lanes, [])
+    let gone = Vec.filled(k.lanes, false)
+    for n in k.nodes {
+        let before = v.clone()
+        for t in 0..k.lanes {
+            if gone[t] { continue }
+            if n is .SharedLoad(i) && !shared.contains(before[t][i]) && !own.contains((t, before[t][i])) { return true }
+            if n is .SharedStore { index, .. } { let _ = own.insert((t, before[t][index])) }
+            if n is .LeaveFrom { index, limit } && before[t][index] >= limit { gone[t] = true }
+            v[t].push(match n {
+                .LaneX => t,
+                .XorImm { of, imm } => before[t][of] ^ imm,
+                .MulAdd { of, by, plus } => before[t][of] * by + before[t][plus],
+                .ShuffleXor1(a) => before[t ^ 1][a],
+                _ => 0,
+            })
+        }
+        if n == .Barrier {
+            for (_, word) in own.items_view() { let _ = shared.insert(word) }
+            own = Set.new()
+        }
+    }
+    false
+}
+
+test "contract stored words against running every lane" {
+    let state: u64 = 0x2545f4914f6cdd1d
+    let (sound, unwritten): (u64, u64) = (0, 0)
+    for _ in 0..4000 {
+        let nodes: Vec<Node> = [.LaneX]
+        let numbers: Vec<u64> = [0]
+        let left = false
+        for _ in 0..4 + roll(mut state, 9) {
+            let of = numbers[roll(mut state, numbers.len())]
+            let at = nodes.len()
+            let pick = roll(mut state, 12)
+            if pick < 3 { nodes.push(.XorImm { of, imm: 1u64 << roll(mut state, 5) }) }
+            else if pick == 3 && !left { nodes.push(.ShuffleXor1(of)) }
+            else if pick == 4 { nodes.push(.MulAdd { of, by: roll(mut state, 3), plus: numbers[roll(mut state, numbers.len())] }) }
+            else {
+                if pick < 7 { nodes.push(.SharedStore { index: of, value: 0 }) }
+                else if pick < 9 && !left { nodes.push(.Barrier) }
+                else if pick == 9 && roll(mut state, 4) == 0 {
+                    nodes.push(.LeaveFrom { index: of, limit: roll(mut state, 12) })
+                    left = true
+                } else { nodes.push(.SharedLoad(of)) }
+                continue
+            }
+            numbers.push(at)
+        }
+        let k = Kernel { params: [], lanes: 2 + 2 * roll(mut state, 5), shared_words: 64, nodes }
+        match refusal(try { check(k)?.len() }) {
+            .None => {
+                assert !loads_nothing(k)
+                if k.nodes.find_index({ n => n is .SharedLoad(_) }) is .Some(_) { sound += 1 }
+            }
+            .Some(.Unwritten(_)) => {
+                assert loads_nothing(k)
+                unwritten += 1
+            }
+            _ => {}
+        }
+    }
+    assert (sound, unwritten) == (332, 1369)
+}
+
+/// Numbers around every limit in this package, and the largest ones.
+priv fn far_numbers() -> Vec<u64> {
+    [0, 1, 2, 3, 251, 252, 254, ZERO_REG, CARRY, PRED, PRED + 1, 0xffffffff, 1u64 << 63, std.u64.MAX - 4, std.u64.MAX - 3, std.u64.MAX - 1, std.u64.MAX]
+}
+
+/// Whether the edges hold two instructions in place, so that neither may pass the other.
+priv fn all_held(edges: Vec<Edge>, n: u64) -> bool {
+    for to in 0..n { for from in 0..to { if edges.find_index({ e => e.from == from && e.to == to }) is .None { return false } } }
+    true
+}
+
+test "contract slots of no form keep their place" {
+    // A register near the end of 64 bits trapped in `depends`.
+    let good = Slot { op: .LaneX, d: .Reg(9) }
+    for op in ALL_OPS { for r in far_numbers() {
+        for x in [
+            Slot { op, d: .Reg(r), a: .Reg(r), b: .Reg(r), c: .Reg(r) },
+            Slot { op, d: .Reg(r), a: .Reg(r), b: .Imm(r), c: .Absent },
+            Slot { op, d: .Reg(r), a: .Reg(r), b: .Bank(r), c: .Reg(r) },
+            Slot { op, d: .Bank(r), a: .Imm(r) },
+        ] {
+            let edges = depends([good, x, good])
+            // The two good ones write one register, so they always keep their order.
+            if !well_formed(x) { assert all_held(edges, 3) }
+            assert refusal(try { seal([x])?.len() }) is .Some(_)
+            let _ = render(x)
+        }
+    } }
+    // A slot that is fine still moves.
+    assert depends([good, Slot { op: .BlockX, d: .Reg(8) }]).is_empty()
+}
+
+test "contract malformed code is refused, not run" {
+    // `place` looked up a value that was not there.
+    let pair = one_pair([])
+    let codes: Vec<Code> = []
+    for v in far_numbers() {
+        let third: Vec<Inst> = [
+            Inst { op: .LaneX, d: .Val(v) }, Inst { op: .Load32, d: .Val(2), a: .Pair(v, 1) }, Inst { op: .Load32, d: .Val(2), a: .Pair(0, v) },
+            Inst { op: .Load128, d: .Four(v), a: .Pair(0, 1), b: .Imm(v) }, Inst { op: .Store128, d: .Four(v), a: .Pair(v, v) },
+            Inst { op: .AddLow, d: .Val(2), a: .Val(v), b: .Bank(v), carry: .Some(v) }, Inst { op: .AddHigh, d: .Val(2), a: .Zero, b: .Bank(v), carry: .Some(v) },
+            Inst { op: .ExitIf, carry: .Some(v) }, Inst { op: .Exit, d: .Four(v), a: .Four(v), b: .Four(v), c: .Four(v) },
+            Inst { op: .ExitIf, pred: .Some(v) }, Inst { op: .TestAtLeast, a: .Val(0), b: .Imm(v), pred: .Some(v) },
+        ]
+        for bad in third {
+            let code = pair.clone()
+            code.insts[2] = bad
+            codes.push(code)
+        }
+        if v < 3 { continue }
+        codes.push(Code { pairs: [(0, 1), (v, v)], ..pair.clone() })
+        codes.push(Code { fours: [v], ..pair.clone() })
+        codes.push(Code { pins: [(v, v)], ..pair.clone() })
+        codes.push(Code { live_out: [v], ..pair.clone() })
+    }
+    let slots: Vec<Slot> = [Slot { op: .LaneX, d: .Reg(4) }, Slot { op: .LaneX, d: .Reg(5) }, Slot { op: .Load32, d: .Reg(6), a: .Reg(4) }, Slot { op: .Exit }]
+    // Three of them hit the right number.
+    assert [true for c in codes if refusal(try { check_code(c)?; 0u64 }) is .None].len() == 3
+    for code in codes {
+        let why = refusal(try { check_code(code)?; 0u64 })
+        if why is .None { continue }
+        let given: Vec<Vec<u64>> = [[4, 5, 6], [4], [std.u64.MAX, std.u64.MAX, std.u64.MAX]]
+        for regs in given {
+            assert refusal(try { place(code, regs)?.len() }) == why
+            assert all_held(placed_edges(code, regs), 4)
+            assert refusal(try { check_allocation(code, regs, limits(8))?; 0u64 }) == why && refusal(try { replay_allocation(code, regs, limits(8))?; 0u64 }) == why
+        }
+        assert refusal(try { allocate(code, limits(8), 100)?.len() }) == why && refusal(try { fewest(code, [1], 100)? }) == why
+        assert refusal(try { live_after(code)?.len() }) == why && refusal(try { reorder(code, [0, 1, 2, 3])?.insts.len() }) == why
+        assert refusal(try { recognise(code, slots)?.regs.len() }) == why
+        let _ = (edges_before(code), carry_chains(code), code.groups())
+    }
+
+    // Good code with registers it cannot have.
+    for r in far_numbers() {
+        let regs: Vec<u64> = [r, r, r]
+        assert refusal(try { check_allocation(pair, regs, limits(r))?; 0u64 }) is .Some(_) && all_held(placed_edges(pair, regs), 4)
+        let _ = place(pair, regs)?
+        for v in 0..3 {
+            let pinned = one_pair([(v, r)])
+            if r > 254 { assert refusal(try { allocate(pinned, limits(r), 1000)?.len() }) is .Some(_) }
+            assert refusal(try { recognise(pinned, slots)?.regs.len() }) is .None == (r == 4 + v)
+        }
+    }
+    assert all_held(placed_edges(pair, [4, 5]), 4) && !all_held(placed_edges(pair, [4, 5, 6]), 4)
+}
+
+test "contract order questions stay inside the code" {
+    let none: Vec<(u64, u64)> = []
+    // 21! needs more than 64 bits, 20! does not.
+    assert legal_orders([], none, 20) == .Some(2432902008176640000)
+    for count in [21u64, 22, 23, 64, std.u64.MAX] { assert legal_orders([], none, count) is .None }
+    // With 22 in a row there is one order again.
+    assert legal_orders([Edge { from: at, to: at + 1, cause: .Data, on: 0 } for at in 0..21], none, 22) == .Some(1)
+    assert legal_orders([], none, 0) == .Some(1)
+    for far in [3u64, 63, 64, std.u64.MAX] { for (from, to) in [(far, 0u64), (0, far), (far, far)] {
+        assert legal_orders([Edge { from, to, cause: .Data, on: 0 }], none, 3) is .None && legal_orders([], [(from, to)], 3) is .None
+        assert refusal(try { check_order([Edge { from, to, cause: .Data, on: 0 }], 3, [0, 1, 2])?; 0u64 }) == .Some(.WrongSize)
+    } }
+    let wrong: Vec<Vec<u64>> = [[0, 1], [0, 1, 3], [0, 1, std.u64.MAX], [0, 1, 1]]
+    for order in wrong { assert refusal(try { check_order([], 3, order)?; 0u64 }) == .Some(.NotAnOrder) }
+}
+
+test "contract panel offsets do not overflow" {
+    // The third offset left 64 bits.
+    for fours in [0x100000000u64, 1u64 << 62, 1u64 << 63, std.u64.MAX] {
+        for guarded in [false, true] {
+            let k = panel_sum(3, fours, guarded)
+            assert refusal(try { check(k)?.len() }) is .Some(.Type(_)) && refusal(try { compile(k)?.registers }) is .Some(.Type(_))
+        }
+    }
+    let last = panel_sum(3, 0x7fffffff, true).nodes
+    assert last[6] == .LoadPlus { buffer: 0, index: 2, plus: 0xfffffffe }
+}
+
+test "contract offsets of far instructions" {
+    // From some number on, the offset does not fit in 64 bits. Then it is the largest number.
+    for (i, at) in [(0u64, 8u64), (5, 48), (6, 56), (7, 72), (13, 120), (14, 136)] { assert code_offset(i) == at }
+    // The last one that fits, and then a number that is no offset of a word.
+    let last = 7 * (1u64 << 58) - 1
+    assert code_offset(last) == std.u64.MAX - 7
+    for far in [last + 1, last + 2, 1u64 << 63, std.u64.MAX - 1, std.u64.MAX] { assert code_offset(far) == std.u64.MAX }
+}

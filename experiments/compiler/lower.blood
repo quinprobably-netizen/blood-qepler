@@ -1,0 +1,186 @@
+namespace gpuc
+
+/// Where a source value lives after lowering. Four is the first of four words in a row.
+@derive(Copy, Eq)
+priv enum Home { Nowhere, Word(u64), Four(u64), Bank(u64) }
+
+/// The address of one element of a buffer of F32x4.
+@derive(Copy)
+priv struct Vector { bank: u64, index: u64, signed: bool, lo: u64, hi: u64 }
+
+/// Words that later nodes can use again.
+priv struct Known {
+    /// (stride, the word holding it).
+    strides: Vec<(u64, u64)>
+    /// Only these loads take an offset, so only they share an address.
+    vectors: Vec<Vector>
+}
+
+priv fn word(mut c: Code) -> u64 {
+    c.classes.push(.Word)
+    c.classes.len() - 1
+}
+
+priv fn carry(mut c: Code) -> u64 {
+    c.classes.push(.Carry)
+    c.classes.len() - 1
+}
+
+/// Append an instruction that writes a new word, and return the word.
+priv fn emit(mut c: Code, i: Inst) -> u64 {
+    let v = word(mut c)
+    c.insts.push(Inst { d: .Val(v), ..i })
+    v
+}
+
+/// The 64-bit address of element `index` of the buffer whose pointer is at `bank`. The low half
+/// sets the carry and the high half takes it.
+priv fn address(mut c: Code, mut known: Known, bank: u64, stride: u64, index: u64, signed: bool) -> Option<(u64, u64)> {
+    let high: Inst = if stride == 1 {
+        // The only byte-stride form observed adds a zero high half.
+        if signed { return .None }
+        Inst { op: .AddHigh, a: .Zero, b: .Bank(bank + 4) }
+    } else {
+        // There is no form with an immediate stride here, so one register holds it.
+        if known.strides.find_index({ s => s.0 == stride }) is .None { known.strides.push((stride, emit(mut c, Inst { op: .MovImm, b: .Imm(stride) }))) }
+        let by = known.strides[known.strides.find_index({ s => s.0 == stride })?].1
+        Inst { op: if signed { .MulHighS32 } else { .MulHighU32 }, a: .Val(index), b: .Bank(bank + 4), c: .Val(by) }
+    }
+    let flag = carry(mut c)
+    let low: Op = if stride == 1 { .AddLow } else if stride == 4 { .ScaleAddLow } else { .ScaleAddLow16 }
+    let lo = emit(mut c, Inst { op: low, a: .Val(index), b: .Bank(bank), carry: .Some(flag) })
+    let hi = emit(mut c, Inst { carry: .Some(flag), ..high })
+    c.pairs.push((lo, hi))
+    .Some((lo, hi))
+}
+
+priv fn vector_address(mut c: Code, mut known: Known, bank: u64, index: u64, signed: bool) -> Option<Arg> {
+    if known.vectors.find_index({ v => v.bank == bank && v.index == index && v.signed == signed }) is .Some(at) {
+        return .Some(.Pair(known.vectors[at].lo, known.vectors[at].hi))
+    }
+    let (lo, hi) = address(mut c, mut known, bank, 16, index, signed)?
+    known.vectors.push(Vector { bank, index, signed, lo, hi })
+    .Some(.Pair(lo, hi))
+}
+
+/// The same operation on four pairs of words.
+priv fn four_times(mut c: Code, op: Op, a: u64, b: u64) -> Home {
+    let first = c.classes.len()
+    for i in 0..4 { let _ = emit(mut c, Inst { op, a: .Val(a + i), b: .Val(b + i) }) }
+    .Four(first)
+}
+
+/// Machine code for a kernel, in source order, before any register is chosen. The stack pointer
+/// goes to R1 and stays there, as in every listing. Every constant in it can be encoded.
+pub fn lower(k: Kernel) -> Code fails { Refused } {
+    let types = check(k)?
+    let offsets = bank_offsets(k.params)
+    let c = Code { insts: [], classes: [], pairs: [], pins: [], live_out: [] }
+    let stack = emit(mut c, Inst { op: .StackTop, b: .Bank(0x44) })
+    c.pins.push((stack, 1))
+    c.live_out.push(stack)
+    let known = Known { strides: [], vectors: [] }
+    let homes: Vec<Home> = []
+    for at in 0..k.nodes.len() {
+        let first = c.insts.len()
+        let home = lower_node(k, types, offsets, homes, mut c, mut known, k.nodes[at])
+        let .Some(h) = home else { fail Refused { why: .Unsupported(at) } }
+        for i in first..c.insts.len() { if !constants_fit(c.insts[i]) { fail Refused { why: .Unsupported(at) } } }
+        homes.push(h)
+    }
+    c.insts.push(Inst { op: .Exit })
+    check_code(c)?
+    c
+}
+
+/// None if no observed form does this.
+priv fn lower_node(k: Kernel, types: Vec<Type>, offsets: Vec<u64>, homes: Vec<Home>, mut c: Code, mut known: Known, n: Node) -> Option<Home> {
+    match n {
+        .LaneX => .Some(.Word(emit(mut c, Inst { op: .LaneX }))),
+        .BlockX => .Some(.Word(emit(mut c, Inst { op: .BlockX }))),
+        .AsSigned(v) => .Some(homes[v]),
+        .XorImm { of, imm } => .Some(.Word(emit(mut c, Inst { op: .XorImm, a: in_word(homes[of])?, b: .Imm(imm) }))),
+        .MulAdd { of, by, plus } => {
+            .Some(.Word(emit(mut c, Inst { op: .MulAddImm, a: in_word(homes[of])?, b: .Imm(by), c: in_word(homes[plus])? })))
+        }
+        .Load { buffer, index } => {
+            let .Word(i) = homes[index] else { return .None }
+            let .Buffer(elem) = k.params[buffer] else { return .None }
+            let (op, stride): (Op, u64) = match elem {
+                .S8 => (.LoadS8, 1),
+                .U8 => (.LoadU8, 1),
+                .U32 | .F32 => (.Load32, 4),
+                .F32x4 => return lower_node(k, types, offsets, homes, mut c, mut known, .LoadPlus { buffer, index, plus: 0 }),
+            }
+            let (lo, hi) = address(mut c, mut known, offsets[buffer], stride, i, types[index] == .S32)?
+            .Some(.Word(emit(mut c, Inst { op, a: .Pair(lo, hi) })))
+        }
+        .LoadPlus { buffer, index, plus } => {
+            let .Word(i) = homes[index] else { return .None }
+            let a = vector_address(mut c, mut known, offsets[buffer], i, types[index] == .S32)?
+            let first = word(mut c)
+            for _ in 1..4 { let _ = word(mut c) }
+            c.fours.push(first)
+            c.insts.push(Inst { op: .Load128, d: .Four(first), a, b: .Imm(16 * plus) })
+            .Some(.Four(first))
+        }
+        .Store { buffer, index, value } => {
+            let .Word(i) = homes[index] else { return .None }
+            if homes[value] is .Four(v) {
+                let a = vector_address(mut c, mut known, offsets[buffer], i, types[index] == .S32)?
+                // Results only have to sit side by side if they are stored.
+                if !c.fours.contains(v) { c.fours.push(v) }
+                c.insts.push(Inst { op: .Store128, d: .Four(v), a })
+                return .Some(.Nowhere)
+            }
+            let v = in_word(homes[value])?
+            let (lo, hi) = address(mut c, mut known, offsets[buffer], 4, i, types[index] == .S32)?
+            c.insts.push(Inst { op: .Store32, d: v, a: .Pair(lo, hi) })
+            .Some(.Nowhere)
+        }
+        .SharedLoad(index) => {
+            // The block's words start at shared address 0, so the byte offset is the address.
+            let at = emit(mut c, Inst { op: .ShlImm, a: in_word(homes[index])?, b: .Imm(2) })
+            .Some(.Word(emit(mut c, Inst { op: .SharedLoad32, a: .Val(at) })))
+        }
+        .SharedStore { index, value } => {
+            let v = in_word(homes[value])?
+            let at = emit(mut c, Inst { op: .ShlImm, a: in_word(homes[index])?, b: .Imm(2) })
+            c.insts.push(Inst { op: .SharedStore32, d: v, a: .Val(at) })
+            .Some(.Nowhere)
+        }
+        .Barrier => {
+            c.insts.push(Inst { op: .Barrier })
+            .Some(.Nowhere)
+        }
+        .LeaveFrom { index, limit } => {
+            let past = c.classes.len()
+            c.classes.push(.Pred)
+            c.insts.push(Inst { op: .TestAtLeast, a: in_word(homes[index])?, b: .Imm(limit), pred: .Some(past) })
+            c.insts.push(Inst { op: .ExitIf, pred: .Some(past) })
+            .Some(.Nowhere)
+        }
+        .ShuffleXor1(v) => .Some(.Word(emit(mut c, Inst { op: .ShuffleXor1, a: in_word(homes[v])? }))),
+        .Scalar(p) => .Some(.Bank(offsets[p])),
+        .ToF32(v) => {
+            let op: Op = if types[v] == .S8 { .ConvertS8 } else { .ConvertU8 }
+            .Some(.Word(emit(mut c, Inst { op, b: in_word(homes[v])? })))
+        }
+        // A scalar argument is multiplied straight out of the constant bank.
+        .Mul(a, b) => match (homes[a], homes[b]) {
+            (.Word(x), .Word(y)) => .Some(.Word(emit(mut c, Inst { op: .MulF32, a: .Val(x), b: .Val(y) }))),
+            (.Four(x), .Four(y)) => .Some(four_times(mut c, .MulF32, x, y)),
+            (.Word(x), .Bank(s)) | (.Bank(s), .Word(x)) => .Some(.Word(emit(mut c, Inst { op: .MulBankF32, a: .Val(x), b: .Bank(s) }))),
+            _ => .None,
+        },
+        .Add(a, b) => match (homes[a], homes[b]) {
+            (.Four(x), .Four(y)) => .Some(four_times(mut c, .AddF32, x, y)),
+            (x, y) => .Some(.Word(emit(mut c, Inst { op: .AddF32, a: in_word(x)?, b: in_word(y)? }))),
+        },
+    }
+}
+
+priv fn in_word(h: Home) -> Option<Arg> {
+    if h is .Word(v) { return .Some(.Val(v)) }
+    .None
+}

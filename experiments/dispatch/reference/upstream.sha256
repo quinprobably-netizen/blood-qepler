@@ -1,0 +1,17 @@
+8a4ad7edaf88f26bd90fe8bd06353e2b7b7f6703b570e475a7fae7c4da7ab80c  mesa-22.3.6/src/gallium/drivers/nouveau/nvc0/cla0c0qmd.h
+b75f55150310a26ddd727efb64d8044bcf7ff4ee417bc638c2e9248848f2127e  mesa-22.3.6/src/gallium/drivers/nouveau/nvc0/nvc0_compute.c
+9914fc8a562547ecbd40f9fc1dae293e9cf034e30726daeff9f81b9fe2617f2d  mesa-22.3.6/src/gallium/drivers/nouveau/nvc0/nvc0_context.h
+1641e7d86e51d410b6d65d79365066a23d50ff9fc399aa0421ddf71cd4aea1bc  mesa-22.3.6/src/gallium/drivers/nouveau/nvc0/nvc0_macros.h
+f4d67da8ebe011d61a26800de38f3d12ba0e581028a76b0777da21b24feaf972  mesa-22.3.6/src/gallium/drivers/nouveau/nvc0/nvc0_program.c
+053ee71eac17b162bec59c3d496f9318f4125cff3dc27d46fc371aeea2a50aaa  mesa-22.3.6/src/gallium/drivers/nouveau/nvc0/nvc0_screen.c
+8e510fe90b8b09f2f2c2431800333cb3d6647659bfbcbd0e7e98222a0d607477  mesa-22.3.6/src/gallium/drivers/nouveau/nvc0/nve4_compute.c
+b120da1f6ae5ba02b2c69cd97c831b033c32ca786818fed674e62bf594a906d5  mesa-22.3.6/src/gallium/drivers/nouveau/nvc0/nve4_compute.h
+f112dba337a401df48ec723910f3fb1b561cb345228b1998dab5184054708dcc  mesa-22.3.6/src/gallium/drivers/nouveau/nvc0/nve4_compute.xml.h
+536257550f7e06e3ad3f2e7154eb40e36302d79676121d3f73e1dd0795c764ed  mesa-22.3.6/src/gallium/drivers/nouveau/nvc0/qmd.h
+aa4e6b7e0da4fdbefbefdaa497dea1e13bcecfc54b60e367e1229d1de143c993  mesa-22.3.6/src/gallium/drivers/nouveau/nvc0/qmda0c0.c
+efa49e30431bd0bc7dd9a943f324ed49e35676254516bb36f91d37af4678de95  mesa-22.3.6/src/nouveau/codegen/nv50_ir_target_nvc0.cpp
+6daa98f5416df1a090b0639140ea1e1459c657bf33405a0004eb3c936a4114a4  mesa-22.3.6/src/gallium/drivers/nouveau/nvc0/drf.h
+ce88ec73096365f8776777f4c08cc371feb2b464e579da4475d45f6550b03b84  mesa-22.3.6/src/gallium/drivers/nouveau/nvc0/nvc0_winsys.h
+b148b1fc464ec4c0f8f8222f6461dd6d4790b1e947325461a08c7159272795cc  mesa-22.3.6/src/gallium/drivers/nouveau/nouveau_winsys.h
+057c15acb1d962e6c95f2c19c77e6a4a93c00c140f6dba117c6b2b4c0ed1d639  mesa-22.3.6/src/gallium/drivers/nouveau/nv_object.xml.h
+dfc50f15e291dcd2515cc4af6a201e31c8a20745ab54e48a88582fd39b90a25b  mesa-22.3.6/src/gallium/drivers/nouveau/nv_m2mf.xml.h

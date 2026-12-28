@@ -1,0 +1,61 @@
+namespace q8
+
+/// Control words from the reference, one for every seven instructions, and a digest of the only instruction stream
+/// they were observed with. ptxas chose the delays. Nothing here can tell whether they suit another stream.
+priv struct Schedule { stream: u64, control: Vec<u64> }
+
+priv fn schedule(s: Shape) -> Schedule fails { Unsupported } {
+    match s.count {
+        2 => Schedule {
+            stream: 0x8f4a60e76c250a98
+            control: [0x08a0b0a0a08c10c0, 0x08808080fca08c10, 0x0800000000bc10a0]
+        },
+        8 => Schedule {
+            stream: 0xad839f95faf17309
+            control: [
+                0x0880bcb0a0a08cc0, 0x088c8c8c8c8ca0ac, 0x088080fcb0c88c8c, 0x0884981084109880,
+                0x089c1080109c8010, 0x088080109c801080, 0x08bc10a010841098,
+            ]
+        },
+        _ => fail Unsupported {},
+    }
+}
+
+/// 64-bit FNV-1a, a word at a time. Changing any single word always changes the result.
+@overflow(wrap)
+priv fn digest(words: [u64]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for w in words { h = (h ^ w) * 0x100000001b3 }
+    h
+}
+
+/// Machine code and the launch facts that have to agree with it.
+priv struct Code {
+    bytes: std.bytes.Bytes
+    registers: u32
+    block_reads: Vec<u32> // offsets of the block index reads
+    exits: Vec<u32>
+}
+
+/// Check a whole graph, then emit its code section.
+priv fn assemble(g: [Inst], s: Shape) -> Code fails { Unsupported } { place(g, s, schedule(s)?)? }
+
+/// The same with control words that were looked up elsewhere. They still have to be the ones seen with these instructions.
+priv fn place(g: [Inst], s: Shape, plan: Schedule) -> Code fails { Unsupported } {
+    let registers = prove(g, s)?
+    let words: Vec<u64> = []
+    for i in g { words.push(pack(i)?) }
+    if digest(words.view_of()) != plan.stream || plan.control.len() != (words.len() + 6) / 7 { fail Unsupported {} }
+
+    let out = Code { bytes: std.bytes.Bytes.new(), registers, block_reads: [], exits: [] }
+    for i in 0..words.len() {
+        if i % 7 == 0 { out.bytes.push_u64_le(plan.control[i / 7]) }
+        let at = out.bytes.len().to_u32()
+        if g[i].op == .BlockX { out.block_reads.push(at) }
+        if g[i].op is .Exit | .ExitPast { out.exits.push(at) }
+        out.bytes.push_u64_le(words[i])
+    }
+    out.bytes.push_u64_le(0x12007ffffc1c003c) // branch to self
+    while out.bytes.len() % 64 != 0 { out.bytes.push_u64_le(0x85800000001c3c02) }
+    out
+}

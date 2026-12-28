@@ -1,0 +1,18 @@
+namespace globals
+
+test "globals command statuses" {
+    let accepted: Vec<Vec<str>> = [["k", "t", "1"], ["k", "t", "0", "4294967295"]]
+    let refused: Vec<Vec<str>> = [
+        [], ["k"], ["k", "t"], ["k", "t", "1", "2", "3"], ["k", "k", "1"], ["%k", "t", "1"], ["--help", "t", "1"],
+        ["k", "t", ""], ["k", "t", "01"], ["k", "t", "+1"], ["k", "t", "-1"], ["k", "t", " 1"], ["k", "t", "1_0"],
+        ["k", "t", "0x1"], ["k", "t", "4294967296"], ["k", "t", "18446744073709551617"],
+    ]
+    // Every write fails here and returns 1, so 2 means nothing tried to write.
+    provide { std.sys.Stdio.Full } {
+        for args in refused { assert emit(args.view_of()) == 2 }
+        for args in accepted { assert emit(args.view_of()) == 1 }
+    }
+    provide { std.sys.Stdio.Null } {
+        for args in accepted { assert emit(args.view_of()) == 0 }
+    }
+}

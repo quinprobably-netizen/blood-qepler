@@ -1,0 +1,19 @@
+ok      review: the sequences that broke an earlier version, each with the answer written down here: 26 sequences
+ok      good: good requests, and the frozen checker on what the kernel was given: 6 requests re-run by check.py, and 4094 blocks
+ok      faults: every call goes wrong in every way, also for good: 713 requests, 31 calls
+ok      table: every status at every call, and whether the process still counts as good: 2728 requests, 31 calls with 88 statuses, 4 of them forgiven
+ok      copies: copies that stop early or change a bit: 94 requests, down to one bit
+ok      pairs: a second fault while things are given back: 133 requests
+ok      answers: a driver that misreports the die or the function: 99 requests
+ok      places: addresses that cannot be right: 12 refused before the launch, 4 accepted, neighbours on both sides among them
+ok      images: wrong images and the wrong partner: 24 against the pinned digest, 51 under a truthful one, partner 34 runs as 34, another name under its own
+ok      damage: what the fake library itself makes of damaged images: 24 damaged kernels, 18 stopped and 6 with a wrong result, 101 operands and 9 tables refused, with traps for undefined behaviour
+ok      stale: released and stale things, an early read, and a process after a fault: 1 stale module and plan, 5 stale buffers, 2 of them with an address that is in use again, 1 early read, 152 pairs of requests
+ok      stops: a caller that wants to stop during a call, with nobody but swapbind.run to notice: 31 requests, 8 of them end the process, and no result. 31 more with a second request, 8 of those refused
+ok      latched: somebody else quarantines the process in the middle of every call: 61 requests, no call after it, not even a release
+ok      sizes: sizes that are wrong, refused before the first call and before anything is allocated for them: 9, up to 2^64 - 1 blocks
+ok      requests: requests that are no good, and libraries that are not the fake: 42 requests, 17 libraries
+ok      binaries: programs and signatures that binary.py has to turn down, and that it has seen every program here: 33 refused, 5 accepted, 3 programs seen
+ok      signatures: both sides of the C ABI, in the files that the programs are made of and as the build compiles them: 9 places with 75 functions as in the table, compiled at the level of the build. 81 refused
+ok      endings: killed while a call hangs, stdout that fails, and what a reader makes of it: 12 hangs, 2 signals, a full disk, a reader that leaves
+4249 processes, 0 groups failed. CPU simulation only

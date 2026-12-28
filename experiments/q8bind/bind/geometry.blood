@@ -1,0 +1,135 @@
+namespace q8bind
+
+// What an image itself says about its launch. The launch comes from q8 and the image goes to the driver, so this
+// compares the two before the first driver call. Record formats are those that experiments/q8/image.blood writes and
+// ptxas 11.4.3 wrote into the references.
+
+/// One kernel parameter: its number, where it lies in the parameter block, and its width.
+@derive(Copy, Eq, Show)
+priv struct Param { index: u32, offset: u32, bytes: u32 }
+
+@derive(Eq)
+priv struct Geometry {
+    /// `None` until the image has said it. An empty name and zeros are things it can say.
+    entry: Option<str> = .None
+    /// Threads in x, y and z that the code was compiled for.
+    block: Option<[u32; 3]> = .None
+    params: Vec<Param> = []
+    /// Bytes of the whole parameter block.
+    area: Option<u32> = .None
+    /// 32-bit registers of one thread.
+    registers: u32 = 0
+    shared: u64 = 0
+}
+
+/// The ELF section type without bytes in the file.
+priv const NOBITS: u32 = 8
+
+/// Read an image with one entry. `cuda.is_whole_elf` has the bounds of every table, name and section, but for those of
+/// type `NOBITS`. They have a size and no bytes, and their offset means nothing.
+priv fn geometry_of(image: [u8]) -> Geometry fails { Trouble } {
+    if !cuda.is_whole_elf(image) { fail refused(.Check, "the image is not a whole CUDA ELF") }
+    let g = Geometry {}
+    // Whose records they are. They can come before the code.
+    let owner: Option<str> = .None
+    let rows = std.bytes.load_u64_le(image, 40)
+    let names = std.bytes.load_u64_le(image, rows + 64 * std.bytes.load_u16_le(image, 62).to_u64() + 24)
+    for i in 0..std.bytes.load_u16_le(image, 60).to_u64() {
+        let row = rows + 64 * i
+        let .Some(name) = text_at(image, names + std.bytes.load_u32_le(image, row).to_u64()) else {
+            fail refused(.Check, "a section of the image has no readable name")
+        }
+        let at = std.bytes.load_u64_le(image, row + 24)
+        let size = std.bytes.load_u64_le(image, row + 32)
+        let is_info = name.starts_with(".nv.info.")
+        if std.bytes.load_u32_le(image, row + 4) == NOBITS && (is_info || name.starts_with(".text.")) {
+            fail refused(.Check, "a section of the image has no bytes")
+        }
+        if name.starts_with(".text.") {
+            if g.entry.is_some() { fail refused(.Check, "the image has more than one entry") }
+            g.entry = .Some(name[6..name.len()].clone())
+            g.registers = std.bytes.load_u32_le(image, row + 44) >> 24
+        }
+        // Shared memory never has bytes in the file. Any at all is refused later, so the sum may stop at the top.
+        if name.starts_with(".nv.shared.") { g.shared = std.u64.saturating_add(g.shared, size) }
+        if is_info {
+            if owner.is_some() { fail refused(.Check, "the image has more than one list of records") }
+            owner = .Some(name[9..name.len()].clone())
+            read_records(mut g, image[at..at + size])?
+        }
+    }
+    if owner != g.entry { fail refused(.Check, "the records of the image are for another entry") }
+    g
+}
+
+priv const CUT: str = "a record of the image is cut off"
+priv const AGAIN: str = "the image has a record twice"
+priv const FORM: str = "a record of the image has another form"
+
+/// Nothing if it isn't UTF-8.
+priv fn text_at(image: [u8], from: u64) -> Option<str> {
+    let end = from
+    while image[end] != 0 { end += 1 }
+    (try std.bytes.to_str(image[from..end])).ok()
+}
+
+/// Each record starts with a word: format, attribute, then a value or the number of bytes that follow. A driver may
+/// read on where this stops, keep the first of two records where this keeps the last, or understand one that this
+/// passes over. So none of that may happen.
+priv fn read_records(mut g: Geometry, records: [u8]) fails { Trouble } {
+    let at: u64 = 0
+    while at < records.len() {
+        if records.len() - at < 4 { fail refused(.Check, CUT) }
+        let tag = std.bytes.load_u32_le(records, at)
+        let (format, what, value) = (tag & 0xff, (tag >> 8) & 0xff, tag >> 16)
+        // Only the fourth has bytes behind it. How long another one is, nobody here knows.
+        if format == 0 || format > 4 { fail refused(.Check, FORM) }
+        let bytes: u64 = if format == 4 { value.to_u64() } else { 0 }
+        if bytes > records.len() - at - 4 { fail refused(.Check, CUT) }
+        match what {
+            0x10 => {
+                if bytes != 12 { fail refused(.Check, FORM) }
+                if g.block.is_some() { fail refused(.Check, AGAIN) }
+                g.block = .Some([std.bytes.load_u32_le(records, at + 4), std.bytes.load_u32_le(records, at + 8), std.bytes.load_u32_le(records, at + 12)])
+            }
+            0x17 => {
+                if bytes != 12 { fail refused(.Check, FORM) }
+                g.params.push(Param {
+                    index: std.bytes.load_u32_le(records, at + 8) & 0xffff
+                    offset: std.bytes.load_u32_le(records, at + 8) >> 16
+                    bytes: std.bytes.load_u32_le(records, at + 12) >> 18
+                })
+            }
+            0x19 => {
+                if format != 3 { fail refused(.Check, FORM) }
+                if g.area.is_some() { fail refused(.Check, AGAIN) }
+                g.area = .Some(value)
+            }
+            _ => ()
+        }
+        at += 4 + bytes
+    }
+}
+
+/// Fails unless the image wants just what `launch` and launch.c send: 8 bytes for each argument, at its own offset.
+/// The image may list its parameters in any order.
+priv fn fits_image(g: Geometry, launch: q8.Launch) fails { Trouble } {
+    if g.entry != .Some(launch.symbol.clone()) { fail refused(.Check, "the image has another entry") }
+    if g.block != .Some(launch.block) { fail refused(.Check, "the image was compiled for another block") }
+    let same = g.params.len() == launch.args.len() && g.area == .Some(16)
+    for i in 0..launch.args.len() {
+        same = same && g.params.contains(Param { index: i.to_u32(), offset: launch.offsets[i], bytes: 8 })
+    }
+    if !same { fail refused(.Check, "the image takes other parameters") }
+    if g.shared != 0 { fail refused(.Check, "the image wants shared memory") }
+    // It can't say more than 255, since the field has 8 bits. That is also the most a thread can have.
+    if g.registers == 0 { fail refused(.Check, "the image does not say how many registers it needs") }
+}
+
+/// Registers that one block takes out of the file if each of its threads needs `each`, as cuda_occupancy.h of CUDA
+/// 11.4.3 counts them for sm_37: a warp of 32 threads gets them in steps of 256, also if it isn't full,
+/// and warps count in fours. `occupied` in experiments/dispatch/limits.blood is the same rule.
+priv fn block_registers(threads: u32, each: u32) -> u64 {
+    let warps = (threads.to_u64() + 31) / 32
+    (warps + 3) / 4 * 4 * ((32 * each.to_u64() + 255) / 256 * 256)
+}

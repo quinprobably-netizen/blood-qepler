@@ -1,0 +1,517 @@
+namespace flow
+
+// The instruction forms of sm_37 that this package can write and read, as one table. Encoding,
+// decoding, text and the register effects all come from the same row. Every row was derived from
+// listings kept outside this package and tested on listings it was not derived from.
+
+/// The reason nothing was produced.
+@derive(Copy)
+pub struct Refused { pub why: Why }
+
+@derive(Copy, Eq, std.Show)
+pub enum Why {
+    /// This text is not an instruction of the table. The number is a line, counted from one.
+    Text(u64)
+    UnknownWord(u64)
+    /// This instruction has no observed encoding: a register that breaks alignment, a literal with
+    /// bits no listing shows in this form, or a comparison no listing has.
+    NoEncoding(u64)
+    /// A branch target that is not a block, or a displacement that does not fit.
+    Target(u64)
+    /// The program does not end in a way the card could end it.
+    NoEnd(u64)
+    /// A register, predicate or carry is read here although some path never wrote it.
+    Undefined { at: u64, name: u64 }
+    /// The register belongs to a load that has not been waited for on some path.
+    Outstanding { at: u64, name: u64 }
+    /// Lanes of one warp can be apart here, and this instruction needs all of them.
+    Apart(u64)
+    /// This instruction is a barrier, and the warps of one block can go different ways to it, or not all to it.
+    BlockApart(u64)
+    /// The listings show it, this package does not model it.
+    Unmodelled(u64)
+    /// This machine block counts for the proof, but no way from the first one leads to it. The checks that
+    /// follow the ways through the code have not seen it.
+    Unreached(u64)
+    /// A typed program with a wrong type, use before definition or wrong argument count, by step.
+    Typed(u64)
+    /// The machine code is not the typed program. The typed block, and then: the blocks do not match
+    /// up or end differently
+    OtherShape(u64)
+    /// the branch asks something else
+    OtherCondition(u64)
+    /// a store or barrier is missing, extra or different, counted from zero
+    OtherEffect { block: u64, step: u64 }
+    /// this instruction loads what the typed program does not load
+    OtherLoad { block: u64, at: u64 }
+    /// this instruction loads through the texture cache, which does not see stores, and the typed program
+    /// does not say that nobody writes there
+    MayBeWritten { block: u64, at: u64 }
+    /// on the edge to this block, the home of this parameter holds something else.
+    OtherValue { block: u64, to: u64, param: u64 }
+    /// No assignment of registers was found.
+    NoCapacity
+    /// No kernel of this name has a typed program here.
+    NoClaim
+    /// The typed program has data of its own that the image does not bring, or brings differently.
+    OtherData(u64)
+    /// The file is not an image of the kind that is known here, by byte offset.
+    Image(u64)
+    /// The exact words were never observed with control words.
+    TimingUnproven
+    WrongSize
+}
+
+@derive(Copy, Eq)
+pub enum Relation { Lt, Eq, Le, Gt, Ne, Ge }
+
+/// What the second operand of a comparison is.
+@derive(Copy, Eq)
+pub enum Source { Reg, Literal, Bank }
+
+@derive(Copy, Eq)
+pub enum Op {
+    MovBank
+    MovReg
+    MovImm
+    ReadSpecial
+    Add
+    AddBank
+    AddCarry
+    AddBankCarry
+    AddHigh
+    AddBankHigh
+    AddImm
+    AddImmCarry
+    BankMinus
+    ScaleAddBankCarry
+    ScaleAddImm
+    ScaleAddImmCarry
+    MulBankAdd
+    MulImmAdd
+    MulImmAddCarry
+    MulHighImm
+    MulHighBank
+    UMulImmAddCarry
+    UMulBankCarry
+    UMulHighBank2
+    UMulHighImm
+    UMulHighBank
+    ShiftLeft
+    ShiftRight
+    UShiftRight
+    ShiftLeftHigh
+    ShiftLeftPair
+    ShiftRightPair
+    AndImm
+    XorImm
+    And
+    Extract
+    Insert
+    PickBytes
+    SelectBank
+    LessMask
+    Test { rel: Relation, signed: bool, with: Source, either: bool }
+    /// Sets a predicate to true or false.
+    SetFlag
+    FAdd
+    FAddFlush
+    FMul
+    FMulBank
+    FMulFlush
+    FFmaFlush
+    FFma
+    F32FromF16
+    F32FromS16
+    F32FromU16
+    F32FromS32
+    /// The lowest byte, as signed.
+    F32FromS8
+    /// The smaller one, both without a sign.
+    MinImm
+    Load32
+    Load128
+    LoadS8
+    LoadU8
+    LoadU16
+    /// Loads through the texture path. TEXDEPBAR waits for them.
+    Tex32
+    Tex32Then
+    Tex64
+    Tex64Then
+    Tex128
+    Tex128Then
+    TexS8
+    WaitTex
+    Store32
+    Store128
+    SharedLoad32
+    SharedLoad64
+    SharedStore32
+    SharedStore64
+    Barrier
+    ShuffleIndex
+    ShuffleDown
+    ShuffleXor
+    Branch
+    Exit
+    SetJoin
+    JoinHere
+    Nop
+}
+
+/// How one operand sits in the word, in the order of the text.
+@derive(Copy, Eq)
+pub enum Part {
+    /// Registers written, first at bit 2. With more than one, the first is a multiple of the count.
+    Write(u64)
+    /// One register written at bit 2, and the carry with it.
+    WriteCarry
+    /// Registers a store reads, first at bit 2.
+    Data(u64)
+    /// One register read at this bit.
+    Read(u64)
+    /// A 64-bit address in an even register and the next one, at bit 10. The number is the offset
+    /// bits at 23 that a listing has set in this form.
+    Wide(u64)
+    /// The same address in a form that has no offset.
+    Pair
+    /// A 32-bit shared address at bit 10, and the same for its offset.
+    Near(u64)
+    /// c[bank][offset], as a word number at 23 and the bank at 37. Bank 0 has the launch and its values,
+    /// bank 2 the constants that an image brings along. Each number has every offset bit that a listing
+    /// has set in this form with that bank.
+    Bank { launch: u64, image: Option<u64> }
+    /// A literal at this bit. `seen` has every bit that a listing has set in this form.
+    Literal { at: u64, seen: u64 }
+    /// A literal of 19 bits at 23 with its sign at 59.
+    Signed(u64)
+    Special
+    /// A predicate written at bit 5.
+    WriteFlag
+    /// A predicate read at this bit, and three bits above it whether it is negated.
+    ReadFlag(u64)
+    /// PT or !PT at this bit, where no listing has another predicate.
+    Truth(u64)
+    /// PT, or a literal, that is part of the form and only shows in the text.
+    Always
+    Shown(u64)
+    /// Bytes from the next word to the target, 24 bits at 23.
+    Target
+}
+
+@derive(Copy, Eq)
+pub struct Flag { pub index: u64, pub not: bool = false }
+
+/// P7 is always true and cannot be written.
+pub const TRUE_FLAG: u64 = 7
+pub const ZERO_REG: u64 = 255
+
+@derive(Copy, Eq)
+pub enum Arg {
+    Reg(u64)
+    At { reg: u64, plus: u64 }
+    Bank { bank: u64, offset: u64 }
+    Imm(u64)
+    Flag(Flag)
+    /// The number of a block, or a byte address in placed code.
+    To(u64)
+    /// Half of the address of data that the image brings, by its number there. The word has zeros in
+    /// its place, and the loader writes over them. Only MOV32I is known with one.
+    Half { data: u64, high: bool }
+}
+
+/// One instruction. `args` has one entry for every operand that can vary, in the order of the text.
+@derive(Eq)
+pub struct Inst {
+    pub op: Op
+    pub when: Flag = Flag { index: 7 }
+    pub args: Vec<Arg>
+}
+
+pub struct Form { name: str, bits: u64, parts: Vec<Part>, takes_carry: bool = false }
+
+priv fn relation_name(r: Relation) -> str {
+    match r { .Lt => "LT", .Eq => "EQ", .Le => "LE", .Gt => "GT", .Ne => "NE", .Ge => "GE" }
+}
+
+priv fn relation_code(r: Relation) -> u64 {
+    match r { .Lt => 1, .Eq => 2, .Le => 3, .Gt => 4, .Ne => 5, .Ge => 6 }
+}
+
+/// Bits a listing has set in the literal of some comparison, and in the offset of a constant.
+const TEST_BITS: u64 = 0xfff
+const TEST_OFFSETS: u64 = 0x1fc
+
+priv fn test_form(rel: Relation, signed: bool, with: Source, either: bool) -> Form {
+    let base: u64 = match with { .Reg => 0xdb000000001c001e, .Literal => 0xb3000000001c001d, .Bank => 0x5b000000001c001e }
+    let sign: u64 = if signed { 0x0008000000000000 } else { 0 }
+    let join: u64 = if either { 0x0001000000000000 } else { 0 }
+    let b: Part = match with { .Reg => .Read(23), .Literal => .Literal { at: 23, seen: TEST_BITS }, .Bank => launch(TEST_OFFSETS) }
+    Form {
+        name: "ISETP.${relation_name(rel)}${if signed { "" } else { ".U32" }}${if either { ".OR" } else { ".AND" }}",
+        bits: base | (relation_code(rel) << 52) | sign | join,
+        parts: [.WriteFlag, .Always, .Read(10), b, .ReadFlag(42)],
+    }
+}
+
+priv fn launch(seen: u64) -> Part { .Bank { launch: seen, image: .None } }
+
+priv fn row(name: str, bits: u64, parts: Vec<Part>) -> Form { Form { name: name.clone(), bits, parts: parts.clone() } }
+priv fn chained(name: str, bits: u64, parts: Vec<Part>) -> Form { Form { name: name.clone(), bits, parts: parts.clone(), takes_carry: true } }
+
+pub fn form(op: Op) -> Form {
+    match op {
+        .MovBank => row("MOV", 0x64c03c00001c0002, [.Write(1), launch(0x1fc)]),
+        .MovReg => row("MOV", 0xe4c03c00001c0002, [.Write(1), .Read(23)]),
+        .MovImm => row("MOV32I", 0x74000000001fc002, [.Write(1), .Literal { at: 23, seen: 0x4b0037ff }]),
+        .ReadSpecial => row("S2R", 0x86400000001c0002, [.Write(1), .Special]),
+        .Add => row("IADD", 0xe0800000001c0002, [.Write(1), .Read(10), .Read(23)]),
+        .AddBank => row("IADD", 0x60800000001c0002, [.Write(1), .Read(10), launch(0x178)]),
+        .AddCarry => row("IADD", 0xe0840000001c0002, [.WriteCarry, .Read(10), .Read(23)]),
+        .AddBankCarry => row("IADD", 0x60840000001c0002, [.WriteCarry, .Read(10), launch(0x178)]),
+        .AddHigh => chained("IADD.X", 0xe0804000001c0002, [.Write(1), .Read(10), .Read(23)]),
+        .AddBankHigh => chained("IADD.X", 0x60804000001c0002, [.Write(1), .Read(10), launch(0x17c)]),
+        .AddImm => row("IADD32I", 0x40000000001c0001, [.Write(1), .Read(10), .Literal { at: 23, seen: 0xffffffff }]),
+        .AddImmCarry => row("IADD32I", 0x40800000001c0001, [.WriteCarry, .Read(10), .Literal { at: 23, seen: 0x1fff }]),
+        .BankMinus => row("ISUB", 0x60900000001c0002, [.Write(1), launch(0x154), .Read(10)]),
+        .ScaleAddBankCarry => row("ISCADD", 0x60c40000001c0002, [.WriteCarry, .Read(10), launch(0x178), .Literal { at: 42, seen: 7 }]),
+        .ScaleAddImm => row("ISCADD", 0xc0c00000001c0001, [.Write(1), .Read(10), .Literal { at: 23, seen: 0x3714 }, .Literal { at: 42, seen: 11 }]),
+        .ScaleAddImmCarry => row("ISCADD", 0xc0c40000001c0001, [.WriteCarry, .Read(10), .Literal { at: 23, seen: 0x3714 }, .Literal { at: 42, seen: 11 }]),
+        .MulBankAdd => row("IMAD", 0x51080000001c0002, [.Write(1), .Read(10), launch(0x1fc), .Read(42)]),
+        .MulImmAdd => row("IMAD", 0xa1080000001c0001, [.Write(1), .Read(10), .Signed(0xffffffff), .Read(42)]),
+        .MulImmAddCarry => row("IMAD", 0xa10c0000001c0001, [.WriteCarry, .Read(10), .Signed(0x915), .Read(42)]),
+        .MulHighImm => chained("IMAD.HI.X", 0xa3180000001c0001, [.Write(1), .Read(10), .Signed(0x917), .Read(42)]),
+        .MulHighBank => chained("IMAD.HI.X", 0x93180000001c0002, [.Write(1), .Read(10), .Read(42), launch(0x15c)]),
+        .UMulImmAddCarry => row("IMAD.U32.U32", 0xa0040000001c0001, [.WriteCarry, .Read(10), .Signed(0x2ffe), .Read(42)]),
+        .UMulBankCarry => row("IMAD.U32.U32", 0x90040000001c0002, [.WriteCarry, .Read(10), .Read(42), launch(0x140)]),
+        .UMulHighBank2 => row("IMAD.U32.U32.HI", 0x52000000001c0002, [.Write(1), .Read(10), .Bank { launch: 0x1fc, image: .Some(4) }, .Read(42)]),
+        .UMulHighImm => chained("IMAD.U32.U32.HI.X", 0xa2100000001c0001, [.Write(1), .Read(10), .Signed(0x29d4), .Read(42)]),
+        .UMulHighBank => chained("IMAD.U32.U32.HI.X", 0x92100000001c0002, [.Write(1), .Read(10), .Read(42), launch(0x17c)]),
+        .ShiftLeft => row("SHL", 0xc2400000001c0001, [.Write(1), .Read(10), .Literal { at: 23, seen: 31 }]),
+        .ShiftRight => row("SHR", 0xc1480000001c0001, [.Write(1), .Read(10), .Literal { at: 23, seen: 31 }]),
+        .UShiftRight => row("SHR.U32", 0xc1400000001c0001, [.Write(1), .Read(10), .Literal { at: 23, seen: 31 }]),
+        .ShiftLeftHigh => row("SHF.L", 0xb7c00000001c0001, [.Write(1), .Read(10), .Literal { at: 23, seen: 7 }, .Read(42)]),
+        .ShiftLeftPair => row("SHF.L.U64", 0xb7c00200001c0001, [.Write(1), .Read(10), .Literal { at: 23, seen: 7 }, .Read(42)]),
+        .ShiftRightPair => row("SHF.R", 0xe7c00000001c0002, [.Write(1), .Read(10), .Read(23), .Read(42)]),
+        .AndImm => row("LOP32I.AND", 0x20000000001c0000, [.Write(1), .Read(10), .Literal { at: 23, seen: 0xffffffff }]),
+        .XorImm => row("LOP32I.XOR", 0x22000000001c0000, [.Write(1), .Read(10), .Literal { at: 23, seen: 32 }]),
+        .And => row("LOP.AND", 0xe2000000001c0002, [.Write(1), .Read(10), .Read(23)]),
+        .Extract => row("BFE.U32", 0xc0000000001c0001, [.Write(1), .Read(10), .Literal { at: 23, seen: 0x71f }]),
+        .Insert => row("BFI", 0xb7800000001c0001, [.Write(1), .Read(10), .Literal { at: 23, seen: 0x1f0f }, .Read(42)]),
+        .PickBytes => row("PRMT", 0xb6000000001c0001, [.Write(1), .Read(10), .Literal { at: 23, seen: 0xf777 }, .Read(42)]),
+        .SelectBank => row("SEL", 0x65000000001c0002, [.Write(1), .Read(10), launch(0x15c), .ReadFlag(42)]),
+        .LessMask => row("ISET.LT.U32.AND", 0xda901c00001c0002, [.Write(1), .Read(10), .Read(23), .Always]),
+        .Test { rel, signed, with, either } => test_form(rel, signed, with, either),
+        .SetFlag => row("PSETP.AND.AND", 0x84801c07001c001e, [.WriteFlag, .Always, .Truth(14), .Always, .Always]),
+        .FAdd => row("FADD", 0xe2c00000001c0002, [.Write(1), .Read(10), .Read(23)]),
+        .FAddFlush => row("FADD.FTZ", 0xe2c08000001c0002, [.Write(1), .Read(10), .Read(23)]),
+        .FMul => row("FMUL", 0xe3400000001c0002, [.Write(1), .Read(10), .Read(23)]),
+        .FMulBank => row("FMUL", 0x63400000001c0002, [.Write(1), .Read(10), launch(0x148)]),
+        .FMulFlush => row("FMUL.FTZ", 0xe3408000001c0002, [.Write(1), .Read(10), .Read(23)]),
+        .FFmaFlush => row("FFMA.FTZ", 0xcd000000001c0002, [.Write(1), .Read(10), .Read(23), .Read(42)]),
+        .FFma => row("FFMA", 0xcc000000001c0002, [.Write(1), .Read(10), .Read(23), .Read(42)]),
+        .F32FromF16 => row("F2F.F32.F16", 0xe5400000001c1802, [.Write(1), .Read(23)]),
+        .F32FromS16 => row("I2F.F32.S16", 0xe5c00000001c9802, [.Write(1), .Read(23)]),
+        .F32FromU16 => row("I2F.F32.U16", 0xe5c00000001c1802, [.Write(1), .Read(23)]),
+        .F32FromS32 => row("I2F.F32.S32", 0xe5c00000001ca802, [.Write(1), .Read(23)]),
+        .F32FromS8 => row("I2F.F32.S8", 0xe5c00000001c8802, [.Write(1), .Read(23)]),
+        .MinImm => row("IMNMX.U32", 0xc1001c00001c0001, [.Write(1), .Read(10), .Literal { at: 23, seen: 0xc }, .Always]),
+        .Load32 => row("LD.E", 0xc4800000001c0000, [.Write(1), .Wide(0x7c)]),
+        .Load128 => row("LD.E.128", 0xc6800000001c0000, [.Write(4), .Wide(0x1fff0)]),
+        .LoadS8 => row("LD.E.S8", 0xc1800000001c0000, [.Write(1), .Wide(0)]),
+        .LoadU8 => row("LD.E.U8", 0xc0800000001c0000, [.Write(1), .Wide(0)]),
+        .LoadU16 => row("LD.E.U16", 0xc2800000001c0000, [.Write(1), .Wide(0x3e)]),
+        .Tex32 => row("LDG.E.P", 0x600210867f9c0001, [.Write(1), .Pair]),
+        .Tex32Then => row("LDG.E.T", 0x600210857f9c0001, [.Write(1), .Pair]),
+        .Tex64 => row("LDG.E.64.P", 0x6002908e7f9c0001, [.Write(2), .Pair]),
+        .Tex64Then => row("LDG.E.64.T", 0x6002908d7f9c0001, [.Write(2), .Pair]),
+        .Tex128 => row("LDG.E.128.P", 0x600310be7f9c0001, [.Write(4), .Pair]),
+        .Tex128Then => row("LDG.E.128.T", 0x600310bd7f9c0001, [.Write(4), .Pair]),
+        .TexS8 => row("LDG.E.S8.P", 0x600090867f9c0001, [.Write(1), .Pair]),
+        .WaitTex => row("TEXDEPBAR", 0x77000000001c003e, [.Literal { at: 23, seen: 63 }]),
+        .Store32 => row("ST.E", 0xe4800000001c0000, [.Wide(0x80), .Data(1)]),
+        .Store128 => row("ST.E.128", 0xe6800000001c0000, [.Wide(0x90), .Data(4)]),
+        .SharedLoad32 => row("LDS", 0x7a600000001c0002, [.Write(1), .Near(0x2f8c)]),
+        .SharedLoad64 => row("LDS.64", 0x7a680000001c0002, [.Write(2), .Near(0x3ff0)]),
+        .SharedStore32 => row("STS", 0x7ae00000001c0002, [.Near(0x37f4), .Data(1)]),
+        .SharedStore64 => row("STS.64", 0x7ae80000001c0002, [.Near(0x3fc8), .Data(2)]),
+        .Barrier => row("BAR.SYNC", 0x8540dc00001c0002, [.Shown(0)]),
+        .ShuffleIndex => row("SHFL.IDX", 0x78b803e1001c0002, [.Always, .Write(1), .Read(10), .Read(23), .Shown(31)]),
+        .ShuffleDown => row("SHFL.DOWN", 0x78b803e5801c0002, [.Always, .Write(1), .Read(10), .Literal { at: 23, seen: 31 }, .Shown(31)]),
+        .ShuffleXor => row("SHFL.BFLY", 0x78b803e7801c0002, [.Always, .Write(1), .Read(10), .Literal { at: 23, seen: 1 }, .Shown(31)]),
+        .Branch => row("BRA", 0x12000000001c003c, [.Target]),
+        .Exit => row("EXIT", 0x18000000001c003c, []),
+        .SetJoin => row("SSY", 0x1480000000000000, [.Target]),
+        .JoinHere => row("NOP.S", 0x85800000005c3c02, []),
+        .Nop => row("NOP", 0x85800000001c3c02, []),
+    }
+}
+
+/// Comparisons with at least one word in a listing: (relation, signed, or instead of and).
+priv fn test_seen(rel: Relation, signed: bool, with: Source, either: bool) -> bool {
+    match (with, either) {
+        (.Literal, false) => rel == .Ge || rel == .Gt || rel == .Ne || !signed,
+        (.Literal, true) => if signed { rel == .Ne } else { rel == .Gt || rel == .Le },
+        (.Reg, false) => rel == .Eq || rel == .Ge || rel == .Gt || rel == .Ne || (rel == .Lt && !signed),
+        (.Reg, true) => if signed { rel == .Ne } else { rel == .Lt },
+        (.Bank, false) => rel == .Ge || (rel == .Gt && signed),
+        (.Bank, true) => false,
+    }
+}
+
+const PLAIN_OPS: [Op; 78] = [
+    .MovBank, .MovReg, .MovImm, .ReadSpecial, .Add, .AddBank, .AddCarry, .AddBankCarry, .AddHigh, .AddBankHigh, .AddImm, .AddImmCarry,
+    .BankMinus, .ScaleAddBankCarry, .ScaleAddImm, .ScaleAddImmCarry, .MulBankAdd, .MulImmAdd, .MulImmAddCarry, .MulHighImm, .MulHighBank,
+    .UMulImmAddCarry, .UMulBankCarry, .UMulHighBank2, .UMulHighImm, .UMulHighBank, .ShiftLeft, .ShiftRight, .UShiftRight, .ShiftLeftHigh,
+    .ShiftLeftPair, .ShiftRightPair, .AndImm, .XorImm, .And, .Extract, .Insert, .PickBytes, .SelectBank, .LessMask, .SetFlag, .FAdd,
+    .FAddFlush, .FMul, .FMulBank, .FMulFlush, .FFmaFlush, .F32FromF16, .F32FromS16, .F32FromU16, .F32FromS32, .Load32, .Load128, .LoadS8,
+    .LoadU8, .Tex32, .Tex32Then, .Tex64, .Tex64Then, .Tex128, .Tex128Then, .TexS8, .WaitTex, .Store32, .Store128, .SharedLoad32,
+    .SharedLoad64, .SharedStore32, .SharedStore64, .Barrier, .ShuffleIndex, .ShuffleDown, .ShuffleXor, .Branch, .FFma, .F32FromS8, .MinImm, .LoadU16,
+]
+const LAST_OPS: [Op; 4] = [.Exit, .SetJoin, .JoinHere, .Nop]
+const RELATIONS: [Relation; 6] = [.Lt, .Eq, .Le, .Gt, .Ne, .Ge]
+const SOURCES: [Source; 3] = [.Reg, .Literal, .Bank]
+
+/// One row of the table, with what decoding needs.
+pub struct Row {
+    pub op: Op
+    form: Form
+    /// Bits that are neither operand nor guard.
+    care: u64
+}
+
+/// Every form, built once and then passed around.
+pub fn table() -> Vec<Row> {
+    let ops: Vec<Op> = []
+    for op in PLAIN_OPS { ops.push(op) }
+    for op in LAST_OPS { ops.push(op) }
+    for rel in RELATIONS { for with in SOURCES { for signed in [true, false] { for either in [false, true] {
+        if test_seen(rel, signed, with, either) { ops.push(.Test { rel, signed, with, either }) }
+    } } } }
+    let out: Vec<Row> = []
+    for op in ops {
+        let f = form(op)
+        let free: u64 = guard_bits(op)
+        for p in f.parts { free = free | part_bits(p) }
+        out.push(Row { op, form: f, care: free ^ std.u64.MAX })
+    }
+    out
+}
+
+/// SSY has no guard. Its bits there are zero in every listing.
+priv fn guard_bits(op: Op) -> u64 { if op == .SetJoin { 0 } else { 0x3c0000 } }
+
+/// Where an operand can have bits.
+priv fn part_bits(p: Part) -> u64 {
+    match p {
+        .Write(_) | .WriteCarry | .Data(_) => 0xff << 2,
+        .Read(at) => 0xff << at,
+        .Wide(_) | .Near(_) => (0xff << 10) | (0xffffff << 23),
+        .Pair => 0xff << 10,
+        .Bank { .. } => (0x3fff << 23) | (0x1f << 37),
+        .Literal { at, seen } => width_mask(seen) << at,
+        .Signed(_) => (0x7ffff << 23) | (1 << 59),
+        .Special => 0xff << 23,
+        .WriteFlag => 7 << 5,
+        .ReadFlag(at) | .Truth(at) => 15 << at,
+        .Target => 0xffffff << 23,
+        .Always | .Shown(_) => 0,
+    }
+}
+
+/// All bits up to the highest one of `x`.
+priv fn width_mask(x: u64) -> u64 {
+    let m: u64 = 0
+    while m < x { m = m * 2 + 1 }
+    m
+}
+
+priv fn special_name(x: u64) -> str {
+    match x { 0 => "SR_LANEID", 0x21 => "SR_TID.X", 0x25 => "SR_CTAID.X", 0x26 => "SR_CTAID.Y", _ => "" }
+}
+
+/// The bits of one operand, or None if the form cannot hold it.
+priv fn put(p: Part, a: Arg) -> Option<u64> {
+    match (p, a) {
+        (.Write(n), .Reg(r)) | (.Data(n), .Reg(r)) => {
+            if r > ZERO_REG || (r == ZERO_REG && n != 1) || (r < ZERO_REG && (r % n != 0 || r + n > ZERO_REG)) { return .None }
+            .Some(r << 2)
+        }
+        (.WriteCarry, .Reg(r)) if r <= ZERO_REG => .Some(r << 2),
+        (.Read(at), .Reg(r)) if r <= ZERO_REG => .Some(r << at),
+        (.Wide(seen), .At { reg, plus }) if reg % 2 == 0 && reg < ZERO_REG - 1 && plus | seen == seen => .Some((reg << 10) | (plus << 23)),
+        (.Pair, .At { reg, plus }) if reg % 2 == 0 && reg < ZERO_REG - 1 && plus == 0 => .Some(reg << 10),
+        (.Near(seen), .At { reg, plus }) if reg <= ZERO_REG && plus | seen == seen => .Some((reg << 10) | (plus << 23)),
+        (.Bank { launch: seen, image }, .Bank { bank, offset }) => {
+            let bits = if bank == 0 { seen } else if bank == 2 { image? } else { return .None }
+            if offset | bits == bits { .Some(((offset / 4) << 23) | (bank << 37)) } else { .None }
+        }
+        (.Literal { at, seen }, .Imm(x)) if x | seen == seen => .Some(x << at),
+        (.Literal { .. }, .Half { .. }) => .Some(0),
+        (.Signed(seen), .Imm(x)) if x | seen == seen && (x < 0x80000 || x >= 0xfff80000) && x <= 0xffffffff => .Some(((x & 0x7ffff) << 23) | ((x >> 31) << 59)),
+        (.Special, .Imm(x)) if x < 256 && special_name(x) != "" => .Some(x << 23),
+        (.WriteFlag, .Flag(f)) if f.index < TRUE_FLAG && !f.not => .Some(f.index << 5),
+        (.ReadFlag(at), .Flag(f)) if f.index <= TRUE_FLAG => .Some((f.index | if f.not { 8u64 } else { 0u64 }) << at),
+        (.Truth(at), .Flag(f)) if f.index == TRUE_FLAG => .Some((7 | if f.not { 8u64 } else { 0u64 }) << at),
+        // A displacement, already relative to the next word.
+        (.Target, .To(x)) if x % 8 == 0 && (x < 0x800000 || x >= 0xffffffffff800000) => .Some((x & 0xffffff) << 23),
+        _ => .None,
+    }
+}
+
+priv fn take(p: Part, w: u64) -> Option<Arg> {
+    match p {
+        .Write(_) | .WriteCarry | .Data(_) => .Some(.Reg((w >> 2) & 255)),
+        .Read(at) => .Some(.Reg((w >> at) & 255)),
+        .Wide(_) | .Near(_) => .Some(.At { reg: (w >> 10) & 255, plus: (w >> 23) & 0xffffff }),
+        .Pair => .Some(.At { reg: (w >> 10) & 255, plus: 0 }),
+        .Bank { .. } => .Some(.Bank { bank: (w >> 37) & 31, offset: 4 * ((w >> 23) & 0x3fff) }),
+        .Literal { at, seen } => .Some(.Imm((w >> at) & width_mask(seen))),
+        .Signed(_) => .Some(.Imm(((w >> 23) & 0x7ffff) | (((w >> 59) & 1) * 0xfff80000))),
+        .Special => .Some(.Imm((w >> 23) & 255)),
+        .WriteFlag => .Some(.Flag(Flag { index: (w >> 5) & 7 })),
+        .ReadFlag(at) | .Truth(at) => .Some(.Flag(Flag { index: (w >> at) & 7, not: (w >> (at + 3)) & 1 == 1 })),
+        .Target => {
+            let x = (w >> 23) & 0xffffff
+            .Some(.To(if x >= 0x800000 { x | 0xffffffffff000000 } else { x }))
+        }
+        .Always | .Shown(_) => .None,
+    }
+}
+
+/// The word of one instruction. A branch target is the displacement here.
+pub fn encode(i: Inst) -> Option<u64> {
+    if i.op is .Test { rel, signed, with, either } && !test_seen(rel, signed, with, either) { return .None }
+    let f = form(i.op)
+    if i.when.index > TRUE_FLAG { return .None }
+    let w = f.bits
+    if guard_bits(i.op) == 0 {
+        if i.when != ALWAYS { return .None }
+    } else {
+        w = (w & (0x3c0000 ^ std.u64.MAX)) | ((i.when.index | if i.when.not { 8u64 } else { 0u64 }) << 18)
+    }
+    let next: u64 = 0
+    for p in f.parts {
+        if p is .Always | .Shown(_) { continue }
+        if next == i.args.len() || (i.args[next] is .Half { .. } && i.op != .MovImm) { return .None }
+        w = w | put(p, i.args[next])?
+        next += 1
+    }
+    if next == i.args.len() { .Some(w) } else { .None }
+}
+
+pub const ALWAYS: Flag = Flag { index: 7 }
+
+/// The one instruction with exactly this word.
+pub fn decode(rows: Vec<Row>, w: u64) -> Inst fails { Refused } {
+    for r in rows {
+        if (w ^ r.form.bits) & r.care != 0 { continue }
+        let args: Vec<Arg> = []
+        for p in r.form.parts { if take(p, w) is .Some(a) { args.push(a) } }
+        let when = if guard_bits(r.op) == 0 { ALWAYS } else { Flag { index: (w >> 18) & 7, not: (w >> 21) & 1 == 1 } }
+        let i = Inst { op: r.op, when, args }
+        if encode(i) == .Some(w) { return i }
+    }
+    fail Refused { why: .UnknownWord(w) }
+}

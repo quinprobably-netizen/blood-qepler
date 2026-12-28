@@ -1,0 +1,94 @@
+namespace flow
+
+// Gaps that reviews found in the tests or the package: warps that may never come back, loads of two bytes, lookups for
+// some lanes, and a pick with the same value on both sides.
+
+/// P0 is true in every warp but the first one.
+const BY_WARP: str = "S2R R6, SR_TID.X; SHR.U32 R7, R6, 0x5; ISETP.NE.AND P0, PT, R7, 0x0, PT"
+
+test "a barrier waits for no warp that may go round for ever" {
+    // Every way out of the loop leads to the barrier, but nobody changes P0, so there is none.
+    assert verdict(["$BY_WARP; @P0 BRA 0x2", "BRA 0x3", "MOV RZ, RZ; @P0 BRA 0x2", "BAR.SYNC 0x0; EXIT"])? == .Some(.BlockApart(7))
+    // As many turns as the number of the warp. They end, but nothing here counts them.
+    assert verdict(["$BY_WARP; MOV R4, RZ", "IADD32I R4, R4, 0x1; ISETP.LT.U32.AND P0, PT, R4, R7, PT; @P0 BRA 0x1", "BAR.SYNC 0x0; EXIT"])? == .Some(.BlockApart(7))
+    // Without a loop on the way both come. A loop that all of them take together is no matter either, nor one behind the barrier.
+    assert verdict(["$BY_WARP; @P0 BRA 0x2", "MOV RZ, RZ", "BAR.SYNC 0x0; EXIT"])? == .None
+    assert verdict(["MOV R4, RZ", "IADD32I R4, R4, 0x1; ISETP.NE.AND P0, PT, R4, 0x20, PT; @P0 BRA 0x1", "BAR.SYNC 0x0; EXIT"])? == .None
+    assert verdict(["$BY_WARP; @P0 BRA 0x2", "MOV RZ, RZ", "BAR.SYNC 0x0; MOV R4, RZ", "IADD32I R4, R4, 0x1; ISETP.NE.AND P0, PT, R4, 0x20, PT; @P0 BRA 0x3", "EXIT"])? == .None
+    // A shuffle only needs its own warp.
+    assert verdict(["$BY_WARP; @P0 BRA 0x2", "BRA 0x3", "MOV RZ, RZ; @P0 BRA 0x2", "SHFL.DOWN PT, R5, R6, 0x1, 0x1f; EXIT"])? == .None
+}
+
+/// Stores a zero, then loads two bytes from elsewhere and stores them. `quiet` says that nobody writes there.
+priv fn half_behind_a_store(quiet: bool) -> Typed {
+    let t = Typed.new()
+    let b = t.block("all", [])
+    let from = t.step(b, .LongSetting(0x140))
+    let to = t.step(b, .LongSetting(0x148))
+    let _ = t.step(b, .Store { at: to, values: [t.step(b, .Number(0))] })
+    let half = t.step(b, .LoadHalf { at: from })
+    let _ = t.step(b, .Store { at: to, values: [half] })
+    if quiet { t.never_written(.Setting(0x140)) }
+    t
+}
+
+test "a load of two bytes passes a store only if nobody writes there" {
+    let early = read_code(["MOV R2, c[0x0][0x140]; MOV R3, c[0x0][0x144]; MOV R6, c[0x0][0x148]; MOV R7, c[0x0][0x14c]; LD.E.U16 R4, [R2]; ST.E [R6], RZ; ST.E [R6], R4; EXIT"])?
+    let places: Vec<Place> = [Place { at: .Some(0), homes: [] }]
+    assert (try prove(early, half_behind_a_store(false), places)) is .Err(Refused { why: .OtherEffect { block: 0, step: 1 } })
+    let proof = try prove(early, half_behind_a_store(true), places)
+    assert proof.is_ok()
+    let p = proof?
+    assert p.assumes == [.NeverWritten(.Setting(0x140)), .StoresStayOut(.Setting(0x148))] && p.steady == [4]
+}
+
+test "a value that only some lanes loaded is no address for two bytes" {
+    let t = Typed.new()
+    let b = t.block("all", [])
+    let base = t.step(b, .LongSetting(0x140))
+    let first = test_with(mut t, b, .Eq, false, t.step(b, .LaneX), 0)
+    let some = t.step(b, .Load { at: base, words: 1, as: .Word, when: .Some(first) })
+    let far = t.step(b, .Widen { of: some, signed: false })
+    let at = t.step(b, .AddLong { a: base, b: far, factor: 1 })
+    let _ = t.step(b, .LoadHalf { at })
+    assert (try check_typed(t)) is .Err(Refused { why: .Typed(_) })
+}
+
+/// Lanes 0 to 15 look a value up in another lane, and a branch goes around that for the others.
+priv fn lookup_for_some(all: bool) -> Typed {
+    let t = Typed.new()
+    let head = t.block("head", [])
+    let some = t.block("some", [])
+    let meet = t.block("meet", [])
+    let lane = t.step(head, .LaneX)
+    let x = t.step(head, .Fp { f: .FromS32, of: [lane] })
+    let to = t.step(head, .LongSetting(0x148))
+    if all { let _ = t.step(head, .Lookup { of: x, index: lane }) }
+    let on = test_with(mut t, head, .Lt, false, lane, 16)
+    t.finish(head, .Branch { on, yes: .Next { block: some, args: [] }, no: .Next { block: meet, args: [] } })
+    let y = if all { x } else { t.step(some, .Lookup { of: x, index: lane }) }
+    let _ = t.step(some, .Store { at: to, values: [y] })
+    t.finish(some, .Go(.Next { block: meet, args: [] }))
+    t
+}
+
+test "a lookup for some lanes is not folded into a block for all" {
+    let head = "S2R R0, SR_TID.X; I2F.F32.S32 R1, R0; MOV R2, c[0x0][0x148]; MOV R3, c[0x0][0x14c]; ISETP.LT.U32.AND P0, PT, R0, 0x10, PT"
+    let places = all_in_one(3)
+    assert why_not(read_code(["$head; @P0 ST.E [R2], R1; EXIT"])?, lookup_for_some(true), places) == .None
+    assert why_not(read_code(["$head; SHFL.IDX PT, R4, R1, R0, 0x1f; @P0 ST.E [R2], R4; EXIT"])?, lookup_for_some(false), places) == .Some(.OtherShape(1))
+}
+
+test "a pick with the same value on both sides is that value" {
+    // Each side alone gets simpler under its condition, and then the two look different.
+    let p = Pool.new()
+    let lane = special(mut p, 0x21)
+    let ten = number(mut p, 10)
+    let on = compare(mut p, .Lt, false, lane, ten)
+    let (a, b, c) = (bank(mut p, 0, 0x150), bank(mut p, 0, 0x154), bank(mut p, 0, 0x158))
+    let inner = pick(mut p, on, a, b)
+    let sum = add(mut p, inner, c)
+    assert pick(mut p, on, sum, sum) == sum && pick(mut p, on, inner, inner) == inner
+}
+
+test "a program with such a pick gets its code" { assert (try emit(sample(1005603007, 3))).is_ok() }

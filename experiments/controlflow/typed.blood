@@ -1,0 +1,500 @@
+namespace flow
+
+// Programs with branches, as typed values. A program is a list of regions. A region names the values
+// it starts with, and every edge into it hands them over, so a loop needs no variable that changes.
+// One lane runs it. Lanes may take different edges. The lanes of a warp that part at a branch are
+// together again at the first region that all ways from there go through.
+
+@derive(Copy, Eq)
+pub enum Type { Word, Float, Long, Flag }
+
+/// Global memory by where the program has the address from: a launch value by its offset in bank 0, data
+/// that the program brings, by number, or a parameter of the first region.
+@derive(Copy, Eq, std.Show)
+pub enum Area {
+    Setting(u64)
+    Data(u64)
+    Param(u64)
+    /// A sum of two addresses, or a number, on at least one way.
+    Unclear
+}
+
+/// What a step computes from values, which are given by number.
+@derive(Eq)
+pub enum Act {
+    Number(u64)
+    FloatBits(u64)
+    Known(bool)
+    /// threadIdx.x, blockIdx.x and blockIdx.y.
+    LaneX
+    BlockX
+    BlockY
+    /// A word or a 64-bit value of the launch, by its byte offset in constant bank 0.
+    Setting(u64)
+    LongSetting(u64)
+    /// Where the image put this data of the program, by its number.
+    AddressOf(u64)
+    /// a + b, a - b and a × factor + b, modulo 2^32.
+    Add(u64, u64)
+    Minus(u64, u64)
+    Scaled { of: u64, factor: u64, plus: u64 }
+    Product(u64, u64)
+    /// `size` bits from bit `at` on, the rest zero.
+    Field { of: u64, at: u64, size: u64 }
+    /// The lowest `size` bits of `from`, put over those of `over` from bit `at` on.
+    Insert { from: u64, at: u64, size: u64, over: u64 }
+    /// Shift right and fill with zeros. The distance must be below 32.
+    ShiftBy(u64, u64)
+    Widen { of: u64, signed: bool }
+    /// a + b × factor, modulo 2^64.
+    AddLong { a: u64, b: u64, factor: u64 }
+    Test { rel: Relation, signed: bool, a: u64, b: u64 }
+    Not(u64)
+    Both(u64, u64)
+    Either(u64, u64)
+    Pick { on: u64, a: u64, b: u64 }
+    Fp { f: Fp, of: Vec<u64> }
+    /// Words of global memory side by side, at a multiple of their size, as they are after the stores and
+    /// barriers before this step. Loads with none of these in between have no order. With `when`, a lane
+    /// whose flag is false loads nothing, and what it gets, and what is computed from that, may only be used
+    /// through a Pick on the same flag.
+    Load { at: u64, words: u64, as: Type, when: Option<u64> }
+    /// One byte of global memory, taken as signed.
+    LoadByte { at: u64 }
+    /// Two bytes of global memory at an even address. The rest of the word is zero.
+    LoadHalf { at: u64 }
+    Store { at: u64, values: Vec<u64> }
+    SharedLoad { at: u64, plus: u64, words: u64, as: Type }
+    SharedStore { at: u64, plus: u64, values: Vec<u64> }
+    /// With `when`, there is only a barrier if the flag is true, and all lanes have to agree on it.
+    Barrier { when: Option<u64> }
+    /// What lane `index` mod 32 of the warp holds, and what the lane `by` places above holds. All lanes
+    /// of the warp have to get here together.
+    Lookup { of: u64, index: u64 }
+    Above { of: u64, by: u64 }
+}
+
+pub struct Step { pub act: Act, priv first: u64, priv count: u64 }
+
+/// Where an edge leads, and what it hands over.
+@derive(Eq)
+pub enum To { Stop, Next { block: u64, args: Vec<u64> } }
+
+@derive(Eq)
+pub enum End {
+    Go(To)
+    Branch { on: u64, yes: To, no: To }
+    /// The typed program ends here and the machine code goes on. Only for a part of a program.
+    Outside
+}
+
+pub struct Region { pub name: str, pub params: Vec<u64>, pub steps: Vec<Step>, pub end: End }
+
+/// Other packages can change what is `pub` here, so `check_typed` takes nothing for granted that `block` and `step`
+/// have put there. A field without a word in front would be open to them as well.
+pub struct Typed {
+    pub types: Vec<Type>
+    /// The region that defines each value.
+    priv home: Vec<u64>
+    pub regions: Vec<Region>
+    /// What the program brings to global memory. Nothing writes to it.
+    pub data: Vec<Data>
+    /// Where nobody writes while the program runs. See `never_written`.
+    priv unwritten: Vec<Area>
+}
+
+pub fn Typed.new() -> Typed { Typed { types: [], home: [], regions: [], data: [], unwritten: [] } }
+
+/// Says that while the kernel runs, no store of it, by way of any pointer, and nobody else writes to any place
+/// that it loads from by way of this address. Only such loads may move across stores and barriers or go
+/// through the texture cache. `check_typed` refuses this where it can see that it is wrong: if the program
+/// stores by way of the same address, or of one that may be a number or a sum of two addresses. A word of
+/// a pointer can't become an offset at all. What it can't see is where an offset from a parameter or from memory
+/// leads, and whether two launch values lead to the same place. So `prove` names every area it relied on.
+pub fn Typed.never_written(mut t: Typed, a: Area) { if !t.unwritten.contains(a) { t.unwritten.push(a) } }
+
+/// A new region that ends nowhere yet. Its number is what edges name.
+pub fn Typed.block(mut t: Typed, name: str, params: Vec<Type>) -> u64 {
+    let at = t.regions.len()
+    let values: Vec<u64> = []
+    for x in params {
+        values.push(t.types.len())
+        t.types.push(x)
+        t.home.push(at)
+    }
+    t.regions.push(Region { name: name.clone(), params: values, steps: [], end: .Go(.Stop) })
+    at
+}
+
+pub fn Typed.param(t: Typed, block: u64, k: u64) -> u64 { t.regions[block].params[k] }
+
+/// Append a step and return the number of its first value. A step without values returns a number that
+/// `check_typed` refuses everywhere.
+pub fn Typed.step(mut t: Typed, block: u64, act: Act) -> u64 {
+    let gives = results(t, act)
+    let first = if gives.is_empty() { NOBODY } else { t.types.len() }
+    for x in gives {
+        t.types.push(x)
+        t.home.push(block)
+    }
+    t.regions[block].steps.push(Step { act: act.clone(), first, count: gives.len() })
+    first
+}
+
+pub fn Typed.finish(mut t: Typed, block: u64, end: End) { t.regions[block].end = end.clone() }
+
+/// The types of the values an act gives. Whether its operands fit is for `check_typed` to say.
+priv fn results(t: Typed, act: Act) -> Vec<Type> {
+    match act {
+        .Number(_) | .LaneX | .BlockX | .BlockY | .Setting(_) | .Add(_, _) | .Minus(_, _) | .Scaled { .. } | .Product(_, _) | .Field { .. } | .LoadByte { .. } | .LoadHalf { .. }
+        | .Insert { .. } | .ShiftBy(_, _) => [.Word],
+        .FloatBits(_) | .Fp { .. } => [.Float],
+        .Known(_) | .Test { .. } | .Not(_) | .Both(_, _) | .Either(_, _) => [.Flag],
+        .LongSetting(_) | .AddressOf(_) | .Widen { .. } | .AddLong { .. } => [.Long],
+        .Pick { a, .. } => [t.types.get(a) ?? .Word],
+        .Lookup { of, .. } | .Above { of, .. } => [t.types.get(of) ?? .Word],
+        .Load { words, as, .. } | .SharedLoad { words, as, .. } => Vec.filled(words, as),
+        .Store { .. } | .SharedStore { .. } | .Barrier { .. } => [],
+    }
+}
+
+/// What each operand has to be.
+priv fn operands(t: Typed, act: Act) -> Vec<(u64, Type)> {
+    match act {
+        .Number(_) | .FloatBits(_) | .Known(_) | .LaneX | .BlockX | .BlockY | .Setting(_) | .LongSetting(_) | .AddressOf(_) => [],
+        .Barrier { when } => if when is .Some(on) { [(on, .Flag)] } else { [] },
+        .Add(a, b) | .Minus(a, b) | .Product(a, b) | .ShiftBy(a, b) => [(a, .Word), (b, .Word)],
+        .Scaled { of, plus, .. } => [(of, .Word), (plus, .Word)],
+        .Field { of, .. } | .Widen { of, .. } => [(of, .Word)],
+        .Insert { from, over, .. } => [(from, .Word), (over, .Word)],
+        .AddLong { a, b, .. } => [(a, .Long), (b, .Long)],
+        .Test { a, b, .. } => [(a, .Word), (b, .Word)],
+        .Not(a) => [(a, .Flag)],
+        .Both(a, b) | .Either(a, b) => [(a, .Flag), (b, .Flag)],
+        .Pick { on, a, b } => [(on, .Flag), (a, t.types.get(a) ?? .Word), (b, t.types.get(a) ?? .Word)],
+        .Fp { f, of } => [(x, if takes_word(f) { .Word } else { .Float }) for x in of],
+        .LoadByte { at } | .LoadHalf { at } => [(at, .Long)],
+        .Load { at, when, .. } => if when is .Some(on) { [(at, .Long), (on, .Flag)] } else { [(at, .Long)] },
+        .Store { at, values } => {
+            let out: Vec<(u64, Type)> = [(at, .Long)]
+            for v in values { out.push((v, if (t.types.get(v) ?? .Word) == .Word { .Word } else { .Float })) }
+            out
+        }
+        .SharedLoad { at, .. } => [(at, .Word)],
+        .SharedStore { at, values, .. } => {
+            let out: Vec<(u64, Type)> = [(at, .Word)]
+            for v in values { out.push((v, if (t.types.get(v) ?? .Word) == .Word { .Word } else { .Float })) }
+            out
+        }
+        .Lookup { of, index } => [(of, .Float), (index, .Word)],
+        .Above { of, .. } => [(of, .Float)],
+    }
+}
+
+priv fn takes_word(f: Fp) -> bool { f == .FromF16 || f == .FromS16 || f == .FromU16 || f == .FromS32 || f == .FromS8 }
+
+priv fn numbers_fit(t: Typed, act: Act) -> bool {
+    match act {
+        .AddressOf(x) => x < t.data.len(),
+        .Number(x) | .FloatBits(x) => x <= LOW,
+        .Setting(x) => x % 4 == 0 && x < 0x8000,
+        .LongSetting(x) => x % 8 == 0 && x < 0x8000,
+        .Scaled { factor, .. } => factor <= LOW,
+        .Field { at, size, .. } | .Insert { at, size, .. } => size >= 1 && size <= 32 && at <= 32 - size,
+        .Fp { f, of } => of.len() == (if f == .FmaFlush || f == .Fma { 3 } else if takes_word(f) { 1 } else { 2 }),
+        .Load { words, as, .. } => (words == 1 || words == 2 || words == 4) && (as == .Word || as == .Float),
+        .SharedLoad { words, as, plus, .. } => (words == 1 || words == 2) && (as == .Word || as == .Float) && plus % (4 * words) == 0 && plus <= LOW,
+        .Store { values, .. } => values.len() == 1 || values.len() == 4,
+        .SharedStore { values, plus, .. } => (values.len() == 1 || values.len() == 2) && plus % (4 * values.len()) == 0 && plus <= LOW,
+        .Above { by, .. } => by >= 1 && by < 32,
+        _ => true,
+    }
+}
+
+priv fn edges(end: End) -> Vec<To> {
+    match end { .Go(to) => [to.clone()], .Branch { yes, no, .. } => [yes.clone(), no.clone()], .Outside => [] }
+}
+
+/// For every region, the regions that every way from the first one goes through.
+pub fn dominators(t: Typed) -> Vec<Vec<bool>> {
+    let n = t.regions.len()
+    let out: Vec<Vec<bool>> = [Vec.filled(n, true) for _ in 0..n]
+    out[0] = [b == 0 for b in 0..n]
+    let again = true
+    while again {
+        again = false
+        for b in 0..n { for to in edges(t.regions[b].end) {
+            let .Next { block, .. } = to else { continue }
+            if block == 0 { continue }
+            for d in 0..n { if out[block][d] && d != block && !out[b][d] {
+                out[block][d] = false
+                again = true
+            } }
+        } }
+    }
+    out
+}
+
+/// For every region, whether some way from the first one leads to it.
+priv fn entered(t: Typed) -> Vec<bool> {
+    let out: Vec<bool> = [b == 0 for b in 0..t.regions.len()]
+    let again = true
+    while again {
+        again = false
+        for b in 0..t.regions.len() { if out[b] { for to in edges(t.regions[b].end) { if to is .Next { block, .. } && !out[block] {
+            out[block] = true
+            again = true
+        } } } }
+    }
+    out
+}
+
+/// What is known about where a value of 64 bits comes from: addresses, and whether on some way it is only a number.
+priv struct Origin { from: Vec<Area>, loose: bool }
+
+priv fn Origin.take(mut o: Origin, from: Vec<Area>, loose: bool) -> bool {
+    let news = loose && !o.loose
+    if loose { o.loose = true }
+    for x in from { if !o.from.contains(x) {
+        o.from.push(x)
+        news = true
+    } }
+    news
+}
+
+/// Where the address in every value comes from, over all ways that hand it on. A value that is no address on any
+/// way has nothing here. One that is an address on some ways and a number on others is `Unclear` as well.
+pub fn areas(t: Typed) -> Vec<Vec<Area>> {
+    let out: Vec<Origin> = [Origin { from: [], loose: false } for _ in t.types]
+    if !t.regions.is_empty() { for v in t.regions[0].params { if t.types[v] == .Long { out[v].from.push(.Param(v)) } } }
+    let again = true
+    while again {
+        again = false
+        for r in t.regions {
+            for s in r.steps {
+                let more = match s.act {
+                    .LongSetting(x) => out[s.first].take([.Setting(x)], false),
+                    .AddressOf(k) => out[s.first].take([.Data(k)], false),
+                    .Widen { .. } => out[s.first].take([], true),
+                    .AddLong { a, b, factor } => {
+                        // Each of the two can be an address on one way and a number on another.
+                        let x = out[a].clone()
+                        let y = out[b].clone()
+                        let sum: Vec<Area> = if y.loose { x.from.clone() } else { [] }
+                        if x.loose && factor == 1 { for z in y.from { sum.push(z) } }
+                        if !y.from.is_empty() && (!x.from.is_empty() || (x.loose && factor != 1)) { sum.push(.Unclear) }
+                        out[s.first].take(sum, x.loose && y.loose)
+                    }
+                    _ => continue,
+                }
+                if more { again = true }
+            }
+            for to in edges(r.end) { if to is .Next { block, args } { for k in 0..args.len() {
+                let p = t.regions[block].params[k]
+                if t.types[p] != .Long { continue }
+                let x = out[args[k]].clone()
+                if out[p].take(x.from, x.loose) { again = true }
+            } } }
+        }
+    }
+    let known: Vec<Vec<Area>> = []
+    for o in out {
+        let from = o.from.clone()
+        if o.loose && !from.is_empty() && !from.contains(.Unclear) { from.push(.Unclear) }
+        known.push(from)
+    }
+    known
+}
+
+/// Whether nobody writes where an address from these areas leads.
+priv fn stays(t: Typed, from: Vec<Area>) -> bool {
+    for a in from { if !(a is .Data(_)) && !t.unwritten.contains(a) { return false } }
+    !from.is_empty()
+}
+
+/// No word of the launch may be half of an address that the program has as a whole, or speaks of. From such a word
+/// it could make the way from one pointer to another, and the sum would still look like the first one. There
+/// is no other way from an address to a word: no act takes one apart, and none stores one.
+priv fn check_pointers(t: Typed) fails { Refused } {
+    let whole: Vec<u64> = []
+    for a in t.unwritten { if a is .Setting(x) { whole.push(x) } }
+    for r in t.regions { for s in r.steps { if s.act is .LongSetting(x) { whole.push(x) } } }
+    let at: u64 = 0
+    for r in t.regions {
+        for s in r.steps {
+            if s.act is .Setting(x) && whole.contains(x - x % 8) { fail Refused { why: .Typed(at) } }
+            at += 1
+        }
+        at += 1
+    }
+}
+
+/// Nobody may write to an area that the program says stays as it is, and the program does not either.
+priv fn check_unwritten(t: Typed) fails { Refused } {
+    for a in t.unwritten {
+        let known = match a {
+            .Setting(x) => x % 8 == 0 && x < 0x8000,
+            .Data(k) => k < t.data.len(),
+            .Param(v) => t.regions[0].params.contains(v) && t.types[v] == .Long,
+            .Unclear => false,
+        }
+        if !known { fail Refused { why: .Typed(0) } }
+    }
+    if t.unwritten.is_empty() && t.data.is_empty() { return }
+    let from = areas(t)
+    let at: u64 = 0
+    for r in t.regions {
+        for s in r.steps {
+            if s.act is .Store { at: to, .. } {
+                if from[to].is_empty() { fail Refused { why: .Typed(at) } }
+                for a in from[to] { if a is .Unclear | .Data(_) || t.unwritten.contains(a) { fail Refused { why: .Typed(at) } } }
+            }
+            at += 1
+        }
+        at += 1
+    }
+}
+
+/// Every value has one place that gives it, in the region that counts as its home, and the type that this place gives.
+priv fn check_values(t: Typed) fails { Refused } {
+    if t.home.len() != t.types.len() { fail Refused { why: .Typed(0) } }
+    let given = Vec.filled(t.types.len(), false)
+    let at: u64 = 0
+    for b in 0..t.regions.len() {
+        for v in t.regions[b].params {
+            if v >= given.len() || given[v] || t.home[v] != b { fail Refused { why: .Typed(at) } }
+            given[v] = true
+        }
+        for s in t.regions[b].steps {
+            let gives = results(t, s.act)
+            if s.count != gives.len() || (s.count > 0 && (s.first >= given.len() || s.count > given.len() - s.first)) { fail Refused { why: .Typed(at) } }
+            for k in 0..s.count {
+                let v = s.first + k
+                if given[v] || t.home[v] != b || t.types[v] != gives[k] { fail Refused { why: .Typed(at) } }
+                given[v] = true
+            }
+            at += 1
+        }
+        at += 1
+    }
+    if given.contains(false) { fail Refused { why: .Typed(0) } }
+}
+
+/// What a lane gets from a load that it does not do is nothing. So everything computed from it has to
+/// end in a pick on the same flag, before it reaches memory, another lane, a branch or another region.
+priv fn check_guarded(t: Typed) fails { Refused } {
+    // For every value the flags that it is there for only if they are true.
+    let only: Vec<Vec<u64>> = Vec.filled(t.types.len(), [])
+    let opposite: Vec<Option<u64>> = Vec.filled(t.types.len(), .None)
+    for r in t.regions { for s in r.steps { if s.act is .Not(a) {
+        opposite[s.first] = .Some(a)
+        opposite[a] = .Some(s.first)
+    } } }
+    let again = true
+    while again {
+        again = false
+        for r in t.regions { for s in r.steps {
+            if s.count == 0 { continue }
+            let found: Vec<u64> = []
+            match s.act {
+                .Load { when, .. } => if when is .Some(f) { found.push(f) },
+                .Pick { on, a, b } => {
+                    for f in only[on] { found.push(f) }
+                    for f in only[a] { if f != on { found.push(f) } }
+                    for f in only[b] { if opposite[on] != .Some(f) && opposite[f] != .Some(on) { found.push(f) } }
+                }
+                _ => for (v, _) in operands(t, s.act) { for f in only[v] { found.push(f) } },
+            }
+            for v in s.first..s.first + s.count { for f in found { if !only[v].contains(f) {
+                only[v].push(f)
+                again = true
+            } } }
+        } }
+    }
+    let at: u64 = 0
+    for r in t.regions {
+        for s in r.steps {
+            let far = s.act is .Load { .. } | .LoadByte { .. } | .LoadHalf { .. } | .Store { .. } | .SharedLoad { .. } | .SharedStore { .. } | .Barrier { .. } | .Lookup { .. } | .Above { .. }
+            if far { for (v, _) in operands(t, s.act) { if !only[v].is_empty() { fail Refused { why: .Typed(at) } } } }
+            at += 1
+        }
+        if r.end is .Branch { on, .. } && !only[on].is_empty() { fail Refused { why: .Typed(at) } }
+        for to in edges(r.end) { if to is .Next { args, .. } { for v in args { if !only[v].is_empty() { fail Refused { why: .Typed(at) } } } } }
+        at += 1
+    }
+}
+
+/// For every region, the first one that all ways out of it go through, or None if some of them end first.
+pub fn meeting(t: Typed) -> Vec<Option<u64>> { nearest_common([[if to is .Next { block, .. } { block } else { t.regions.len() } for to in edges(r.end)] for r in t.regions]) }
+
+/// The same for any graph, given by the ways out of each place. The end is the number after the last place.
+priv fn nearest_common(ways: Vec<Vec<u64>>) -> Vec<Option<u64>> {
+    let n = ways.len()
+    // after[b][d]: every way from b to an end goes through d. The end itself is number n.
+    let after: Vec<Vec<bool>> = [Vec.filled(n + 1, true) for _ in 0..n]
+    let again = true
+    while again {
+        again = false
+        for b in 0..n { for d in 0..n + 1 {
+            if !after[b][d] || d == b { continue }
+            let all = true
+            for to in ways[b] { if !(if to < n { after[to][d] } else { d == n }) { all = false } }
+            if !all {
+                after[b][d] = false
+                again = true
+            }
+        } }
+    }
+    let out: Vec<Option<u64>> = []
+    for b in 0..n {
+        // The nearest one has all the others behind it.
+        let found: Option<u64> = .None
+        for d in 0..n {
+            if d == b || !after[b][d] { continue }
+            let nearest = true
+            for x in 0..n { if x != b && x != d && after[b][x] && !after[d][x] { nearest = false } }
+            if nearest { found = .Some(d) }
+        }
+        out.push(found)
+    }
+    out
+}
+
+/// Types, operand counts, literals, that some way leads to every region, that a value is there on every way
+/// to its use, that nothing is made of a load that was not done or of half a pointer, and that the program does not
+/// store where it says that nobody does, as far as that can be seen. The step number in a refusal counts through all
+/// regions, with one more for each end.
+pub fn check_typed(t: Typed) fails { Refused } {
+    if t.regions.is_empty() { fail Refused { why: .Typed(0) } }
+    for r in t.regions { for to in edges(r.end) { if to is .Next { block, .. } && block >= t.regions.len() { fail Refused { why: .Typed(0) } } } }
+    check_values(t)?
+    let over = dominators(t)
+    let on_a_way = entered(t)
+    let at: u64 = 0
+    for b in 0..t.regions.len() {
+        // Without a way to it nothing can be said about what is there.
+        if !on_a_way[b] { fail Refused { why: .Typed(at) } }
+        let there = Vec.filled(t.types.len(), false)
+        for v in 0..t.types.len() { there[v] = t.home[v] != b && over[b][t.home[v]] }
+        for v in t.regions[b].params { there[v] = true }
+        for s in t.regions[b].steps {
+            if !numbers_fit(t, s.act) { fail Refused { why: .Typed(at) } }
+            if s.act is .Pick { a, .. } && !(a < there.len() && (t.types[a] == .Word || t.types[a] == .Float)) { fail Refused { why: .Typed(at) } }
+            for (v, want) in operands(t, s.act) { if v >= there.len() || !there[v] || t.types[v] != want { fail Refused { why: .Typed(at) } } }
+            if s.count > 0 { for v in s.first..s.first + s.count { there[v] = true } }
+            at += 1
+        }
+        if t.regions[b].end is .Branch { on, .. } && (on >= there.len() || !there[on] || t.types[on] != .Flag) { fail Refused { why: .Typed(at) } }
+        for to in edges(t.regions[b].end) {
+            let .Next { block, args } = to else { continue }
+            if block == 0 || args.len() != t.regions[block].params.len() { fail Refused { why: .Typed(at) } }
+            for k in 0..args.len() {
+                if args[k] >= there.len() || !there[args[k]] || t.types[args[k]] != t.types[t.regions[block].params[k]] { fail Refused { why: .Typed(at) } }
+            }
+        }
+        at += 1
+    }
+    check_guarded(t)?
+    check_pointers(t)?
+    check_unwritten(t)?
+}

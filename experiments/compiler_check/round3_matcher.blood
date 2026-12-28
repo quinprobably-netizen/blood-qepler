@@ -1,0 +1,315 @@
+namespace gpuc
+
+// An earlier matcher, the one of round 3, under other names.
+// Three lines know P0 apart from the carry flag, the rest is as it was.
+// Only here so that the matcher of today can be compared with it.
+
+// Whether machine code is a lowered kernel in another order and with registers. Both sides become
+// a graph in which every instruction names the writers of what it reads. Registers and order are
+// gone then, and the one question left is which slot is which instruction.
+
+/// The stack pointer keeps R1, as in every listing.
+const ROUND3_STACK_REG: u64 = 1
+const ROUND3_FREE: u64 = std.u64.MAX
+const ROUND3_MATCH_STEPS: u64 = 100000
+
+/// One result of a node. Only a load of four words has more than a word and the flag.
+@derive(Copy)
+priv struct Round3Source { node: u64, part: u64 }
+
+/// The registers a slot writes, and which of them nothing overwrites later.
+priv struct Round3Written { regs: Vec<u64>, last: Vec<bool> }
+
+priv struct Round3Match {
+    /// For each slot, then for each instruction, who wrote what it reads. In operand order, the
+    /// flag last. Instruction i is node n + i.
+    reads: Vec<Vec<Round3Source>>
+    /// Nodes of one kind look alike however far operands and readers are followed.
+    kind: Vec<u64>
+    written: Vec<Round3Written>
+    /// The words each instruction writes, and the instruction that writes each value.
+    values: Vec<Vec<u64>>
+    writer: Vec<Round3Source>
+    groups: Vec<Vec<u64>>
+    /// The instruction of each slot and the slot of each instruction, or ROUND3_FREE.
+    order: Vec<u64>
+    slot_of: Vec<u64>
+    /// Matched slots, oldest first.
+    trail: Vec<u64>
+    /// Slots matched before the search, because nothing else could take them.
+    settled: Vec<bool>
+    /// Instructions whose value has a pin, a use at the end, or neighbors written by others. While
+    /// one of them is open, the parts of the search depend on each other.
+    bound: Vec<bool>
+    tied: bool
+    steps: u64
+}
+
+/// Find the order and the registers that turn `code` into `slots`. What was found is placed and
+/// compared with `slots` at the end, after `reorder` and `check_allocation`, so a wrong match is
+/// refused, never returned. SearchLimit means the search gave up. Every other refusal means that no
+/// order and registers do it.
+priv fn round3_recognise(code: Code, slots: Vec<Slot>) -> Placed fails { Refused } {
+    let steps: u64 = ROUND3_MATCH_STEPS
+    round3_recognise_within(code, slots, mut steps)?
+}
+
+priv fn round3_recognise_within(code: Code, slots: Vec<Slot>, mut steps: u64) -> Placed fails { Refused } {
+    let m = round3_start_match(code, slots, steps)?
+    let found = try { round3_match_rest(code, mut m)? }
+    steps = m.steps
+    if !found? { fail Refused { why: .Unmatched(0) } }
+    // Take the registers from the slots and ask the checkers.
+    let moved = reorder(code, m.order)?
+    let regs = [flag_of(c) for c in code.classes]
+    for k in 0..slots.len() {
+        let values = m.values[m.order[k]].view_of()
+        for at in 0..values.len() { regs[values[at]] = m.written[k].regs[at] }
+    }
+    check_allocation(moved, regs, Limits { registers: ZERO_REG, reserved: [ROUND3_STACK_REG] })?
+    if place(moved, regs)? != slots { fail Refused { why: .Unmatched(0) } }
+    Placed { code: moved, regs, order: m.order }
+}
+
+/// Everything that leaves no choice.
+priv fn round3_start_match(code: Code, slots: Vec<Slot>, steps: u64) -> Round3Match fails { Refused } {
+    check_code(code)?
+    let n = code.insts.len()
+    if slots.len() != n { fail Refused { why: .WrongSize } }
+    let reads = round3_slot_reads(slots)?
+    let writer = Vec.filled(code.classes.len(), Round3Source { node: 0, part: 0 })
+    let values: Vec<Vec<u64>> = []
+    for at in 0..n {
+        let e = code.insts[at].effects()
+        reads.push([Round3Source { node: n + writer[v].node, part: writer[v].part } for v in e.reads])
+        for part in 0..e.writes.len() { writer[e.writes[part]] = Round3Source { node: at, part } }
+        values.push([v for v in e.writes if code.classes[v] == .Word])
+    }
+    // With one register for all, the instructions show just what does not depend on registers.
+    let bare = place(code, Vec.filled(code.classes.len(), 0u64))?
+    let kind = round3_kinds(round3_labels(slots), round3_labels(bare), reads)?
+    let m = Round3Match {
+        reads,
+        kind,
+        written: round3_written(slots),
+        values,
+        writer,
+        groups: code.groups(),
+        order: Vec.filled(n, ROUND3_FREE),
+        slot_of: Vec.filled(n, ROUND3_FREE),
+        trail: [],
+        settled: Vec.filled(n, false),
+        bound: Vec.filled(n, false),
+        tied: false,
+        steps,
+    }
+    for k in 0..n {
+        let same: Vec<u64> = [i for i in 0..n if m.kind[n + i] == m.kind[k]]
+        if same.len() == 1 && !round3_join(code, mut m, k, same[0]) { fail Refused { why: .Unmatched(k) } }
+    }
+    for k in m.trail { m.settled[k] = true }
+    for v in code.live_out { m.bound[m.writer[v].node] = true }
+    for (v, _) in code.pins { m.bound[m.writer[v].node] = true }
+    for g in code.groups() {
+        let nodes: Vec<u64> = [m.writer[v].node for v in g]
+        // Four words of one load come as they are.
+        if nodes.find_index({ x => x != nodes[0] }) is .Some(_) { for x in nodes { m.bound[x] = true } }
+    }
+    for i in 0..n { m.tied = m.tied || (m.bound[i] && m.slot_of[i] == ROUND3_FREE) }
+    m
+}
+
+/// The slot that wrote each register or flag a slot reads.
+priv fn round3_slot_reads(slots: Vec<Slot>) -> Vec<Vec<Round3Source>> fails { Refused } {
+    let holds: Vec<Option<Round3Source>> = Vec.filled(PRED + 1, .None)
+    let out: Vec<Vec<Round3Source>> = []
+    for at in 0..slots.len() {
+        if !well_formed(slots[at]) { fail Refused { why: .Unmatched(at) } }
+        let e = slots[at].effects()
+        let from: Vec<Round3Source> = []
+        for r in e.reads {
+            let .Some(s) = holds[r] else { fail Refused { why: .Unmatched(at) } }
+            from.push(s)
+        }
+        out.push(move from)
+        for part in 0..e.writes.len() { holds[e.writes[part]] = .Some(Round3Source { node: at, part }) }
+    }
+    out
+}
+
+/// What each instruction is apart from registers. The form, its constants, and its place among
+/// the memory accesses. No access may cross a fence or a write it conflicts with, and nothing may
+/// cross a place where lanes leave. So how many of those come before it is the same in every legal
+/// order, and equal counts are all the order asks for.
+priv fn round3_labels(slots: Vec<Slot>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let fences: u64 = 0
+    let global: u64 = 0
+    let shared: u64 = 0
+    let left: u64 = 0
+    for x in slots {
+        let memory = shape(x.op).memory
+        let (outer, inner): (u64, u64) = match memory {
+            // `left` alone sets one exit apart from the next.
+            .Free | .Leave | .End => (0, 0),
+            .GlobalRead | .GlobalWrite => (fences, global),
+            .SharedRead | .SharedWrite => (fences, shared),
+            .Fence | .Cross => (fences, 0),
+        }
+        let label: Vec<u64> = [fixed_bits(x.op), left, outer, inner]
+        for f in [x.a, x.b, x.c] { match f {
+            .Bank(c) | .Imm(c) => label.push(c),
+            .Absent | .Reg(_) => {}
+        } }
+        out.push(move label)
+        if memory == .Fence { fences += 1 }
+        if memory == .GlobalWrite { global += 1 }
+        if memory == .SharedWrite { shared += 1 }
+        if memory == .Leave { left += 1 }
+    }
+    out
+}
+
+/// Number the nodes by what they are, then again and again by the numbers of what they read and
+/// of who reads them, until no kind splits. Partners always get the same number. If a kind has
+/// more slots than instructions, one of those slots has no partner.
+priv fn round3_kinds(slots: Vec<Vec<u64>>, insts: Vec<Vec<u64>>, reads: Vec<Vec<Round3Source>>) -> Vec<u64> fails { Refused } {
+    let n = slots.len()
+    let (kind, count) = round3_numbered([if x < n { slots[x].clone() } else { insts[x - n].clone() } for x in 0..2 * n])?
+    while true {
+        let readers: Vec<Vec<u64>> = [[] for _ in 0..2 * n]
+        // At most six operands and four parts.
+        for x in 0..2 * n { for at in 0..reads[x].len() { readers[reads[x][at].node].push(64 * kind[x] + 8 * at + reads[x][at].part) } }
+        let next: Vec<Vec<u64>> = []
+        for x in 0..2 * n {
+            let sign: Vec<u64> = [kind[x]]
+            for r in reads[x] { sign.push(8 * kind[r.node] + r.part) }
+            readers[x].sort()
+            sign.append_copy(readers[x])
+            next.push(move sign)
+        }
+        let (finer, more) = round3_numbered(next)?
+        if more == count { break }
+        kind = finer
+        count = more
+    }
+    kind
+}
+
+/// Equal lists get equal numbers. Also how many numbers there are.
+priv fn round3_numbered(signs: Vec<Vec<u64>>) -> (Vec<u64>, u64) fails { Refused } {
+    let known: Map<Vec<u64>, u64> = Map.new()
+    let out: Vec<u64> = []
+    // Slots minus instructions of each kind.
+    let over: Vec<i64> = []
+    for x in 0..signs.len() {
+        let id = known.lookup(signs[x]) ?? over.len()
+        if id == over.len() {
+            known.insert(signs[x].clone(), id)
+            over.push(0)
+        }
+        out.push(id)
+        over[id] += if x < signs.len() / 2 { 1 } else { -1 }
+    }
+    for k in 0..signs.len() / 2 { if over[out[k]] > 0 { fail Refused { why: .Unmatched(k) } } }
+    (out, over.len())
+}
+
+priv fn round3_written(slots: Vec<Slot>) -> Vec<Round3Written> {
+    let out: Vec<Round3Written> = []
+    // The last slot that writes each register.
+    let last = Vec.filled(CARRY, ROUND3_FREE)
+    for at in 0..slots.len() {
+        let regs: Vec<u64> = [r for r in slots[at].effects().writes if r < CARRY]
+        for r in regs { last[r] = at }
+        out.push(Round3Written { regs, last: [] })
+    }
+    for at in 0..slots.len() { out[at].last = [last[r] == at for r in out[at].regs] }
+    out
+}
+
+/// The next slot to decide, and whether it reads something the search has matched. Those go
+/// first, the latest value before earlier ones, so a wrong guess shows before the next is made.
+priv fn round3_next_slot(m: Round3Match) -> Option<(u64, bool)> {
+    let best: Option<(u64, bool)> = .None
+    let nearest: u64 = 0
+    for k in 0..m.order.len() {
+        if m.order[k] != ROUND3_FREE { continue }
+        let near: u64 = 0
+        for r in m.reads[k] { if m.order[r.node] != ROUND3_FREE && !m.settled[r.node] { near = std.num.max(near, r.node + 1) } }
+        if near >= nearest {
+            nearest = near
+            best = .Some((k, near > 0))
+        }
+    }
+    best
+}
+
+/// Decide the slots that are left. No store, barrier or exit depends on them. They form groups
+/// that share only settled values. A slot that reads nothing undecided starts a new group, and
+/// by then every earlier group is complete.
+priv fn round3_match_rest(code: Code, mut m: Round3Match) -> bool fails { Refused } {
+    let .Some((k, inside)) = round3_next_slot(m) else { return true }
+    let mark = m.trail.len()
+    let n = m.order.len()
+    // Bound instructions first. One that is free to go anywhere would take the slot they need.
+    for turn in 0..2 * n {
+        let i = turn % n
+        if m.bound[i] != (turn < n) || m.slot_of[i] != ROUND3_FREE || !round3_partners(code, m, k, i) { continue }
+        if m.steps == 0 { fail Refused { why: .SearchLimit } }
+        m.steps -= 1
+        if round3_join(code, mut m, k, i) && round3_match_rest(code, mut m)? { return true }
+        for at in m.trail[mark..] {
+            m.slot_of[m.order[at]] = ROUND3_FREE
+            m.order[at] = ROUND3_FREE
+        }
+        m.trail.truncate(mark)
+    }
+    // Complete groups took instructions just like those they left, so no other choice there helps.
+    if !inside && !m.tied { fail Refused { why: .Unmatched(k) } }
+    false
+}
+
+/// Match a slot with an instruction, and what they read. The caller undoes a failure.
+priv fn round3_join(code: Code, mut m: Round3Match, k: u64, i: u64) -> bool {
+    if m.order[k] == i { return true }
+    if m.order[k] != ROUND3_FREE || m.slot_of[i] != ROUND3_FREE || !round3_partners(code, m, k, i) { return false }
+    m.order[k] = i
+    m.slot_of[i] = k
+    m.trail.push(k)
+    let n = m.order.len()
+    for at in 0..m.reads[k].len() {
+        let from = m.reads[k][at].node
+        let to = m.reads[n + i][at].node - n
+        if !round3_join(code, mut m, from, to) { return false }
+    }
+    true
+}
+
+/// Alike, and the slot writes registers the values may have.
+priv fn round3_partners(code: Code, m: Round3Match, k: u64, i: u64) -> bool {
+    if m.kind[k] != m.kind[m.order.len() + i] { return false }
+    for at in 0..m.values[i].len() {
+        let r = m.written[k].regs[at]
+        if !round3_may_hold(code, m, m.values[i][at], r) { return false }
+        if !m.written[k].last[at] && code.live_out.contains(m.values[i][at]) { return false }
+    }
+    true
+}
+
+/// Whether a value may be in this register, given the slots matched so far.
+priv fn round3_may_hold(code: Code, m: Round3Match, v: u64, r: u64) -> bool {
+    if r == ROUND3_STACK_REG && !code.pins.contains((v, ROUND3_STACK_REG)) { return false }
+    for (p, pin) in code.pins { if p == v && pin != r { return false } }
+    for g in m.groups {
+        let .Some(at) = g.find_index({ x => x == v }) else { continue }
+        if r < at || (r - at) % g.len() != 0 { return false }
+        // The others sit beside it, even if nothing reads them together.
+        for i in 0..g.len() {
+            let by = m.writer[g[i]]
+            let slot = m.slot_of[by.node]
+            if slot != ROUND3_FREE && m.written[slot].regs[by.part] != r - at + i { return false }
+        }
+    }
+    true
+}

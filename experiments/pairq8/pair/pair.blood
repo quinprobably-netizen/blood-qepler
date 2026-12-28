@@ -1,0 +1,288 @@
+/// One Q8 reduction on two dies, by two q8bind workers that are used once. This process starts both, is the only one
+/// that talks to them, waits for each by itself, and has the only clock. Either the whole result appears after both have
+/// ended well, or nothing does. ../README.md has the rules.
+namespace pairq8
+
+pub struct Job {
+    /// The worker program of ../q8bind.
+    pub worker: str
+    pub whole: Vec<u8>
+    /// Both halves, the one with vector 0 first.
+    pub halves: [q8.Slice; 2]
+    /// The die that gets the first half. The other one gets the second.
+    pub die: u32
+    /// The one deadline, for everything.
+    pub until: u64
+    /// Nanoseconds. Nobody gets GO with less than this left until the deadline, since a kernel couldn't finish.
+    pub reserve: u64
+    /// This run's own directory, empty.
+    pub out: str
+}
+
+/// Milliseconds between two looks when nothing moves.
+priv const TICK: i64 = 1
+
+@derive(std.Json)
+pub struct Half {
+    pub die: u32
+    pub from: u32
+    pub fours: u32
+    /// The die's PCI address by its own account.
+    pub address: str
+    /// How many writes the request took.
+    pub writes: u32
+    pub go: bool
+    pub exit: str
+    pub killed: bool
+    pub stderr: str
+    /// CLOCK_BOOTTIME in nanoseconds, 0 for what never happened.
+    pub ready_at: u64
+    pub go_at: u64
+    pub exit_at: u64
+    pub killed_at: u64
+}
+
+@derive(std.Json)
+pub struct Trouble {
+    pub who: str
+    pub what: str
+    /// CLOCK_BOOTTIME in nanoseconds: not there yet, and there. Equal if it is known exactly.
+    pub after: u64
+    pub by: u64
+}
+
+@derive(std.Json)
+pub struct Record {
+    /// committed, rejected, late, stopped, or stuck if a process outlived SIGKILL.
+    pub verdict: str
+    /// Those that did, by their numbers: workers without an `exit`, and what one left behind.
+    pub alive: Vec<u32>
+    /// SHA-256 of the request, and of the committed result.
+    pub input: str
+    pub result: str
+    /// In the order in which they were there. The first one decides the verdict. Later ones may be its consequences.
+    pub faults: Vec<Trouble>
+    /// Whether the first two could only have come in this order.
+    pub ordered: bool
+    pub halves: Vec<Half>
+    pub began: u64
+    pub until: u64
+    pub over: u64
+}
+
+/// Run it. `want` is the reference for the whole result, and `stop` hears of the signals that end this.
+pub fn run(job: Job, want: [u8], stop: std.sys.SignalWatcher) -> Record needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Fs, Boot, Lookout } {
+    let input = hex_sha256(job.whole.view_of())
+    let began = Boot.now()
+    let record = Record { verdict: "rejected", alive: [], input: input.clone(), result: "", faults: [], ordered: true, halves: [], began, until: job.until, over: 0 }
+    // What no single worker is to blame for.
+    let faults: Vec<Fault> = []
+    let a = Side.start(job.worker, job.die, job.halves[0], input, job.until) catch {
+        std.sys.IoError { .. } => return unstarted(move record, job.die)
+    }
+    let b = Side.start(job.worker, 1 - job.die, job.halves[1], input, job.until) catch {
+        std.sys.IoError { .. } => {
+            // Nobody gives it GO.
+            record.alive = send_home(move a)
+            if record.alive.len() > 0 { record.verdict = "stuck" }
+            return unstarted(move record, 1 - job.die)
+        }
+    }
+    let strays = supervise(mut a, mut b, mut faults, job, stop)
+    record.halves = [half_of(a), half_of(b)]
+    let stuck = a.stuck || b.stuck || strays.stuck
+    record.alive = alive(a, b, strays)
+    for fault in [a.fault.clone(), b.fault.clone()] { if fault is .Some(f) { faults.push(f.clone()) } }
+    let whole = std.slice.to_vec(a.result.view_of())
+    whole.append_copy(b.result)
+    let first_go = std.num.min(a.go_at, b.go_at)
+    Side.end(move a)
+    Side.end(move b)
+    // Both have been waited for, and what they left behind is dead, before a byte of the result can be seen.
+    if faults.is_empty() && !stuck { commit(mut faults, job, whole.view_of(), want, first_go, stop) }
+    // What was there first counts, and not what was noticed first.
+    faults.sort_by { x, y => x.at.by.cmp(y.at.by) }
+    if stuck { record.verdict = "stuck" } else if faults.is_empty() {
+        record.verdict = "committed"
+        record.result = hex_sha256(whole.view_of())
+    } else { record.verdict = if faults[0].what == TOLD { "stopped" } else if faults[0].late { "late" } else { "rejected" } }
+    record.ordered = faults.len() < 2 || faults[0].at.by <= faults[1].at.after
+    record.faults = [Trouble { who: f.who.clone(), what: f.what.clone(), after: f.at.after, by: f.at.by } for f in faults]
+    record.over = Boot.now()
+    record
+}
+
+priv const PAIR: str = "pair"
+priv const TOLD: str = "told to stop"
+priv const NO_CLOCK: str = "the clock cannot be read"
+
+priv fn unstarted(move record: Record, die: u32) -> Record needs { Boot } {
+    record.over = Boot.now()
+    record.faults.push(Trouble { who: "die $die", what: "its worker cannot be started", after: record.began, by: record.over })
+    record
+}
+
+/// A worker alone, which has no GO and never gets one. Returns the processes that cannot be ended.
+priv fn send_home(move a: Side) -> Vec<u32> needs { std.sys.Process, std.sys.Clock, Boot, Lookout } {
+    let strays = Strays {}
+    a.call_off()
+    loop {
+        let _ = a.look(b"")
+        a.enforce()
+        if a.is_over() && strays.sweep(a.own_pid(), 0) { break }
+        std.sys.Clock.sleep(std.time.millis(TICK))
+    }
+    let left = alive(a, a, strays)
+    Side.end(move a)
+    left
+}
+
+/// What nobody can end.
+priv fn alive(a: Side, b: Side, strays: Strays) -> Vec<u32> {
+    let pids: Vec<u32> = if strays.stuck { strays.pids.clone() } else { [] }
+    for s in [a.stuck_pid(), b.stuck_pid()] { if s != 0 && !pids.contains(s) { pids.push(s) } }
+    pids
+}
+
+priv fn exactly(at: u64) -> Span { Span { after: at, by: at } }
+
+priv fn blame(mut faults: Vec<Fault>, what: str, at: Span, late: bool = false) { faults.push(Fault { who: PAIR, what: what.clone(), at, late }) }
+
+/// Everything between the start of the workers and the end of the last process.
+priv fn supervise(mut a: Side, mut b: Side, mut faults: Vec<Fault>, job: Job, stop: std.sys.SignalWatcher) -> Strays needs { std.sys.Process, std.sys.Clock, std.sys.Signals, Boot, Lookout } {
+    let lost = false
+    let strays = Strays {}
+    loop {
+        let moved = gather(mut a, mut b, mut faults, job, stop, lost)
+        if !lost && !a.launched && !is_lost(a, b, faults) { meet(mut a, mut b, mut faults, job, stop) }
+        if !lost && is_lost(a, b, faults) {
+            // A worker without GO has launched nothing and won't, so it only needs time to give everything back. One
+            // with GO may be in the middle of a kernel. It keeps the time it had, and its result is dropped.
+            lost = true
+            // Read what an unlaunched worker already did before closing its stdin induces a consequence fault.
+            if !a.launched { a.drain(job.whole.view_of()) }
+            if !b.launched { b.drain(job.whole.view_of()) }
+            if !a.launched { a.call_off() }
+            if !b.launched { b.call_off() }
+        }
+        // Before `enforce`, so that somebody whose time is up now has been told so when the sweep comes.
+        let now = Boot.now()
+        a.enforce()
+        b.enforce()
+        let over = a.is_over() && b.is_over()
+        // What an ended worker left behind doesn't wait for the other worker to end. Nobody knows whose a process was, so
+        // it does wait while the other one's have their moment.
+        if over || ((a.has_left(now) || b.has_left(now) || now >= job.until) && !a.is_letting_go(now) && !b.is_letting_go(now)) {
+            if strays.sweep(a.own_pid(), b.own_pid()) && over { return strays }
+        }
+        if !moved { std.sys.Clock.sleep(std.time.millis(TICK)) }
+    }
+}
+
+priv fn is_lost(a: Side, b: Side, faults: [Fault]) -> bool { a.fault.is_some() || b.fault.is_some() || faults.len() > 0 }
+
+/// Everything that can be known right now, with the time when it was there. Returns whether a worker had news. With `lost`
+/// nobody waits for a GO any more.
+priv fn gather(mut a: Side, mut b: Side, mut faults: Vec<Fault>, job: Job, stop: std.sys.SignalWatcher, lost: bool) -> bool needs { std.sys.Signals, Boot, Lookout } {
+    let whole = job.whole.view_of()
+    let moved = a.look(whole)
+    moved = b.look(whole) || moved
+    weigh(a, b, mut faults, job, stop, lost)
+    moved
+}
+
+/// What no worker has to say: the time, a stop, the clock.
+priv fn weigh(a: Side, b: Side, mut faults: Vec<Fault>, job: Job, stop: std.sys.SignalWatcher, lost: bool) needs { std.sys.Signals, Boot, Lookout } {
+    // The time for both GOs is up. It is looked at even if something else is wrong, since it may have been up before that.
+    let last = job.until - job.reserve
+    if !lost && !b.launched && Boot.now() >= last {
+        blame(mut faults, if a.ready.is_some() && b.ready.is_some() { "no GO: too late" } else { "no GO: die ${if a.ready.is_none() { a.die } else { b.die }} was not ready in time" }, exactly(last), true)
+    }
+    heed(mut faults, stop)
+}
+
+priv fn has(faults: [Fault], what: str) -> bool { faults.any { f => f.what == what } }
+
+/// What comes from outside: a stop, or a clock that fails. Every last look ends with this, behind the last use of the clock.
+priv fn heed(mut faults: Vec<Fault>, stop: std.sys.SignalWatcher) needs { std.sys.Signals, Boot, Lookout } {
+    // Without an answer nobody could stop this any more.
+    Lookout.reading(STOP)
+    let told = std.sys.Signals.try_recv(stop) catch { std.sys.IoError { .. } => .Some(.Term) }
+    if told.is_some() && !has(faults, TOLD) { blame(mut faults, TOLD, seen(STOP)) }
+    // Asked first, so that it shows if the clock fails only now.
+    let now = Boot.now()
+    if Boot.failed() != 0 && !has(faults, NO_CLOCK) { blame(mut faults, NO_CLOCK, Span { after: Boot.failed(), by: now }) }
+}
+
+/// GO for both, once both are ready. Up to the first GO nothing has been launched anywhere.
+priv fn meet(mut a: Side, mut b: Side, mut faults: Vec<Fault>, job: Job, stop: std.sys.SignalWatcher) needs { std.sys.Process, std.sys.Signals, Boot, Lookout } {
+    let (.Some(one), .Some(other)) = (a.ready.clone(), b.ready.clone()) else { return }
+    if (one.domain, one.bus, one.device) == (other.domain, other.bus, other.device) {
+        // So since the second READY.
+        let at = Span { after: std.num.max(a.ready_seen.after, b.ready_seen.after), by: std.num.max(a.ready_seen.by, b.ready_seen.by) }
+        return blame(mut faults, "no GO: both halves are on the die at ${one.address()}", at)
+    }
+    let to_a = std.slice.to_vec(b.out.view_of()[..b.line])
+    let to_b = std.slice.to_vec(a.out.view_of()[..a.line])
+    // Two writes, so the first half may launch before the other has GO. If the second write isn't made, or fails, the
+    // first half runs alone and its result is dropped. If the first one fails, nobody else gets GO.
+    if !may_go(mut a, mut b, mut faults, job, stop) { return }
+    a.go(to_a.view_of())
+    if may_go(mut a, mut b, mut faults, job, stop) { b.go(to_b.view_of()) }
+}
+
+/// The last look before each GO, at everybody who has none. A worker may have ended, closed a pipe or said more by now. What
+/// the first one does with its GO shows later.
+priv fn may_go(mut a: Side, mut b: Side, mut faults: Vec<Fault>, job: Job, stop: std.sys.SignalWatcher) -> bool needs { std.sys.Signals, Boot, Lookout } {
+    if !a.launched { let _ = a.look(job.whole.view_of()) }
+    let _ = b.look(job.whole.view_of())
+    weigh(a, b, mut faults, job, stop, false)
+    a.is_fit() && b.is_fit() && !is_lost(a, b, faults)
+}
+
+/// The only place where a result becomes visible, whole and at once.
+priv fn commit(mut faults: Vec<Fault>, job: Job, got: [u8], want: [u8], first_go: u64, stop: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Fs, Boot, Lookout } {
+    if difference(want, got) is .Some(how) { return blame(mut faults, "not the reference: $how", Span { after: first_go, by: Boot.now() }) }
+    let part = std.path.join(job.out, ".part")
+    let began = Boot.now()
+    try {
+        write_new(part, got)?
+        // The last look at the signals and the clock comes after the slow part.
+        if Boot.now() >= job.until { blame(mut faults, "the result was written too late", exactly(job.until), true) }
+        heed(mut faults, stop)
+        if faults.is_empty() { std.sys.Fs.rename(part, std.path.join(job.out, "result"))? } else { std.sys.Fs.remove(part)? }
+    } catch {
+        std.sys.IoError { .. } => {
+            blame(mut faults, "the result cannot be written", Span { after: began, by: Boot.now() })
+            std.sys.Fs.remove(part) catch { std.sys.IoError { .. } => return }  // It may not be there.
+        }
+    }
+}
+
+priv fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .CreateNew)?
+    let written = try {
+        std.sys.Fs.write_all(file, bytes)?
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    std.sys.Fs.close(move file)?
+    written?
+}
+
+priv fn half_of(s: Side) -> Half {
+    Half {
+        die: s.die
+        from: s.slice.from
+        fours: s.slice.fours
+        address: if s.ready is .Some(ready) { ready.address() } else { "" }
+        writes: s.writes
+        go: s.launched
+        exit: if s.exit is .Some(exit) { text_of(exit) } else { "" }
+        killed: s.killed_at != 0
+        stderr: std.text.from_utf8_lossy(s.err.view_of()[..std.num.min(s.err.len(), MOST_ERR)])
+        ready_at: s.ready_seen.by
+        go_at: s.go_at
+        exit_at: s.ended.by
+        killed_at: s.killed_at
+    }
+}

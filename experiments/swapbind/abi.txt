@@ -1,0 +1,3 @@
+# clang's reading of cuda.h from CUDA 11.4.3, sha256 deb15013ce354e204edf03c7704cd1a78122070ae89205317a06375b47390698.
+# Compared with it once. Columns as in driver/abi.txt.
+cuFuncGetAttribute i32 ptr i32 ptr

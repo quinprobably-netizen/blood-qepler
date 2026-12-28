@@ -1,0 +1,22 @@
+namespace q8
+
+priv fn refused_requests() -> Vec<Vec<str>> {
+    let all: Vec<Vec<str>> = [[], ["q8_panels2", "q8_panels8"], ["emit", "q8_panels2"], ["q8_panels2", ""]]
+    for one in ["", "2", "8", "q8_panels", "q8_panels3", "q8_panels28", "q8_panels2 ", " q8_panels2", "Q8_PANELS2", "dequant", "--help"] {
+        all.push([one.clone()])
+    }
+    all
+}
+
+test "panel command" {
+    // Every write fails here and gives 1, so 2 means nothing tried to write.
+    provide { std.sys.Stdio.Full } {
+        for args in refused_requests() { assert emit(args.view_of()) == 2 }
+        assert emit(["q8_panels2"]) == 1
+        assert emit(["q8_panels8"]) == 1
+    }
+    provide { std.sys.Stdio.Null } {
+        assert emit(["q8_panels2"]) == 0
+        assert emit(["q8_panels8"]) == 0
+    }
+}

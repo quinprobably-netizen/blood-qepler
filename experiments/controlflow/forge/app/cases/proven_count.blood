@@ -1,0 +1,14 @@
+namespace app
+
+// refused: sealed_field_write: instructions
+/// A real proof that says it covers more.
+test "another package changes the numbers of a proof" {
+    let t = flow.Typed.new()
+    let start = t.block("start", [])
+    let y = t.step(start, .LongSetting(0x148))
+    let _ = t.step(start, .Store { at: y, values: [t.step(start, .Setting(0x150))] })
+    let draft = flow.emit(t)?
+    let p = draft.proven
+    p.instructions = 1273 // here
+    assert p.instructions == flow.place(draft.program)?.len()
+}

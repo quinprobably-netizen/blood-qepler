@@ -1,0 +1,441 @@
+namespace launch
+
+// An offline stand-in for the driver. It keeps its own memory, checks every
+// argument against what it handed out, and fails chosen calls.
+
+/// The name of a call, without its arguments.
+@derive(Copy, Eq, Show)
+pub enum Name {
+    Init
+    Device
+    Attribute
+    CreateContext
+    LoadModule
+    FindFunction
+    Allocate
+    CopyIn
+    Launch
+    Synchronize
+    CopyOut
+    Free
+    Unload
+    DestroyContext
+}
+
+/// One call as the driver saw it. `object` is the handle created or released.
+@derive(Copy, Eq, Show)
+pub struct Event {
+    name: Name
+    object: u64
+    code: i32
+}
+
+/// Fails the `at`-th driver call, counting from 1, with `code`. A `late` one does
+/// its work first, so whoever trusts the status loses what it made or started.
+@derive(Copy)
+pub struct Hit {
+    at: u64
+    code: i32
+    late: bool = false
+}
+
+/// A driver or kernel that reports success and is wrong.
+@derive(Copy, Eq, Show)
+pub enum Quirk {
+    None
+    OtherChip
+    OtherMajor
+    NarrowBlock
+    NegativeWidth
+    NullContext
+    NullModule
+    NullFunction
+    NullMemory
+    RepeatedMemory
+    OverlappingMemory
+    OverlappingFirst
+    OverlappingBelow
+    GuardsOverlap
+    WrappingMemory
+    UnalignedMemory
+    WriteBefore
+    WriteAfter
+    WriteFarBefore
+    WriteFarAfter
+    SkippedLane
+    ChangedInput
+    ChangedInputGuard
+    ShortRead
+    WrongReply
+}
+
+/// Build one with `Fake.new`. The rest is its own state.
+pub struct Fake {
+    entry: str
+    image: Vec<u8>
+    signed: bool
+    add: bool
+    hits: Vec<Hit> = []
+    quirk: Quirk = .None
+    /// How many times to expect Init. One more is a retry.
+    requests: u64 = 1
+    log: Vec<Event> = []
+    /// Arguments or orderings no correct session produces.
+    complaints: Vec<str> = []
+    priv context: bool = false
+    priv module: bool = false
+    priv blocks: Vec<Block> = []
+    priv running: Option<Launch> = .None
+    priv failed: bool = false
+    priv latched: bool = false
+}
+
+/// What the fake's kernel does with each lane.
+@derive(Copy, Eq, Show)
+pub enum Fake.Op {
+    SignedMul
+    SignedAdd
+    UnsignedMul
+    UnsignedAdd
+}
+
+/// A fake for one entry and image.
+pub fn Fake.new(entry: str, image: Vec<u8>, op: Fake.Op) -> Fake {
+    Fake {
+        entry: entry.clone()
+        image: image.clone()
+        signed: op is .SignedMul | .SignedAdd
+        add: op is .SignedAdd | .UnsignedAdd
+    }
+}
+
+pub service Driver.FakeControl {
+    fn look() -> Fake
+}
+
+/// The same fake behind the real service. Its lock needs the native engine.
+pub layer Driver.Fake(move fake: Fake): Driver, Driver.FakeControl {
+    let state: Shared<Mutex<Fake>> = shared_fake(move fake)
+
+    fn call(call: Call) -> Reply fails { DriverError } {
+        Shared.with_mutex(state) { mut f =>
+            if f.latched {
+                f.complaints.push("a call after the quarantine")
+                fail DriverError { code: NOT_CALLED }
+            }
+            f.answer(call)?
+        }
+    }
+    fn quarantine() {
+        Shared.with_mutex(state) { mut f => f.latched = true }
+    }
+    fn quarantined() -> bool {
+        Shared.with_mutex(state) { mut f => f.latched }
+    }
+    fn look() -> Fake {
+        Shared.with_mutex(state) { mut f => f.clone() }
+    }
+}
+
+priv fn shared_fake(move fake: Fake) -> Shared<Mutex<Fake>> { Shared.new_mutex<Fake>(move fake) }
+
+const DIE: i32 = 5
+const CONTEXT: u64 = 0x7f00_0000_1000
+const MODULE: u64 = 0x7f00_0000_2000
+const FUNCTION: u64 = 0x7f00_0000_3000
+// Above 4 GiB, so a truncated address cannot pass.
+const MEMORY: u64 = 0x2_0000_0000
+
+priv struct Block {
+    base: u64
+    bytes: Vec<u8>
+    live: bool
+}
+
+/// Objects never successfully released. Destroying a context does not excuse
+/// the memory and module inside it.
+pub fn Fake.live(f: Fake) -> u64 {
+    let n: u64 = 0
+    if f.context { n += 1 }
+    if f.module { n += 1 }
+    for block in f.blocks {
+        if block.live { n += 1 }
+    }
+    n
+}
+
+pub fn Fake.answer(mut f: Fake, call: Call) -> Reply fails { DriverError } {
+    let reply = f.perform(call)?
+    let last = f.log.len() - 1
+    for hit in f.hits {
+        if hit.late && hit.at == last + 1 {
+            f.log[last].code = hit.code
+            if !is_giving_back(f.log[last].name) { f.failed = true }
+            fail DriverError { code: hit.code }
+        }
+    }
+    reply
+}
+
+priv fn is_giving_back(name: Name) -> bool { name is .Free | .Unload | .DestroyContext }
+
+priv fn Fake.perform(mut f: Fake, call: Call) -> Reply fails { DriverError } {
+    match call {
+        .Init => { fake_init(mut f)?; .Done }
+        .Device(ordinal) => .Value(fake_device(mut f, ordinal)?)
+        .Attribute { which, device } => .Value(fake_attribute(mut f, which, device)?)
+        .CreateContext(device) => .Handle(fake_create_context(mut f, device)?)
+        .LoadModule(image) => .Handle(fake_load_module(mut f, image)?)
+        .FindFunction { module, entry } => .Handle(fake_find_function(mut f, module, entry)?)
+        .Allocate(bytes) => {
+            let base = fake_allocate(mut f, bytes)?
+            if f.quirk == .WrongReply && f.blocks.len() == 3 { .Done } else { .Handle(base) }
+        }
+        .CopyIn { to, bytes } => { fake_copy_in(mut f, to, bytes)?; .Done }
+        .Launch { function, launch } => { fake_launch(mut f, function, launch)?; .Done }
+        .Synchronize => { fake_synchronize(mut f)?; .Done }
+        .CopyOut { from, bytes } => .Bytes(fake_copy_out(mut f, from, bytes)?)
+        .Free(base) => { fake_free(mut f, base)?; .Done }
+        .Unload(module) => { fake_unload(mut f, module)?; .Done }
+        .DestroyContext(context) => { fake_destroy_context(mut f, context)?; .Done }
+    }
+}
+
+priv fn complain(mut f: Fake, why: str) -> DriverError {
+    f.complaints.push(why.clone())
+    f.failed = true
+    let last = f.log.len() - 1
+    f.log[last].code = 1
+    DriverError { code: 1 }
+}
+
+// Logs the call, then says whether this one is meant to fail.
+priv fn arrive(mut f: Fake, name: Name, object: u64) -> Option<DriverError> {
+    let at = f.log.len() + 1
+    let code: i32 = 0
+    for hit in f.hits {
+        if hit.at == at && !hit.late { code = hit.code }
+    }
+    let release = is_giving_back(name)
+    // A launch that failed may still have started, so waiting for it is no work.
+    if f.failed && !release && !(name is .Synchronize && f.after_launch()) {
+        f.complaints.push("work after a failure")
+    }
+    if release && f.running.is_some() { f.complaints.push("release while the kernel may run") }
+    f.log.push(Event { name, object, code })
+    if code == 0 { return .None }
+    if !release { f.failed = true }
+    .Some(DriverError { code })
+}
+
+priv fn Fake.after_launch(f: Fake) -> bool {
+    f.log.len() > 0 && f.log[f.log.len() - 1].name == .Launch
+}
+
+priv fn made(mut f: Fake, object: u64) -> u64 {
+    let last = f.log.len() - 1
+    f.log[last].object = object
+    object
+}
+
+priv fn fake_init(mut f: Fake) fails { DriverError } {
+    let before: u64 = 0
+    for event in f.log {
+        if event.name == .Init { before += 1 }
+    }
+    // Only a further request starts afresh. A retry is work after a failure.
+    if before < f.requests { f.failed = false }
+    if arrive(mut f, .Init, 0) is .Some(e) { fail e }
+}
+
+priv fn fake_device(mut f: Fake, ordinal: i32) -> i32 fails { DriverError } {
+    if arrive(mut f, .Device, 0) is .Some(e) { fail e }
+    if ordinal != 1 { fail complain(mut f, "wrong ordinal") }
+    DIE
+}
+
+priv fn fake_attribute(mut f: Fake, which: Attribute, device: i32) -> i32 fails { DriverError } {
+    if arrive(mut f, .Attribute, 0) is .Some(e) { fail e }
+    if device != DIE { fail complain(mut f, "attribute of another device") }
+    let quirk = f.quirk
+    match which {
+        .ComputeMajor => if quirk == .OtherMajor { 5 } else { 3 }
+        .ComputeMinor => if quirk == .OtherChip { 5 } else { 7 }
+        .MaxBlockWidth => if quirk == .NegativeWidth { -1 } else { 1024 }
+        .MaxThreadsPerBlock => if quirk == .NarrowBlock { 2 } else { 1024 }
+    }
+}
+
+priv fn fake_create_context(mut f: Fake, device: i32) -> u64 fails { DriverError } {
+    if arrive(mut f, .CreateContext, 0) is .Some(e) { fail e }
+    if device != DIE { fail complain(mut f, "context on another device") }
+    if f.context { fail complain(mut f, "second context") }
+    if f.quirk == .NullContext { return 0 }
+    if f.live() == 0 { f.blocks = [] }
+    f.context = true
+    made(mut f, CONTEXT)
+}
+
+priv fn fake_load_module(mut f: Fake, image: [u8]) -> u64 fails { DriverError } {
+    if arrive(mut f, .LoadModule, 0) is .Some(e) { fail e }
+    if !f.context || f.module { fail complain(mut f, "module without a fresh context") }
+    if !std.slice.eq(image, f.image) { fail complain(mut f, "wrong image") }
+    if f.quirk == .NullModule { return 0 }
+    f.module = true
+    made(mut f, MODULE)
+}
+
+priv fn fake_find_function(mut f: Fake, module: u64, entry: str) -> u64 fails { DriverError } {
+    if arrive(mut f, .FindFunction, 0) is .Some(e) { fail e }
+    if !f.module || module != MODULE { fail complain(mut f, "lookup in an unknown module") }
+    if entry != f.entry { fail complain(mut f, "wrong entry") }
+    if f.quirk == .NullFunction { return 0 }
+    FUNCTION
+}
+
+priv fn fake_allocate(mut f: Fake, bytes: u64) -> u64 fails { DriverError } {
+    if arrive(mut f, .Allocate, 0) is .Some(e) { fail e }
+    if !f.context || bytes == 0 { fail complain(mut f, "invalid allocation") }
+    let nth = f.blocks.len()
+    let base: u64 = MEMORY + nth * 0x10000
+    // Each quirk is in the last allocation, when there is most to unwind.
+    if nth == 2 {
+        let before = f.blocks[1].base
+        base = match f.quirk {
+            .NullMemory => return 0
+            .RepeatedMemory => return before
+            .OverlappingMemory => before + 260
+            .OverlappingFirst => f.blocks[0].base + 260
+            .OverlappingBelow => before - 4
+            .GuardsOverlap => before + f.blocks[1].bytes.len() - 4
+            .WrappingMemory => std.u64.MAX - 127
+            .UnalignedMemory => base + 2
+            _ => base
+        }
+    }
+    let fresh = Vec.with_capacity<u8>(bytes)
+    for _ in 0..bytes { fresh.push(0xee) }
+    f.blocks.push(Block { base, bytes: move fresh, live: true })
+    made(mut f, base)
+}
+
+// The live block that holds all of [at, at + len).
+priv fn find_block(f: Fake, at: u64, len: u64) -> Option<u64> {
+    for i in 0..f.blocks.len() {
+        let block = f.blocks[i]
+        if block.live && at >= block.base {
+            let skip = at - block.base
+            if skip <= block.bytes.len() && len <= block.bytes.len() - skip { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn fake_copy_in(mut f: Fake, to: u64, bytes: [u8]) fails { DriverError } {
+    if arrive(mut f, .CopyIn, 0) is .Some(e) { fail e }
+    let .Some(i) = find_block(f, to, bytes.len()) else { fail complain(mut f, "copy outside memory") }
+    let skip = to - f.blocks[i].base
+    for j in 0..bytes.len() { f.blocks[i].bytes[skip + j] = bytes[j] }
+}
+
+priv fn fake_launch(mut f: Fake, function: u64, launch: Launch) fails { DriverError } {
+    if arrive(mut f, .Launch, 0) is .Some(e) { fail e }
+    let n = launch.block[0].to_u64()
+    let shape = launch.grid[0] == 1 && launch.grid[1] == 1 && launch.grid[2] == 1
+        && launch.block[1] == 1 && launch.block[2] == 1 && n > 0 && n <= 1024
+    if !f.module || function != FUNCTION || f.running.is_some() || !shape {
+        fail complain(mut f, "wrong function or shape")
+    }
+    if !f.context || launch.session != CONTEXT { fail complain(mut f, "launch in another context") }
+    if launch.offsets != [0, 8, 16, 24] || !launch.args.scale.is_finite() {
+        fail complain(mut f, "wrong parameters")
+    }
+    let a = launch.args
+    if !f.is_data(0, a.q, n) || !f.is_data(1, a.x, 4 * n) || !f.is_data(2, a.out, 4 * n) {
+        fail complain(mut f, "wrong buffers")
+    }
+    if a.x % 4 != 0 || a.out % 4 != 0 { fail complain(mut f, "unaligned buffers") }
+    f.running = .Some(launch.clone())
+}
+
+// Whether a buffer is exactly what lies between the guards of one live block.
+priv fn Fake.is_data(f: Fake, block: u64, at: u64, len: u64) -> bool {
+    if block >= f.blocks.len() || !f.blocks[block].live { return false }
+    at == f.blocks[block].base + GUARD && f.blocks[block].bytes.len() == len + 2 * GUARD
+}
+
+priv fn word_at(f: Fake, block: u64, at: u64) -> u32 {
+    std.bytes.load_u32_le(f.blocks[block].bytes, at - f.blocks[block].base)
+}
+
+priv fn put_word(mut f: Fake, block: u64, at: u64, bits: u32) {
+    let skip = at - f.blocks[block].base
+    for i in 0..4 { f.blocks[block].bytes[skip + i] = (bits >> (8 * i.to_u32())).to_u8() }
+}
+
+priv fn execute(mut f: Fake, launch: Launch) {
+    let n = launch.block[0].to_u64()
+    let a = launch.args
+    for i in 0..n {
+        let raw = f.blocks[0].bytes[a.q + i - f.blocks[0].base]
+        let q: f32 = if f.signed { raw.to_i8().to_f32() } else { raw.to_f32() }
+        let x = std.f32.from_bits(word_at(f, 1, a.x + 4 * i))
+        let scaled: f32 = q * a.scale
+        let value: f32 = if f.add { scaled + x } else { scaled * x }
+        if f.quirk != .SkippedLane || i + 1 < n {
+            put_word(mut f, 2, a.out + 4 * i, value.to_bits())
+        }
+    }
+    match f.quirk {
+        .WriteBefore => put_word(mut f, 2, a.out - 4, 0)
+        .WriteAfter => put_word(mut f, 2, a.out + 4 * n, 0)
+        .WriteFarBefore => put_word(mut f, 2, a.out - GUARD, 0)
+        .WriteFarAfter => put_word(mut f, 2, a.out + 4 * n + GUARD - 4, 0)
+        .ChangedInput => put_word(mut f, 1, a.x, 0x3f800001)
+        .ChangedInputGuard => put_word(mut f, 0, a.q - 4, 0)
+        _ => ()
+    }
+}
+
+// The kernel runs here, and writes its output before any injected error. A
+// session that overlooks the error finds plausible numbers waiting for it.
+priv fn fake_synchronize(mut f: Fake) fails { DriverError } {
+    let hit = arrive(mut f, .Synchronize, 0)
+    if !f.context { fail complain(mut f, "sync without a context") }
+    if std.mem.replace(mut f.running, .None) is .Some(launch) { execute(mut f, launch) }
+    if hit is .Some(e) { fail e }
+}
+
+priv fn fake_copy_out(mut f: Fake, from: u64, bytes: u64) -> Vec<u8> fails { DriverError } {
+    if arrive(mut f, .CopyOut, 0) is .Some(e) { fail e }
+    if f.running.is_some() { fail complain(mut f, "read before sync") }
+    let .Some(i) = find_block(f, from, bytes) else { fail complain(mut f, "read outside memory") }
+    let skip = from - f.blocks[i].base
+    let end = if f.quirk == .ShortRead { skip + bytes - 1 } else { skip + bytes }
+    f.blocks[i].bytes.slice(skip, end)
+}
+
+priv fn fake_free(mut f: Fake, base: u64) fails { DriverError } {
+    if arrive(mut f, .Free, base) is .Some(e) { fail e }
+    for block in mut f.blocks {
+        if block.live && block.base == base {
+            block.live = false
+            return
+        }
+    }
+    fail complain(mut f, "free of memory nobody owns")
+}
+
+priv fn fake_unload(mut f: Fake, module: u64) fails { DriverError } {
+    if arrive(mut f, .Unload, module) is .Some(e) { fail e }
+    if !f.module || module != MODULE { fail complain(mut f, "unload of an unknown module") }
+    f.module = false
+}
+
+priv fn fake_destroy_context(mut f: Fake, context: u64) fails { DriverError } {
+    if arrive(mut f, .DestroyContext, context) is .Some(e) { fail e }
+    if !f.context || context != CONTEXT { fail complain(mut f, "destroy of an unknown context") }
+    f.context = false
+    // Its work ends with it. Destroying it too early is a complaint by now.
+    f.running = .None
+}

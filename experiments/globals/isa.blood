@@ -1,0 +1,153 @@
+namespace globals
+
+// The sm_37 instructions of this kernel family, and the two fixed schedules ptxas 11.4.3 gave it.
+
+@derive(Copy, Eq)
+priv enum Op {
+    MovConst
+    MovImm
+    ReadThread
+    AndImm
+    MulAddImm
+    MulAddHighImm
+    MulAddHigh
+    ScaleAddLow
+    LoadGlobal
+    StoreGlobal
+    Exit
+}
+
+/// Const is a byte offset in bank 0. The two address operands are the halves of the array's address, which only the
+/// loader knows. They encode as zero and leave a relocation behind.
+@derive(Copy, Eq)
+priv enum Operand { Absent, Reg(u64), Const(u64), Imm(u64), AddressLow, AddressHigh }
+
+/// `d` is the destination, or the value a store writes. `a` is the first source or the address.
+@derive(Copy, Eq)
+priv struct Inst { op: Op, d: Operand = .Absent, a: Operand = .Absent, b: Operand = .Absent, c: Operand = .Absent }
+
+@derive(Copy, Eq)
+priv enum Field {
+    Empty
+    /// Eight bits from this position.
+    Gpr(u64)
+    /// The same for the low half of a 64-bit address, an even register and the next one.
+    Pair(u64)
+    /// Thirteen bits from bit 23, counting words of bank 0.
+    Slot
+    /// An unsigned number of this many bits, from bit 23.
+    Num(u64)
+}
+
+@derive(Copy)
+priv struct Form { base: u64, d: Field = .Empty, a: Field = .Empty, b: Field = .Empty, c: Field = .Empty }
+
+/// MOV32I, always executed. Bits 2 to 9 are the destination and bits 23 to 54 the immediate.
+const MOV32I: u64 = 0x74000000001fc002
+const MOV32I_REGISTER: u64 = 0xff << 2
+const MOV32I_IMMEDIATE: u64 = 0xffffffff << 23
+
+priv fn form(op: Op) -> Form {
+    let d: Field = .Gpr(2)
+    let a: Field = .Gpr(10)
+    let c: Field = .Gpr(42)
+    match op {
+        .MovConst => Form { base: 0x64c03c00001c0002, d, b: .Slot },
+        .MovImm => Form { base: MOV32I, d, b: .Num(32) },
+        .ReadThread => Form { base: 0x86400000109c0002, d }, // SR_TID.X
+        .AndImm => Form { base: 0x20000000001c0000, d, a, b: .Num(32) },
+        .MulAddImm => Form { base: 0xa0040000001c0001, d, a, b: .Num(19), c },     // IMAD.U32.U32 with .CC
+        .MulAddHighImm => Form { base: 0xa2100000001c0001, d, a, b: .Num(19), c }, // IMAD.U32.U32.HI.X
+        .MulAddHigh => Form { base: 0x92100000001c0002, d, a, b: .Slot, c },       // high(a × c) + b + carry
+        .ScaleAddLow => Form { base: 0x60c40800001c0002, d, a, b: .Slot },         // ISCADD.CC, shift 2
+        .LoadGlobal => Form { base: 0xc4800000001c0000, d, a: .Pair(10) },         // LD.E, 32 bits
+        .StoreGlobal => Form { base: 0xe4800000001c0000, d, a: .Pair(10) },        // ST.E, 32 bits
+        .Exit => Form { base: 0x18000000001c003c },
+    }
+}
+
+priv fn put(o: Operand, f: Field) -> u64 fails { Refused } {
+    match f {
+        .Empty => match o { .Absent => 0, _ => fail Refused { reason: .Encoding } },
+        .Gpr(at) => match o { .Reg(n) if n < 255 => n << at, _ => fail Refused { reason: .Encoding } },
+        .Pair(at) => match o { .Reg(n) if n % 2 == 0 && n < 254 => n << at, _ => fail Refused { reason: .Encoding } },
+        .Slot => match o {
+            .Const(offset) if offset % 4 == 0 && offset / 4 <= 0x1fff => (offset / 4) << 23,
+            _ => fail Refused { reason: .Encoding },
+        },
+        .Num(width) => match o {
+            .Imm(v) if v < 1 << width => v << 23,
+            .AddressLow | .AddressHigh if width == 32 => 0,
+            _ => fail Refused { reason: .Encoding },
+        },
+    }
+}
+
+priv fn pack(i: Inst) -> u64 fails { Refused } {
+    let f = form(i.op)
+    f.base | put(i.d, f.d)? | put(i.a, f.a)? | put(i.b, f.b)? | put(i.c, f.c)?
+}
+
+/// Instructions with the control words that were observed for exactly this order and these registers.
+priv struct Schedule { control: Vec<u64>, graph: Vec<Inst> }
+
+/// R4 and R5 hold the address in `out`, R2 and R3 the address in the array.
+priv fn lower(words: u64) -> Schedule {
+    // With one word the index is always zero, and ptxas drops the arithmetic.
+    if words == 1 {
+        return Schedule {
+            control: [0x0880fca0108010c0, 0x08000000000000bc],
+            graph: [
+                Inst { op: .MovConst, d: .Reg(1), b: .Const(0x44) },
+                Inst { op: .MovImm, d: .Reg(2), b: .AddressLow },
+                Inst { op: .MovConst, d: .Reg(4), b: .Const(0x140) },
+                Inst { op: .MovImm, d: .Reg(3), b: .AddressHigh },
+                Inst { op: .MovConst, d: .Reg(5), b: .Const(0x144) },
+                Inst { op: .LoadGlobal, d: .Reg(2), a: .Reg(2) },
+                Inst { op: .StoreGlobal, d: .Reg(2), a: .Reg(4) },
+                Inst { op: .Exit },
+            ],
+        }
+    }
+    Schedule {
+        control: [0x08b010a010a010c0, 0x0800bc10fcb010a0],
+        graph: [
+            Inst { op: .MovConst, d: .Reg(1), b: .Const(0x44) },
+            Inst { op: .ReadThread, d: .Reg(0) },
+            Inst { op: .MovImm, d: .Reg(3), b: .AddressLow },
+            Inst { op: .AndImm, d: .Reg(0), a: .Reg(0), b: .Imm(words - 1) },
+            Inst { op: .MovImm, d: .Reg(5), b: .Imm(4) },
+            Inst { op: .MulAddImm, d: .Reg(2), a: .Reg(0), b: .Imm(4), c: .Reg(3) },
+            Inst { op: .MovImm, d: .Reg(3), b: .AddressHigh },
+            Inst { op: .MulAddHighImm, d: .Reg(3), a: .Reg(0), b: .Imm(4), c: .Reg(3) },
+            Inst { op: .LoadGlobal, d: .Reg(2), a: .Reg(2) },
+            Inst { op: .ScaleAddLow, d: .Reg(4), a: .Reg(0), b: .Const(0x140) },
+            Inst { op: .MulAddHigh, d: .Reg(5), a: .Reg(0), b: .Const(0x144), c: .Reg(5) },
+            Inst { op: .StoreGlobal, d: .Reg(2), a: .Reg(4) },
+            Inst { op: .Exit },
+        ],
+    }
+}
+
+/// Code with the relocations it needs, in the order of the code.
+priv struct Text { code: std.bytes.Bytes, exit: u64, relocations: Vec<Relocation> }
+
+/// Encode a schedule. Each address operand becomes a relocation at the place of its instruction, so a graph cannot
+/// use an address and forget the record.
+priv fn assemble(s: Schedule, array: str) -> Text fails { Refused } {
+    let code = std.bytes.Bytes.new()
+    let relocations: Vec<Relocation> = []
+    let exit: u64 = 0
+    for i in 0..s.graph.len() {
+        if i % 7 == 0 { code.push_u64_le(s.control[i / 7]) }
+        let inst = s.graph[i]
+        let place = code.len()
+        if inst.b == .AddressLow { relocations.push(Relocation { place, kind: .Low32, symbol: array.clone(), addend: 0 }) }
+        if inst.b == .AddressHigh { relocations.push(Relocation { place, kind: .High32, symbol: array.clone(), addend: 0 }) }
+        if inst.op == .Exit { exit = place }
+        code.push_u64_le(pack(inst)?)
+    }
+    code.push_u64_le(0x12007ffffc1c003c) // branch to itself
+    while code.len() % 64 != 0 { code.push_u64_le(0x85800000001c3c02) }
+    Text { code, exit, relocations }
+}

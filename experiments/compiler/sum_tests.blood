@@ -1,0 +1,153 @@
+namespace gpuc
+
+/// Why no code came out, as text.
+priv fn answer_for(p: PanelSum, l: Launch) -> str {
+    let _ = compile_panel_sum(p, l) catch { Refused { why } => return std.text.show(why) }
+    "compiled"
+}
+
+priv fn exact_answer(p: PanelSum) -> str {
+    let l = panel_launch(p) catch { Refused { why } => return std.text.show(why) }
+    answer_for(p, l)
+}
+
+priv fn load(plus: u64) -> Node { if plus == 0 { .Load { buffer: 0, index: 2 } } else { .LoadPlus { buffer: 0, index: 2, plus } } }
+priv fn leave(limit: u64) -> Node { .LeaveFrom { index: 2, limit } }
+priv fn store(value: u64) -> Node { .Store { buffer: 1, index: 2, value } }
+
+priv fn around(rest: Vec<Node>) -> Kernel {
+    let nodes: Vec<Node> = [.LaneX, .BlockX, .MulAdd { of: 1, by: 256, plus: 0 }]
+    nodes.append_copy(rest)
+    Kernel { params: [.Buffer(.F32x4), .Buffer(.F32x4)], lanes: 256, nodes }
+}
+
+/// Four panels of 845 in nodes 4 to 7, then these.
+priv fn after_four_loads(rest: Vec<Node>) -> Kernel {
+    let nodes: Vec<Node> = [leave(845), load(0), load(845), load(2 * 845), load(3 * 845)]
+    nodes.append_copy(rest)
+    around(nodes)
+}
+
+test "sum has one launch" {
+    for count in 2u64..=8 { for fours in [1u64, 255, 256, 333, 845, 3328, 6656, 0xffff00, 0xffffff] { for guarded in [true, false] {
+        let p = PanelSum { count, fours, guarded }
+        if !guarded && fours % 256 != 0 {
+            assert exact_answer(p) == "Why.WrongSize"
+            continue
+        }
+        let l = panel_launch(p)?
+        assert l == Launch { blocks: (fours + 255) / 256, lanes: 256, extents: [count * fours, fours] }
+        // The numbers of the kernel say the same, without knowing what it is for.
+        assert safe_with(p.kernel()?, l) == .None
+    } } }
+}
+
+priv fn compile_why(k: Kernel) -> Option<Why> {
+    let _ = compile(k) catch { Refused { why } => return .Some(why) }
+    .None
+}
+
+test "sum in the other operand order has no code" {
+    // Its sums are right, and `compile` does not say otherwise. No listing has this order
+    // of operands, and a PanelSum cannot ask for it.
+    for p in nine_sums() {
+        let turned = p.kernel()?
+        for n in turned.nodes.len() - p.count..turned.nodes.len() - 1 { if turned.nodes[n] is .Add(a, b) { turned.nodes[n] = .Add(b, a) } }
+        assert turned.nodes != p.kernel()?.nodes && compile_why(turned) == .Some(.TimingUnproven)
+    }
+}
+
+test "sum with anything else in it has no code" {
+    // A second sum, a second index, a second lane number, each correct and unused.
+    let k = PanelSum { count: 8, fours: 845, guarded: true }.kernel()?
+    assert compile_why(k) == .None
+    let end = k.nodes.len() - 1
+    for more in [Node.Add(4, 5), .Add(5, 4), .MulAdd { of: 0, by: 777, plus: 1 }, .MulAdd { of: 1, by: 256, plus: 0 }, .LaneX, .BlockX] {
+        let nodes = k.nodes.clone()
+        nodes.insert(end, more)?
+        nodes[end + 1] = .Store { buffer: 1, index: 2, value: end - 1 }
+        assert compile_why(Kernel { nodes, ..k.clone() }) is .Some(_)
+    }
+    // Other sums, each a legal kernel. Pairwise, descending, two steps exchanged, a panel left out or added twice.
+    for adds in [[(4u64, 5u64), (6, 7), (8, 9)], [(7, 6), (8, 5), (9, 4)], [(4, 5), (7, 8), (6, 9)], [(4, 5), (6, 8), (6, 9)], [(5, 4), (6, 8), (7, 9)]] {
+        let nodes: Vec<Node> = [.LaneX, .BlockX, .MulAdd { of: 1, by: 256, plus: 0 }, .LeaveFrom { index: 2, limit: 512 }]
+        for n in 0u64..4 { nodes.push(.LoadPlus { buffer: 0, index: 2, plus: n * 512 }) }
+        for (a, b) in adds { nodes.push(.Add(a, b)) }
+        nodes.push(.Store { buffer: 1, index: 2, value: 10 })
+        assert compile_why(Kernel { nodes, ..k.clone() }) is .Some(_)
+    }
+    // The bound on one copy of the index and the accesses on the other. The numbers
+    // alone allow the exact launch, see through one more block, and no listing looks like that.
+    let split = Kernel { nodes: [
+        .LaneX, .BlockX, .MulAdd { of: 1, by: 256, plus: 0 }, .MulAdd { of: 1, by: 256, plus: 0 }, .LeaveFrom { index: 2, limit: 512 },
+        .Load { buffer: 0, index: 3 }, .LoadPlus { buffer: 0, index: 3, plus: 512 }, .Add(5, 6), .Store { buffer: 1, index: 3, value: 7 },
+    ], ..k.clone() }
+    assert stays_safe(split, 2, [1024, 512]) == .None && stays_safe(split, 3, [1024, 512]) == .Some(.OutOfBounds(6))
+    assert compile_why(split) is .Some(_)
+}
+
+test "sum refuses numbers out of range" {
+    // Every public way in gives an answer.
+    let top = std.u64.MAX
+    for (count, fours) in [(0u64, 845u64), (1, 845), (9, 845), (top, 845), (2, 0), (2, 0x1000000), (2, top), (8, top / 2), (0, 0), (top, top), (3, top - 255)] {
+        for guarded in [true, false] {
+            let p = PanelSum { count, fours, guarded }
+            assert exact_answer(p) == "Why.WrongSize" && answer_for(p, Launch { blocks: 1, lanes: 256, extents: [top, top] }) == "Why.WrongSize"
+            let refused = false
+            let _ = p.kernel() catch { Refused { .. } => {
+                refused = true
+                swap()
+            } }
+            assert refused
+        }
+    }
+    // Nothing at all, and lanes that no card has, through the open ways in.
+    for lanes in [0u64, 1025, top] { assert compile_why(Kernel { params: [], lanes, nodes: [] }) is .Some(_) }
+    assert compile_why(Kernel { params: [], lanes: 256, nodes: [] }) is .Some(_)
+}
+
+test "sum compiles for its launch only" {
+    for p in nine_sums() {
+        let l = panel_launch(p)?
+        let b = compile_panel_sum(p, l)?
+        assert b.launch == .Some(l.clone()) && b.least_lanes == b.lanes
+        assert b.section == compile(p.kernel()?)?.section
+        assert b.registers == (if p.count == 2 { 16 } else { 37 }) && b.lanes == 256 && b.argument_bytes == 16
+        let (panels, out) = (l.extents[0], l.extents[1])
+        // Too few blocks leave vectors out, one more does nothing or harm, and from 2^24 on they wrap.
+        for blocks in [0u64, 1, l.blocks - 1, l.blocks + 1, 1 << 24, (1 << 24) + 1, (1 << 24) + l.blocks, 1 << 32, std.u64.MAX] {
+            if blocks != l.blocks { assert answer_for(p, Launch { blocks, ..l.clone() }) == "Why.WrongSize" }
+        }
+        for lanes in [0u64, 1, 128, 255, 257, 512, 1024] { assert answer_for(p, Launch { lanes, ..l.clone() }) == "Why.WrongSize" }
+        let others: Vec<Vec<u64>> = [[panels], [panels, out, 0], [panels - 1, out], [panels + 1, out], [panels, out - 1], [panels, out + 1], [out, panels]]
+        for extents in others {
+            assert answer_for(p, Launch { extents: extents.clone(), ..l.clone() }) == "Why.WrongSize"
+        }
+    }
+}
+
+test "sum without a listing has no code" {
+    // No number of another shape opens a shape that was never listed.
+    let known = nine_sums()
+    let compiled: u64 = 0
+    for count in 2u64..=8 { for fours in [256u64, 333, 422, 423, 512, 844, 845, 846, 3251, 3328, 3405, 5000, 6656] { for guarded in [true, false] {
+        let p = PanelSum { count, fours, guarded }
+        let said = exact_answer(p)
+        if known.contains(p) {
+            assert said == "compiled"
+            compiled += 1
+        } else if !guarded && fours % 256 != 0 { assert said == "Why.WrongSize" }
+        else { assert said == "Why.TimingUnproven" || said.starts_with("Why.Unsupported") }
+    } } }
+    assert compiled == 9
+    // Our own order and registers are text, for a listed shape as well.
+    for (count, fours) in [(8u64, 845u64), (2, 3405), (3, 3328), (4, 844), (7, 845)] {
+        let slots = draft(PanelSum { count, fours, guarded: true }.kernel()?, 40)?
+        let sealed = true
+        let _ = seal(slots) catch { Refused { why } => {
+            sealed = why != .TimingUnproven
+            Vec.new<u64>()
+        } }
+        assert !sealed
+    }
+}
